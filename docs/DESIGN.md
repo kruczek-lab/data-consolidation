@@ -1,0 +1,1332 @@
+# Archivist: design proposal
+
+*Working name. Status: **proposal, awaiting your OK**. Nothing below is built yet.*
+
+This document covers the architecture, database schema and UI screens, plus the
+setup, testing and phase plan around them. The open questions are in §11. A few
+of them affect Phase 1, so please answer those first.
+
+---
+
+## 0. Summary
+
+Archivist is a self-hosted web app. It runs on your Linux box and catalogs every
+old drive you plug in. It then works out what is duplicated, damaged or unique,
+proposes a clean archive, and copies to the destination only after you approve
+the plan. Every copy is checked by re-hashing it after it is written.
+
+There are two design principles. They follow your two priorities.
+
+1. **Sources are protected by layers, not by promises.** The app itself never
+   opens a source file for writing. The disks are also set read-only in the
+   kernel before anything mounts them, filesystems are mounted read-only without
+   journal replay, and the service runs as a user that cannot write there (§2).
+2. **Review is optional, never blocking.** Every group has a *safe default*:
+   keep everything that isn't provably redundant. The engine only drops a copy
+   when it is highly confident. Anything less certain stays as "keep both", and
+   if it would save meaningful space it also appears in the review queue as a
+   suggestion. If you never open the review queue, the archive is still complete
+   and correct, just somewhat larger. The queue is sorted by space saved, so ten
+   minutes of review gets you most of the benefit (§5.6).
+
+---
+
+## 1. How you'll use it (the multi-session workflow)
+
+Because only a few drives can be connected at once, the app is organized around
+**sessions at the machine**. Each time you sit down, the dashboard says which
+drives to connect next and why.
+
+| Round | What happens | Drive time | Needs drives? |
+|---|---|---|---|
+| **1. Inventory** | Plug in, label it, quick metadata walk (names, sizes, dates), SMART, link speed. | Minutes per drive | Yes, one at a time or several |
+| **2. Deep scan** | Hashing, integrity checks, photo/audio analysis, previews cached to SSD. Suggested order: **riskiest drive first** (worst health, most data that exists only on it). | Hours (one full read of the media on the drive) | Yes |
+| **3. Analyze and review** | Grouping, auto-resolution, optional review, plan preview. | None | **No.** Works with all drives unplugged, because previews are cached. |
+| **4. Execute** | Copy and verify. The *drive-swap planner* computes the fewest drives you need to connect. Identical bytes can be copied from whichever connected drive has them, so some drives may not be needed at all. | One read of what is kept | Yes |
+| **5. Verify** | Re-hash the archive against the catalog. Can repeat monthly. | None (destination only) | No |
+
+Doing round 1 for every drive before deep scans is recommended but not
+required. It gives an early "what's on every drive" map, and it lets the deep
+scan know exactly which large non-media files need a full hash (§4.1). You can
+also do a full scan in a single connection. If a later drive reveals a possible
+match, the dashboard says exactly which earlier drive to reconnect and how much
+it needs to read.
+
+---
+
+## 2. Safety model (priority #1)
+
+### 2.1 Never write to a source: defense in depth
+
+| Layer | Mechanism | Stops |
+|---|---|---|
+| 1. Kernel block-device read-only flag | A udev rule runs `blockdev --setro` on **every disk and partition except** the system disk and registered destination(s), identified by serial/WWN and double-checked against currently mounted rw filesystems. This is **default-deny**: an unknown disk is read-only before anything can mount it. | Userspace writes to the device are refused (`EPERM`). Filesystem drivers check this flag and refuse to replay journals. This is the standard software write-blocker used in forensics. It is strong but not as absolute as a hardware write blocker (see 2.3). |
+| 2. Read-only mounts, no recovery | A small privileged helper mounts with `ro,noatime,nosuid,nodev,noexec` plus filesystem-specific no-replay options (ext4 `noload`, XFS `norecovery`, Btrfs `rescue=nologreplay`). See the table in §8.2. | Journal replay. A plain `ro` mount of a dirty ext4 volume **writes** to the disk unless `noload` is given. |
+| 3. No auto-assembly or automount | Disable mdadm incremental assembly (`AUTO -all`), LVM auto-activation, udisks2 and desktop automounters. | Old NAS disks being assembled into RAID and **resynced**, which is a write. |
+| 4. Unprivileged service, read-only capability | Web and worker run as user `archivist`. The worker gets `CAP_DAC_READ_SEARCH`, which allows reading any file regardless of permissions and grants no write rights. Only the root helper mounts, and it has a fixed command allowlist. | Accidental writes by app code; permission problems on ext4/HFS+ drives from other machines. |
+| 5. One code path for source I/O | All source reads go through `SourceReader` (opens `O_RDONLY` only). All writes go through `DestWriter`, which refuses any real path outside the destination root. A test fails the build if any other module opens files under the source mount root. | Future bugs. |
+| 6. Destination is never auto-selected | Choosing a destination requires typing its label. The app refuses a disk that holds a registered source volume. The app **never formats** anything. | Picking a source drive as the destination by mistake. |
+| 7. Dry-run ON by default | Copy jobs refuse to start unless a plan is approved *and* dry-run is switched off, with a confirmation. An approved plan goes stale if the catalog changes afterwards. | Copying before you've seen the plan. |
+
+`archivist doctor` (also on Settings → Safety) re-checks layers 1–4 live. It
+confirms the udev rule is active, every source block device has `ro=1`, mounts
+have the expected options, and indexers are off. It shows green or red with a
+plain explanation.
+
+### 2.2 Never lose data
+
+- **No-loss invariant**, enforced in code and tests: every distinct content
+  found on any source ends up in exactly one of these states. It is archived
+  (maybe flagged), quarantined, explicitly skipped as junk (listed in the
+  report), or reported as unreadable with the reason. It is never silently
+  missing.
+- Copies go to a temporary name. Then `fsync`, rename, `fsync` the directory,
+  evict the file from the page cache (`POSIX_FADV_DONTNEED`), re-read from disk
+  and compare the BLAKE3 hash. Only then is the item marked done in the
+  catalog. Power loss at any point leaves either nothing or a fully verified
+  file.
+- The destination is additive. A later, better plan (for example, a healthier
+  copy found on a drive scanned later) moves the superseded file to
+  `_Archivist/superseded/` instead of deleting it. Purging that folder is a
+  separate, explicit action.
+
+### 2.3 Honest limits
+
+- The kernel read-only flag plus read-only mounts is what forensic labs use in
+  software. If a drive is irreplaceable *and* failing, the gold standard is a
+  hardware write blocker or a ddrescue image (§3.4). Then the original drive is
+  read once, sequentially, and never mounted.
+- SMART queries and reads cannot repair a dying drive. The app minimizes reads:
+  each byte is read once per deep scan and once per copy. It stops at the first
+  sign of trouble instead of hammering the drive.
+
+---
+
+## 3. Architecture
+
+### 3.1 Processes
+
+```
+                 laptop / phone browser (LAN only)
+                          │ HTTPS or HTTP + login, SSE for live progress
+┌─────────────────────────▼──────────────────────────┐
+│ archivist-web.service   (user: archivist)          │
+│ FastAPI · REST JSON API · SSE · static Svelte app  │
+│ reads catalog, writes only small user actions      │
+└───────────────┬────────────────────────────────────┘
+                │ SQLite (WAL) on internal SSD: /var/lib/archivist/catalog.db
+┌───────────────▼────────────────────────────────────┐
+│ archivist-worker.service (user: archivist,         │
+│                           CAP_DAC_READ_SEARCH)     │
+│ job runner: one reader lane per source disk,       │
+│ CPU pool for decode/hash/analysis, single DB       │
+│ writer, scheduler (nightly backup, spot checks),   │
+│ udev monitor (attach/detach), ntfy notifier        │
+└───────────────┬────────────────────────────────────┘
+                │ Unix socket, allowlisted commands only
+┌───────────────▼────────────────────────────────────┐
+│ archivist-helper.service (root, tiny)              │
+│ mount-ro / unmount / setro / smartctl /            │
+│ cryptsetup --readonly / losetup -r / ddrescue      │
+└────────────────────────────────────────────────────┘
+   source disks → /srv/archivist/src/<volume-id>   (read-only)
+   destination  → /srv/archivist/dest              (read-write)
+   caches       → /var/lib/archivist/cache         (thumbnails, previews, audio clips)
+```
+
+Why three processes:
+
+- **Separate worker.** Closing the browser, restarting the web UI or a UI crash
+  never touches running jobs. The worker restarts on its own (`Restart=always`)
+  and resumes from checkpoints.
+- **Separate root helper.** Almost nothing runs as root. The helper's whole job
+  is about 300 lines you can read, and it can only mount sources read-only.
+
+### 3.2 Stack
+
+| Layer | Choice | Why |
+|---|---|---|
+| Backend | Python 3.11+ | Your requirement. Best ecosystem for image, audio and metadata work. Debian 12 and Ubuntu 24.04 ship 3.11/3.12. |
+| Web | FastAPI + Uvicorn | Typed request/response models, which also generate TypeScript types for the frontend. Built-in async SSE. Small footprint. |
+| Catalog | SQLite in WAL mode, stdlib `sqlite3`, hand-written SQL, numbered migrations | One file on the SSD, crash-safe, handles millions of rows easily. Explicit SQL and transactions instead of an ORM, which matters for batch performance and for reasoning about crash safety. |
+| Jobs | Own durable job table plus the worker process | Resumes after reboots and power loss. No Redis/Celery to install or babysit. |
+| Live progress | Server-Sent Events | One-way push, reconnects automatically, works well on phones. Simpler than WebSockets. |
+| Frontend | **Svelte 5 (SvelteKit, static SPA mode) + TypeScript + Tailwind** | The review queue needs real client-side interaction: keyboard model, swipe gestures, synced zoom, A/B flipping, undo, drag-to-reorder rules, a large lazy tree. Svelte compiles to small, fast bundles (good on older phones) with less boilerplate than React. It is **built to static files and committed**, so the server needs no Node.js. |
+| Hashing | BLAKE3 (`blake3`) | Cryptographic strength at over 1 GB/s per core with SIMD on older Intel CPUs, well above any USB drive's read speed. One algorithm everywhere. |
+| Images | Pillow (libjpeg-turbo), pillow-heif, rawpy (LibRaw), numpy, ImageHash, ExifTool in stay-open mode | ExifTool is the most complete reader for MakerNotes, Live Photo IDs, burst IDs, QuickTime dates and RAW. |
+| Audio/video | ffmpeg/ffprobe, `flac`, Chromaprint, mutagen + `mediafile` | `flac -t` checks the MD5 stored inside every FLAC file. |
+| Online (optional) | pyacoustid, musicbrainzngs | Rate-limited, cached in the catalog, resumable. |
+| Devices | pyudev, smartmontools, util-linux, cryptsetup, ntfs-3g/ntfs3, exfatprogs, hfsprogs, apfs-fuse, gddrescue | |
+| Auth | argon2id password hash, signed HttpOnly SameSite=Strict session cookie, login rate limit | |
+
+I considered HTMX with server templates (no build step at all). It would make
+the review queue and tree views noticeably clunkier, which is where your time
+goes, so I recommend Svelte.
+
+### 3.3 Concurrency on a modest PC
+
+- **One reader thread per physical source disk** (two if it's an SSD).
+  Parallel reads on one spinning disk cause seeking and can halve throughput.
+  Different disks scan in parallel.
+- **Read-once pipeline.** Each file is read sequentially once. The bytes go to
+  the hasher and, for media files up to a size cap, into a RAM buffer that the
+  checkers work from (via `/dev/shm` when a tool needs a path). Large videos are
+  the exception: the hash pass and the ffmpeg check run at the same time on the
+  same file, so the second reader is served from the page cache.
+- **CPU pool** with *cores − 1* workers for decode and analysis. The reader
+  pauses when about 1 GB of data is in flight (configurable for 8 or 16 GB
+  RAM). Jobs report what limits them, for example "Limited by: drive speed" or
+  "Limited by: CPU (HEIC decoding)", so you know whether a faster port would
+  help.
+- On HDDs, files are read in on-disk order where the filesystem exposes it
+  (FIEMAP on ext4/NTFS; inode order as a fallback). This helps a lot with
+  folders of many small files.
+- All catalog writes go through one writer thread in batched transactions
+  (about every 500 files or 2 s).
+
+### 3.4 Drive lifecycle
+
+```
+udev "add" ─► set read-only (udev rule) ─► probe: partitions, fs type, encryption, SMART, link speed
+          ─► identify: match to a registered volume?
+               ├─ confident match → mount read-only, resume any paused job
+               ├─ ambiguous / new  → UI asks: "Is this 'WD Passport 2014'?" or "Name this drive"
+               ├─ encrypted        → UI shows how to unlock read-only (exact command)
+               └─ unhealthy        → warning + "image it with ddrescue first" (guide or job)
+udev "remove" or ENODEV/ENXIO ─► pause job (checkpoint saved), lazy-unmount, notify
+```
+
+- **Identity.** A volume is identified by its filesystem UUID, partition UUID,
+  label, size and partition offset, plus the disk serial/WWN when the USB
+  bridge reports a real one. Many enclosures report fake or identical serials,
+  so the app detects that. It also keeps a *content fingerprint*: a hash of the
+  root directory listing plus metadata of a few sampled files. That is the only
+  way to recognize cloned drives or FAT/exFAT volumes whose 32-bit serials
+  collide, since we can't write a marker file. If the evidence is weak or
+  conflicting, you confirm once in the UI.
+- **Disconnect handling.** Detected immediately via udev, or on the first
+  `ENODEV`/`ENXIO`/`EIO` after re-checking that the device still exists. The job
+  pauses with `waiting_for_drive` and gets one log entry, not thousands. When
+  the drive comes back it is re-identified and the job resumes (configurable).
+  The kernel log is checked so the pause can explain likely causes in plain
+  words:
+  - repeated USB resets with UAS bridges: suggests the `usb-storage` quirk, and
+    the setup guide shows how;
+  - under-voltage: suggests a powered hub;
+  - autosuspend: setup disables it for storage devices.
+- **Failing-drive detection.** Read errors, or reads that stall for more than N
+  seconds (a dying disk retrying a sector), pause the job after a small
+  threshold. The pause recommends imaging the drive.
+- **Imaging.** The app runs **ddrescue** as a resumable job with a progress map
+  (`-n` first pass, retries later). The image is registered as a volume linked
+  to the original (`losetup -r -P`, mounted read-only) and all further reads
+  come from the image. A first version will have the guide and a manual
+  command. The in-app job comes with Phase 1 if it fits, otherwise early in
+  Phase 2.
+
+---
+
+## 4. Pipelines
+
+### 4.1 Scanning and hashing
+
+**Inventory** (resumable per directory; finished directories are checkpointed):
+- Walk the tree with `os.scandir`. Store each name's raw bytes **and** its NFC
+  form, which is used for comparison, search and destination names.
+- Record size, mtime/ctime (and btime where available), inode and link count.
+  Hard links are hashed once.
+- Symlinks are recorded but never followed.
+- **Junk rules** (configurable): `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+  `._*` AppleDouble files, `$RECYCLE.BIN`, `.Trashes`, `.Trash-*`,
+  `.Spotlight-V100`, `.fseventsd`, `System Volume Information`,
+  `.TemporaryItems`. Junk directories are not entered. Junk files are cataloged
+  by name and size only, and are always kept intact *inside* atomic items.
+  Trash contents are skipped by default, with an option to include them.
+- **Placeholders are detected and never counted as data**: iCloud `.icloud`
+  stubs, OneDrive and Dropbox cloud-only reparse points, NTFS EFS-encrypted
+  files, and macOS-compressed (decmpfs) files on HFS+, which Linux can't
+  decompress. The report says "This file's content isn't actually on this
+  drive", not "corrupt".
+
+**Hashing policy** (size first, then partial, then full only where needed):
+
+| File | What gets computed | Cost |
+|---|---|---|
+| All | size | free |
+| ≤ 1 MiB | full BLAKE3 | one small read, same cost as a partial hash |
+| Photo, video or audio (any size) | full BLAKE3 **during the integrity read** | no extra I/O, since media is read in full anyway |
+| Other large files | partial hash (BLAKE3 of size + first 64 KiB + last 64 KiB) | two small reads |
+| …which share size and partial hash with any other file in the catalog | full BLAKE3 | one full read |
+
+If a match turns up against a file on a drive that's now disconnected, that
+file is marked `pending_reconnect`. The dashboard then says, for example,
+*"Connect 'Seagate 2012' to confirm 132 possible duplicates (4.2 GB to read)."*
+Unconfirmed matches are **never** treated as duplicates; they're kept.
+
+Any file without a full hash gets one at copy time anyway. "Hash everything" is
+an option: off by default, on by default for ddrescue images, where reads are
+cheap and harmless.
+
+**Progress:** files and bytes done/total, rate (exponentially weighted MB/s and
+files/s), ETA, current folder, error count and the limiting factor. The worker
+writes progress to the DB about once a second and the web process streams it
+over SSE.
+
+### 4.2 Integrity grading
+
+Grades are **Healthy / Suspect / Corrupt**. Two more states exist:
+**Unreadable** (an I/O error on *that drive*; the content may be fine on another
+drive or via ddrescue) and **Unchecked**.
+
+Health belongs to the *content*, not the file instance, so each distinct content
+is checked once no matter how many copies exist. Every reason has a code and a
+plain sentence, for example: *"The file ends early. The bottom 38% of the photo
+is missing and shows as gray."*
+
+| Type | Checks |
+|---|---|
+| JPEG | Full entropy decode with truncated loading **off** and libjpeg warnings captured ("Premature end of JPEG file", "Corrupt JPEG data"). Decode runs at reduced DCT scale: still parses every byte of compressed data but is several times faster. Structural walk to EOI, tolerating legitimate data after it (MPF multi-picture, vendor trailers). **Visual check:** looks for MCU-row bands that are perfectly flat gray, black or green, especially running to the bottom edge, and for sudden color or offset tears between block rows. **Embedded EXIF thumbnail check:** the camera made that thumbnail from the intact image, so if the thumbnail shows content where the main image is flat, that is strong evidence of damage. |
+| HEIC | Full decode via libheif. Checks item and tile structure. |
+| PNG | Chunk CRCs, IEND present, full decode. |
+| TIFF | Full decode of all pages/strips. |
+| RAW (CR2, NEF, ARW, DNG, …) | LibRaw unpack of the sensor data catches truncation and data errors. The embedded JPEG preview is checked as above. |
+| Video | ffprobe (streams, duration, missing moov). Demux-only pass of the whole file (`-c copy -f null`), which is I/O-bound and catches truncation and container damage. Decode of the first and last 10 s. Full decode is optional because it's slow on an older CPU. |
+| Audio | Full decode with ffmpeg, error count, and decoded duration compared with the header. `flac -t` checks FLAC MD5. DRM flagged (`.m4p`, `drms` sample entries). |
+| Other | Zero-byte files (flagged as empty, not corrupt). All-NUL head and tail ("contains only zeros, common after a failed copy"). ZIP/Office end-of-central-directory, PDF `%%EOF`. These use the head and tail bytes already read for the partial hash, so they cost no extra I/O. |
+
+Thresholds are conservative. Decoder errors or truncation mean **Corrupt**. A
+visual anomaly alone, with no decoder error (a night sky, a gray wall), means at
+most **Suspect**. False-positive traps for exactly these cases are in the test
+set (§9).
+
+### 4.3 Units, atomic items and classification
+
+**Photo units** keep things together throughout. A unit is a primary image plus
+its companions in the same folder:
+- RAW+JPG pairs (same stem);
+- sidecars (`.xmp`, `.aae`, `.thm`);
+- Live Photo pairs (HEIC/JPG + MOV), matched by Apple's ContentIdentifier,
+  falling back to same stem and a MOV of 4 seconds or less.
+
+Units are compared as wholes. If drive A has CR2+JPG and drive B has only the
+same JPG, A's unit is kept and B's JPG is a duplicate. Companions that exist
+only in another copy (for example an extra `.xmp`) are merged in. Two
+*different* sidecars for the same photo can't be merged, so both are kept and
+the case goes to review. This is rare.
+
+**Atomic items** are detected by directory signature (the rules are
+configurable). They are never deduplicated or reorganized internally. They are
+deduplicated only as exact whole units, by a Merkle hash over relative path and
+content. Near-identical versions are kept and offered as optional space
+savings, never dropped automatically.
+
+| Kind | Signature |
+|---|---|
+| Apple Photos / iPhoto / Aperture | `*.photoslibrary`, `*.photolibrary`, `*.aplibrary` |
+| Lightroom catalog | `*.lrcat` + `* Previews.lrdata` + `* Smart Previews.lrdata` + `*.lrcat-data` + catalog `Backups/` |
+| iTunes / Music library | See open question Q3. My recommendation: the *database* (`iTunes Library.itl`, `iTunes Music Library.xml`, `*.musiclibrary`, `Album Artwork/`) is the atomic item. The media files inside `iTunes Media/` take part in the music cleanup. |
+| App bundles | `*.app` |
+| Git repositories | a working tree containing `.git/`, or a bare repo |
+| Virtual machines | `*.vmwarevm`, `*.pvm`, `*.utm`, VMware folders with `.vmx` + `.vmdk` |
+| Also | `*.sparsebundle`, `*.fcpbundle`, `*.imovielibrary`, `*.logicx`, `*.band`, Time Machine `Backups.backupdb` (see Q2) |
+
+Files inside an atomic item never count as "a copy exists" for loose files by
+default. A loose photo that also exists inside a Photos library is kept, so you
+never have to open a library package to reach it. The report shows the overlap
+("2,300 photos also exist in 'Photos Library 2016', 8 GB").
+
+**Classification**, which decides what gets reorganized:
+- **Photos:** camera-like images (camera EXIF, RAW, or from DCIM/phone folders).
+- **Camera videos:** camera/phone metadata, a Live Photo pair, or DCIM.
+- **Music:** tagged music, or audio in music-library folders.
+
+Everything else keeps its original structure. That includes screenshots, web
+graphics, scans, images inside projects, movies, audiobooks, podcasts and voice
+memos. The plan preview shows exactly which files fall into which category, and
+the rules are adjustable.
+
+### 4.4 Similar photos (perceptual grouping)
+
+- For each Healthy or Suspect image: pHash and dHash (64-bit) computed *after*
+  applying EXIF orientation. Also stored: EXIF date and time, sub-seconds,
+  offset, camera make/model/serial, dimensions, an estimated JPEG quality from
+  the quantization tables, and software tags.
+- **Finding candidates** without comparing every pair: multi-index hashing,
+  where the 64-bit pHash is split into 8 bands. Two hashes within distance 7
+  must share at least one band exactly. Pairs with the same EXIF timestamp and
+  camera are added too.
+- **Classifying each pair** with an aligned similarity measure (SSIM) on cached
+  thumbnails:
+
+| Relation | Signals | Effect |
+|---|---|---|
+| `resave` / `recompressed` | same dimensions, near-identical structure and color, lower estimated JPEG quality and/or stripped EXIF | drop the worse copy **only if high confidence** |
+| `downscaled` | same aspect ratio (±0.5%); the larger copy resized down matches the smaller one; no tone shift, no crop; dates match or the small copy has no EXIF | drop the smaller copy **only if high confidence** |
+| `damaged_copy` | one copy is Corrupt or Suspect; the undamaged region matches the healthy copy | keep the healthy copy |
+| `edit` | different aspect ratio or crop (template match), tone or color shift, rotation, filename hints (`IMG_E1234`, `-edited`), editing software in EXIF | **keep both**, always |
+| `burst` | same camera, timestamps within about 2 s, consecutive numbers or Apple BurstUUID, small but real differences | **keep both**, always |
+| `similar` | anything else that is close | keep both, no question asked |
+
+Drops come only from directed "same picture, strictly worse copy" edges.
+`edit` and `burst` edges can never cause a drop, even through a chain of
+relations.
+
+**Timezones:** EXIF times have no timezone and QuickTime times are UTC, so date
+comparisons tolerate whole-hour offsets. Implausible camera dates (before 1995,
+or `2000-01-01`) are treated as unknown.
+
+### 4.5 Duplicate folders
+
+- Every directory gets three summaries, computed bottom-up:
+  - `tree_hash`: a Merkle hash over names and content, which finds **exact
+    copies**;
+  - `content_hash`: a hash of the sorted set of contents, which finds
+    **identical content that was renamed or reorganized**;
+  - a **MinHash** signature, which finds **near-identical** folders (overlap
+    weighted by bytes).
+- Only the **largest matching subtree** is reported, not each of its children.
+  Tiny folders are ignored (thresholds are configurable).
+- An example of what you'd see: *"Pictures/2014 Italy (38.2 GB) exists on 3
+  drives. The copy on 'Seagate 2016' has 12 extra files; the one on 'WD 2012'
+  has 3 that the others lack."*
+- **One click** resolves the whole folder. The default is **keep the best copy
+  plus the union of anything that exists only in the others**, so nothing is
+  lost.
+- Folder decisions come first and become per-file decisions marked "from folder
+  rule". A *keep folders intact* rule then makes later file-level choices
+  prefer the copy whose folder is already being kept. That stops a project
+  folder from being split across drives.
+
+### 4.6 Music
+
+**Recommendation on beets: use its libraries and ideas, not beets itself as the
+engine.**
+
+Beets is excellent, but its importer assumes it owns and changes the library.
+It moves files and writes tags, and it is built around an interactive prompt
+for each album. You need a non-interactive, resumable pipeline where sources
+stay read-only, every change is previewed first, and uncertain cases go to
+*your* review queue with a confidence level. Driving beets for that would mean
+using internal APIs that change between releases.
+
+Instead I'll use:
+- the same building blocks beets uses: `mediafile` (beets' own standalone tag
+  library on top of mutagen), Chromaprint and pyacoustid, and musicbrainzngs;
+- beets' best idea, **matching whole albums rather than single tracks**, which
+  is much more accurate.
+
+The archive will have a clean, standard layout that you can still point beets
+at later if you want.
+
+Pipeline:
+1. **Read tags** (ID3, MP4, Vorbis/FLAC, WMA, APE) and normalize them.
+2. **During the integrity decode, in the same pass:**
+   - Chromaprint fingerprint of the decoded audio;
+   - EBU R128 loudness;
+   - spectral cutoff, which flags "FLAC that was converted from MP3"
+     (a 16 kHz wall);
+   - a short Opus preview clip cached on the SSD, so review works with the
+     drive unplugged.
+3. **Group the same recording offline** by fingerprint similarity. Inside a
+   group, the "same version" test is all of the following:
+   - the fingerprints match over the full overlap;
+   - duration differs by less than 1 s;
+   - loudness differs by less than 1 LU;
+   - the titles don't conflict on version words (live, remix, remaster, radio
+     edit, acoustic, demo, mono, instrumental).
+
+   If any of these fails, the files are *different versions* and both are kept.
+   "Probably a remaster" (matching fingerprint, louder) is kept as both by
+   default and suggested in the review queue.
+4. **Quality preference** (configurable): lossless (FLAC/ALAC/WAV) >
+   high-bitrate lossy > low-bitrate lossy. Within a tier, Healthy beats Suspect
+   and higher bitrate wins. A "fake lossless" file ranks as its real source
+   quality.
+5. **Optional online identification**, off until you enable it:
+   - AcoustID (needs a free API key) and MusicBrainz (1 request per second,
+     with an identifying user-agent);
+   - every response is cached in the catalog, the queue resumes after a
+     restart, and the app works fully offline without it.
+
+   Results:
+   - a high-confidence album match fills gaps and corrects tags;
+   - a medium-confidence match goes to review as a suggestion;
+   - anything below that keeps the existing tags.
+6. **Organization** (template is configurable):
+   `Music/{albumartist}/{album} ({year})/{disc-}{track:02} - {title}.{ext}`
+   - Compilations go to `Music/Compilations/{album} ({year})/…`. A compilation
+     is detected from the compilation flag, a "Various Artists" album artist,
+     or many artists sharing one album.
+   - Featured artists stay in the title; the folder uses the album artist.
+   - Multi-disc albums get a disc prefix only when there is more than one disc.
+   - Untagged or unidentifiable tracks go to
+     `Music/_Unsorted/{drive}/{source folder}/`. They are never guessed.
+   - Embedded art stays as it is. Loose `cover.jpg`/`folder.jpg`/`front.jpg`
+     files travel with their album, keeping the largest one.
+   - App junk is skipped unless you opt in: `AlbumArt_{GUID}_*.jpg`,
+     `AlbumArtSmall.jpg`, `desktop.ini`, `.itl`/`.xml` databases.
+7. **Tag writing** is optional and happens on destination copies only. The new
+   hash is recorded and the original kept for provenance (§4.8).
+8. **Playlists:** `.m3u`/`.m3u8`, `.pls`, `.wpl`, `.xspf` and iTunes XML
+   playlists are parsed.
+   - Each entry is matched to a cataloged file, even when it uses old Windows
+     paths like `C:\Users\…\Music\…`, by matching the longest path suffix.
+   - Entries are then pointed at the **kept** file. If the MP3 in a playlist
+     lost to a FLAC, the rebuilt playlist points to the FLAC.
+   - Playlists are written as relative `.m3u8` files in `Music/_Playlists/`,
+     with a list of entries that couldn't be matched. Ratings and play counts
+     from iTunes XML are kept in the catalog and can optionally be written as
+     tags.
+
+### 4.7 Plan, layout and pre-flight
+
+Archive layout (each part is configurable; defaults shown):
+
+```
+Archive/
+├── README.txt                    explains this layout; readable without the app
+├── Photos/                       camera photos and camera videos
+│   ├── 2014/2014-07 Italy Trip/  IMG_1234.CR2 · IMG_1234.JPG · IMG_1234.xmp
+│   └── _Undated/<source folder>/
+├── Music/
+│   ├── Radiohead/OK Computer (1997)/01 - Airbag.flac
+│   ├── Compilations/ · _Unsorted/<drive>/<folder>/ · _Playlists/
+├── Files/<drive label>/<original path>/   documents, other images, atomic items, everything else
+├── _Quarantine/<drive label>/<original path>/   + QUARANTINE.html (why each file is here)
+└── _Archivist/   manifest.csv.gz · reports/ · catalog-backups/ · logs/ · superseded/
+```
+
+- **Photo layout options:**
+  - **date + event (default):** `{year}/{year}-{month} {event}`, where *event*
+    is the source folder name when it is meaningful (not `DCIM/100CANON`,
+    `Camera Roll`, `Pictures`, …);
+  - pure date: `{year}/{year}-{month}`;
+  - by origin: `{drive}/{original path}`.
+- **Photo date sources, in order:** EXIF, then QuickTime, then the filename
+  pattern (`IMG_20140712_…`, `2014-07-12 13.45.10`, WhatsApp `IMG-20140712-WA…`),
+  then the earliest mtime seen across all copies (marked *estimated*). Each
+  file's explanation says which source was used.
+- **Name collisions** get ` (2)`. Companions get the same suffix, so a unit
+  stays matched. Nothing is ever overwritten.
+- **The archived file's mtime** is the oldest mtime seen across all identical
+  copies, since that is the most likely original.
+- **`manifest.csv.gz`** lists every archived file: its hash and **every
+  original location on every drive**. Deduplication loses no information about
+  where things used to live, even without the app.
+- **Pre-flight checks**, each with a plain fix:
+  - free space, including a margin (default 5% + 10 GB);
+  - per-filesystem limits: FAT32's 4 GiB file size, name length (255 bytes on
+    ext4, 255 UTF-16 units on NTFS/exFAT), total path length, with a warning
+    above 250 characters for Windows/SMB access;
+  - characters illegal on the target or across platforms (portable names by
+    default), reserved Windows names (`CON`, `AUX`, …), trailing dots and
+    spaces;
+  - NFC normalization;
+  - **case-only collisions** on case-insensitive targets (exFAT, NTFS, SMB,
+    APFS). For example, `AC-DC` and `Ac-Dc` artist folders are unified to the
+    most common spelling.
+- **Export** to CSV and HTML.
+
+### 4.8 Execute and verify
+
+- **Per-drive queues.** The drive-swap planner uses a greedy set cover:
+  identical bytes can be read from *any* connected copy (healthiest and fastest
+  first), so the dashboard can say *"Connect these 3 drives to copy
+  everything. 'Old Laptop' isn't needed: all its kept data is on other
+  drives."*
+- **Each item:**
+  1. hash while reading the source and compare with the catalog hash (a
+     mismatch means the source changed or rotted, so try another copy or flag
+     it);
+  2. write to a temp file, `fsync`, rename;
+  3. preserve the timestamp, using sane permissions;
+  4. evict from cache, re-read and verify;
+  5. mark verified in a ledger row.
+
+  A failure gets one retry, then falls back to another source, then is
+  reported. Destination full means pause and notify. A crash mid-item is
+  resumed safely.
+- **Modified files** (tag writing): `archive_file` keeps `orig_blake3`
+  (source bytes, for provenance) and `cur_blake3` (bytes now on disk). Verify
+  always checks `cur_blake3`.
+- **Verify job:** re-hashes the whole archive and reports mismatches, missing
+  files and unexpected files. If a mismatched file still exists on a source, it
+  offers a re-copy. It can be scheduled monthly as a "scrub".
+- **Final report** (HTML + CSV), per drive:
+  - what was archived and where;
+  - duplicates skipped and where the kept copy went;
+  - flagged Suspect files;
+  - quarantined files with reasons;
+  - unreadable files and placeholders;
+  - junk skipped.
+- **NAS note.** Page-cache eviction applies to this PC, not to the NAS's own
+  cache, so the verify read can be served from the NAS's RAM. The NAS
+  filesystem's checksums and scrubs (btrfs/ZFS) cover the rest. The app
+  re-verifies again later, after the NAS cache has turned over.
+
+---
+
+## 5. Automatic resolution (the most important feature)
+
+### 5.1 Model
+
+A **group** is anything that needs a decision:
+- `exact`: same content in several places;
+- `unit`;
+- `near_photo` cluster;
+- `folder`;
+- `atomic`;
+- `music_recording`.
+
+Each member gets **keep / drop / quarantine / keep-flagged**. Each decision
+records:
+- **reason code and plain explanation;**
+- **rule trace:** which rule decided, and which rules tied;
+- **confidence:** high, medium or low;
+- **space at stake.**
+
+### 5.2 Rule chains (visible and reorderable in Settings)
+
+A rule chain works like a sort key: each rule either picks a winner or reports a
+tie and passes to the next rule.
+
+**Exact duplicates.** Choosing the keeper only decides *which path, name and
+date* the single kept copy gets; the bytes are identical, so this never needs
+review.
+1. Readable: no I/O errors on this instance.
+2. Healthiest drive, based on SMART and read errors seen during the scan.
+3. Keep folders intact: prefer the copy whose folder is being kept anyway.
+4. Most sensible path. The scoring is explainable:
+   - **penalties** for `backup`, `copy`, `old`, `tmp`, `recovered`,
+     `found.000`, `Copy of`, ` (1)`, `New Folder`, `untitled folder`,
+     Downloads, cache and thumbnail folders, hidden folders, and very deep
+     generic nesting;
+   - **credit** for meaningful names (dates, events) and original camera
+     structure.
+5. Oldest original date. Identical bytes share EXIF, so in practice this is the
+   oldest mtime.
+6. Deterministic tie-break (registration order, then path).
+
+**Near-duplicate photos.** The default is KEEP BOTH. A copy is dropped only with
+a high-confidence `damaged_copy`, `downscaled` or `recompressed` edge. The
+preference order is Healthy > Suspect > Corrupt, then higher resolution, then
+has EXIF, then larger file.
+
+**Conflicts** (for example, the higher-resolution copy is Suspect and the
+lower-resolution copy is Healthy) keep both and become review suggestions.
+
+**Music:** same-version test (§4.6), then format tier, then health, then
+bitrate.
+
+**No healthy copy anywhere:**
+- Suspect files are archived and flagged.
+- Corrupt files go to `_Quarantine`.
+- Unreadable files are reported, with "try ddrescue" if the drive is the
+  problem.
+
+### 5.3 Confidence
+
+- **High:** the evidence is objective and redundant. Examples: identical bytes;
+  same EXIF timestamp + same camera + matching pixels + strictly smaller; a
+  decoder error in one copy and a pixel match on the undamaged region of the
+  other.
+- **Medium:** most signals agree but one doesn't, for example a downscaled copy
+  whose EXIF date differs by a few minutes.
+- **Low:** close, but ambiguous.
+
+Only **high** confidence can drop anything. Medium and low confidence mean keep
+both, and the group goes to the review queue **only if** it would save more than
+a configurable amount (default 5 MB per group) or the rules conflicted.
+
+### 5.4 Explanations (examples)
+
+- "Kept the copy on *Seagate 2016*. The copy on *WD 2012* is identical, but that
+  drive has 12 reallocated sectors."
+- "Kept *Pictures/2014 Italy/IMG_1234.JPG*. *Backup Old/Copy of IMG_1234
+  (2).JPG* is byte-for-byte identical and its folder looks like a backup."
+- "Kept this photo (4032×3024). The other is the same picture at 1024×768 with
+  the camera info removed, probably an email or Facebook export."
+- "Kept this copy because the other one is truncated: its bottom 38% is gray."
+- "Kept both: burst shots taken 0.3 s apart, not duplicates."
+- "Quarantined: decoder error after 61% of the data, and no other copy exists on
+  any scanned drive."
+- "Kept the FLAC. The 128 kbps MP3 on *Old Laptop* is the same recording."
+- "Kept both: *Song (Live)* is 41 s longer and sounds different, so it's a
+  different version."
+
+### 5.5 Changing rules
+
+Re-resolving uses the database only and takes seconds. Before you save a rule
+change, it shows a diff: *"This change would alter 213 decisions (save 4.1 GB
+more)."* Rule sets are versioned. Your manual decisions always win over rules
+and survive re-resolution.
+
+### 5.6 Keeping your review time minimal
+
+1. Exact duplicates never reach you.
+2. Folder-level and unit-level decisions collapse thousands of file groups into
+   a handful.
+3. Drops need high confidence. Everything else defaults to keep, so the queue is
+   **optional**.
+4. The queue is sorted by *space saved × uncertainty*, with a running total
+   ("the top 20 groups hold 80% of the possible savings"). Stop at any time and
+   safe defaults apply to the rest.
+5. "Apply to all similar" turns one choice into a pattern, for example *"keep
+   the full-resolution copy from 'Pictures' over the 'Facebook Export' copy:
+   212 groups like this."* You see a preview before it applies.
+6. Spot-checks show a stratified random sample of auto-decisions per rule and
+   track accuracy ("downscaled-copy rule: 48/48 correct"). Once you trust a
+   rule, you can turn its spot-checks off.
+
+Summary banner: **"4,812 groups resolved automatically · 37 suggestions for you
+(would save 18 GB) · nothing is waiting on you."**
+
+---
+
+## 6. Database schema
+
+SQLite, WAL mode, `foreign_keys=ON`, `synchronous=NORMAL`. In WAL mode a power
+loss can lose the last second of work but never corrupts the database; the
+copy ledger is still safe because each item is verified before it is committed.
+
+Timestamps are ISO-8601 UTC. JSON columns are `TEXT`. Expect roughly 0.5 KB of
+catalog per file; thumbnails and previews are separate (§7.4).
+
+```sql
+-- ───────────── Settings, auth, schema ─────────────
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+CREATE TABLE setting  (key TEXT PRIMARY KEY, value TEXT NOT NULL);           -- JSON values; includes dry_run=true
+CREATE TABLE web_session (token_hash BLOB PRIMARY KEY, created_at TEXT, expires_at TEXT, user_agent TEXT);
+
+-- ───────────── Devices and volumes ─────────────
+CREATE TABLE disk (
+  id INTEGER PRIMARY KEY,
+  serial TEXT, serial_trusted INTEGER NOT NULL DEFAULT 0,   -- many USB bridges fake or share serials
+  wwn TEXT, model TEXT, vendor TEXT,
+  size_bytes INTEGER NOT NULL, rotational INTEGER,
+  first_seen TEXT NOT NULL, last_seen TEXT
+);
+CREATE TABLE volume (
+  id INTEGER PRIMARY KEY,
+  label TEXT NOT NULL,                       -- your friendly name
+  role TEXT NOT NULL CHECK (role IN ('source','destination')),
+  disk_id INTEGER REFERENCES disk(id),
+  fs_type TEXT, fs_uuid TEXT, fs_label TEXT,
+  part_uuid TEXT, part_number INTEGER, part_offset INTEGER, size_bytes INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,                 -- JSON identity evidence (root listing hash, sampled files…)
+  identity_state TEXT NOT NULL,              -- confirmed | auto | needs_confirmation
+  encryption TEXT,                           -- NULL | bitlocker | luks | filevault | apfs_encrypted | unknown
+  image_of INTEGER REFERENCES volume(id),    -- set if this volume is a ddrescue image of another
+  image_path TEXT,
+  scan_state TEXT NOT NULL DEFAULT 'never',  -- never | inventoried | deep | deep_partial
+  last_scan_at TEXT,
+  file_count INTEGER, total_bytes INTEGER,
+  unique_bytes INTEGER,                      -- cached: bytes whose content exists on no other volume
+  pending_bytes INTEGER,                     -- bytes awaiting a reconnect to confirm matches
+  created_at TEXT NOT NULL
+);
+CREATE TABLE connection (                    -- one row per attach
+  id INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL REFERENCES volume(id),
+  dev_path TEXT, mount_path TEXT, attached_at TEXT NOT NULL, detached_at TEXT,
+  bus TEXT,                                  -- usb | sata | nvme | loop
+  link_mbps INTEGER,                         -- 480 / 5000 / 10000 / SATA 1500/3000/6000
+  usb_driver TEXT,                           -- uas | usb-storage
+  device_usb_version TEXT,                   -- what the device claims to support
+  measured_read_mbps REAL, slow_port INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE smart_snapshot (
+  id INTEGER PRIMARY KEY, disk_id INTEGER NOT NULL REFERENCES disk(id), taken_at TEXT NOT NULL,
+  verdict TEXT NOT NULL,                     -- good | caution | at_risk | unknown
+  passed INTEGER, reallocated INTEGER, pending INTEGER, uncorrectable INTEGER,
+  crc_errors INTEGER, power_on_hours INTEGER, temp_c INTEGER, raw_json TEXT
+);
+
+-- ───────────── Catalog: directories, file instances, unique contents ─────────────
+CREATE TABLE dir (
+  id INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL REFERENCES volume(id),
+  parent_id INTEGER REFERENCES dir(id),
+  name_raw BLOB NOT NULL,                    -- exact bytes from the filesystem
+  name TEXT NOT NULL,                        -- NFC
+  path TEXT NOT NULL,                        -- NFC, relative to the volume root
+  scan_state TEXT NOT NULL,                  -- pending | done | error | skipped_junk
+  atomic_item_id INTEGER REFERENCES atomic_item(id),
+  n_files INTEGER, n_bytes INTEGER,          -- subtree totals
+  tree_hash BLOB, content_hash BLOB, minhash BLOB
+);
+CREATE INDEX dir_parent ON dir(parent_id);
+CREATE INDEX dir_vol_path ON dir(volume_id, path);
+CREATE INDEX dir_content ON dir(content_hash);
+
+CREATE TABLE content (                       -- one row per distinct byte sequence
+  id INTEGER PRIMARY KEY,
+  blake3 BLOB NOT NULL UNIQUE,               -- 32 bytes
+  size INTEGER NOT NULL,
+  health TEXT NOT NULL DEFAULT 'unchecked',  -- unchecked | healthy | suspect | corrupt
+  health_reasons TEXT,                       -- JSON [{code, detail}]
+  checker_version INTEGER, checked_at TEXT
+);
+CREATE TABLE file (                          -- one row per file instance on a volume
+  id INTEGER PRIMARY KEY,
+  volume_id INTEGER NOT NULL REFERENCES volume(id),
+  dir_id INTEGER NOT NULL REFERENCES dir(id),
+  name_raw BLOB NOT NULL, name TEXT NOT NULL, ext TEXT,
+  size INTEGER NOT NULL, mtime_ns INTEGER, ctime_ns INTEGER, btime_ns INTEGER,
+  inode INTEGER, nlink INTEGER,
+  kind TEXT,                                 -- photo | raw | image | video | audio | document | archive | other
+  category TEXT,                             -- photo | camera_video | music | files (drives the layout)
+  flags INTEGER NOT NULL DEFAULT 0,          -- bitmask: junk, symlink, placeholder, efs, decmpfs, hardlink_dup, in_trash
+  partial_hash BLOB,                         -- 16 bytes
+  content_id INTEGER REFERENCES content(id),
+  hash_state TEXT NOT NULL DEFAULT 'none',   -- none | partial | full | pending_reconnect | error
+  read_error TEXT,
+  atomic_item_id INTEGER REFERENCES atomic_item(id),
+  unit_id INTEGER REFERENCES unit(id),
+  last_seen_scan INTEGER
+);
+CREATE INDEX file_size_partial ON file(size, partial_hash);
+CREATE INDEX file_content ON file(content_id);
+CREATE INDEX file_dir ON file(dir_id);
+CREATE VIRTUAL TABLE file_search USING fts5(name, path, content='', tokenize='unicode61 remove_diacritics 2');
+
+CREATE TABLE io_error (
+  id INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL, file_id INTEGER, dir_id INTEGER,
+  ts TEXT NOT NULL, op TEXT, errno INTEGER, message TEXT, attempts INTEGER
+);
+
+-- ───────────── Media metadata (per content: computed once) ─────────────
+CREATE TABLE image_meta (
+  content_id INTEGER PRIMARY KEY REFERENCES content(id),
+  width INTEGER, height INTEGER, orientation INTEGER,
+  taken_at TEXT, taken_at_source TEXT,       -- exif | quicktime | filename | mtime
+  subsec INTEGER, tz_offset TEXT,
+  make TEXT, model TEXT, body_serial TEXT, lens TEXT, software TEXT,
+  gps_lat REAL, gps_lon REAL,
+  jpeg_quality INTEGER, phash INTEGER, dhash INTEGER,
+  burst_id TEXT, live_photo_id TEXT, edit_hint TEXT,
+  thumb_path TEXT, preview_path TEXT
+);
+CREATE INDEX image_taken ON image_meta(taken_at, model);
+CREATE TABLE phash_band (band INTEGER, value INTEGER, content_id INTEGER, PRIMARY KEY (band, value, content_id)) WITHOUT ROWID;
+CREATE TABLE video_meta (
+  content_id INTEGER PRIMARY KEY REFERENCES content(id),
+  duration_s REAL, width INTEGER, height INTEGER, codec TEXT, creation_time TEXT,
+  make TEXT, model TEXT, live_photo_id TEXT, preview_path TEXT
+);
+CREATE TABLE audio_meta (
+  content_id INTEGER PRIMARY KEY REFERENCES content(id),
+  codec TEXT, lossless INTEGER, bitrate INTEGER, sample_rate INTEGER, bit_depth INTEGER, channels INTEGER,
+  duration_s REAL, loudness_lufs REAL, cutoff_hz INTEGER, drm INTEGER NOT NULL DEFAULT 0,
+  fingerprint BLOB,                          -- raw Chromaprint, compressed
+  tags TEXT,                                 -- JSON, normalized original tags
+  art_hash BLOB, preview_clip TEXT
+);
+
+-- ───────────── Structure: units and atomic items ─────────────
+CREATE TABLE atomic_item (
+  id INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL, root_dir_id INTEGER NOT NULL REFERENCES dir(id),
+  kind TEXT NOT NULL,                        -- photos_library | lightroom | itunes_db | app | git | vm | sparsebundle | time_machine …
+  name TEXT, n_files INTEGER, n_bytes INTEGER,
+  layout_hash BLOB,                          -- over (relpath, size): cheap candidate test
+  tree_hash BLOB                             -- over (relpath, content): exact identity
+);
+CREATE TABLE unit (id INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL, kind TEXT NOT NULL, stem TEXT);
+CREATE TABLE unit_member (unit_id INTEGER NOT NULL REFERENCES unit(id), file_id INTEGER NOT NULL REFERENCES file(id),
+  role TEXT NOT NULL,                        -- primary | raw | jpeg | sidecar | live_video | edited
+  PRIMARY KEY (unit_id, file_id));
+
+-- ───────────── Analysis and decisions ─────────────
+CREATE TABLE relation (                      -- pairwise evidence between two contents
+  a INTEGER NOT NULL, b INTEGER NOT NULL,
+  kind TEXT NOT NULL,                        -- resave | recompressed | downscaled | damaged_copy | edit | burst | similar | same_recording | other_version
+  better INTEGER,                            -- which side is the better copy (a or b), if directional
+  confidence TEXT NOT NULL, score REAL, details TEXT,
+  PRIMARY KEY (a, b, kind)
+);
+CREATE TABLE dgroup (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,                        -- exact | unit | near_photo | folder | atomic | music_recording
+  key TEXT,                                  -- e.g. content id, or the root dirs being compared
+  status TEXT NOT NULL,                      -- auto | suggested | needs_review | user | stale
+  confidence TEXT, savings_bytes INTEGER,
+  explanation TEXT, rule_trace TEXT, rules_version INTEGER, updated_at TEXT
+);
+CREATE TABLE dgroup_member (
+  group_id INTEGER NOT NULL REFERENCES dgroup(id),
+  ref_type TEXT NOT NULL,                    -- file | unit | dir | atomic | content
+  ref_id INTEGER NOT NULL,
+  decision TEXT NOT NULL,                    -- keep | drop | quarantine | keep_flagged
+  suggested TEXT,                            -- what the engine would do with more confidence
+  reason_code TEXT, reason TEXT, rank INTEGER,
+  PRIMARY KEY (group_id, ref_type, ref_id)
+);
+CREATE TABLE decision_log (                  -- powers undo, and protects manual choices from re-resolution
+  id INTEGER PRIMARY KEY, ts TEXT NOT NULL, group_id INTEGER NOT NULL,
+  actor TEXT NOT NULL,                       -- rules | user | bulk | spot_check
+  bulk_id INTEGER, before TEXT, after TEXT, undone_at TEXT
+);
+CREATE TABLE rule (id INTEGER PRIMARY KEY, chain TEXT NOT NULL, position INTEGER NOT NULL,
+  key TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, params TEXT);
+CREATE TABLE spot_check (id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, rule_key TEXT,
+  asked_at TEXT, verdict TEXT, note TEXT);  -- verdict: correct | wrong | unsure
+
+-- ───────────── Music ─────────────
+CREATE TABLE album (id INTEGER PRIMARY KEY, album_artist TEXT, title TEXT, year INTEGER,
+  disc_count INTEGER, compilation INTEGER, mb_release_id TEXT,
+  source TEXT, confidence TEXT);             -- source: tags | musicbrainz | acoustid
+CREATE TABLE track (content_id INTEGER PRIMARY KEY REFERENCES content(id), album_id INTEGER REFERENCES album(id),
+  disc INTEGER, number INTEGER, title TEXT, artist TEXT, mb_recording_id TEXT,
+  final_tags TEXT, tag_diff TEXT, status TEXT); -- status: organized | unsorted | review
+CREATE TABLE lookup_cache (service TEXT NOT NULL, key TEXT NOT NULL, status TEXT, response TEXT, fetched_at TEXT,
+  PRIMARY KEY (service, key));
+CREATE TABLE playlist (id INTEGER PRIMARY KEY, file_id INTEGER REFERENCES file(id), format TEXT, name TEXT);
+CREATE TABLE playlist_entry (playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL, raw TEXT,
+  content_id INTEGER, status TEXT, PRIMARY KEY (playlist_id, pos));
+
+-- ───────────── Plan, execution, verification ─────────────
+CREATE TABLE plan (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL,
+  status TEXT NOT NULL,                      -- draft | approved | running | done | stale | superseded
+  settings TEXT, catalog_rev INTEGER NOT NULL, totals TEXT, approved_at TEXT);
+CREATE TABLE plan_item (
+  id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL REFERENCES plan(id),
+  action TEXT NOT NULL,                      -- copy | copy_flagged | quarantine | skip_duplicate | skip_junk | skip_unreadable
+  content_id INTEGER, src_file_id INTEGER,   -- chosen instance (gives the name, path and date)
+  alt_src TEXT,                              -- JSON list of other instances with identical bytes
+  dest_path TEXT, size INTEGER, mtime_ns INTEGER,
+  group_id INTEGER, explanation TEXT,
+  state TEXT NOT NULL DEFAULT 'pending',     -- pending | copying | verified | failed | skipped
+  attempts INTEGER NOT NULL DEFAULT 0, error TEXT
+);
+CREATE INDEX plan_item_state ON plan_item(plan_id, state);
+CREATE TABLE archive_file (
+  id INTEGER PRIMARY KEY, dest_path TEXT NOT NULL UNIQUE, content_id INTEGER, plan_item_id INTEGER,
+  orig_blake3 BLOB NOT NULL, cur_blake3 BLOB NOT NULL, size INTEGER, mtime_ns INTEGER,
+  written_at TEXT, verified_at TEXT, modified_reason TEXT  -- e.g. 'tags_written'
+);
+CREATE TABLE verify_run (id INTEGER PRIMARY KEY, started_at TEXT, finished_at TEXT,
+  checked INTEGER, ok INTEGER, mismatched INTEGER, missing INTEGER, unexpected INTEGER, report_path TEXT);
+
+-- ───────────── Jobs and events ─────────────
+CREATE TABLE job (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,                        -- inventory | deep_scan | image | analyze | music_lookup | plan | execute | verify | backup
+  volume_id INTEGER, plan_id INTEGER,
+  state TEXT NOT NULL,                       -- queued | running | paused | waiting_for_drive | done | failed | cancelled
+  pause_reason TEXT,                         -- user | drive_disconnected | io_errors | destination_full | reboot
+  params TEXT, checkpoint TEXT, progress TEXT,
+  created_at TEXT, started_at TEXT, heartbeat_at TEXT, finished_at TEXT, error TEXT
+);
+CREATE TABLE event (                         -- repeats bump count instead of adding rows
+  id INTEGER PRIMARY KEY, job_id INTEGER, volume_id INTEGER,
+  level TEXT, code TEXT, message TEXT, count INTEGER NOT NULL DEFAULT 1, first_ts TEXT, last_ts TEXT
+);
+CREATE TABLE catalog_backup (id INTEGER PRIMARY KEY, ts TEXT, path TEXT, size INTEGER, integrity_ok INTEGER);
+```
+
+Key design points:
+
+- **`content` vs `file`.** Health, EXIF, pHash and fingerprints belong to the
+  bytes, so they are computed once for each content. This is what makes "check
+  one file per exact-hash group" automatic.
+- **`catalog_rev`** goes up whenever scans or decisions change. Any plan built on
+  an older revision is shown as **stale** and can't be executed until you
+  re-approve it. You approve the diff, not the whole plan again.
+- **`alt_src`** is what lets the executor copy from whichever identical copy is
+  connected.
+
+---
+
+## 7. UI screens
+
+The layout is mobile-first and adapts to desktop. On phones there is a bottom
+tab bar: **Home · Drives · Review · Jobs · More**. The app can be installed to
+the home screen (web app manifest). Every screen has a one-line *"What this
+means"* explanation, with ⓘ tooltips on terms like *SMART* and *partial hash*.
+
+### 7.1 Screens
+
+| # | Screen | Purpose |
+|---|---|---|
+| 1 | **Login** | Password only; rate-limited. |
+| 2 | **Home** | The *next step* card, totals, running jobs with live progress, and alerts (slow port, health, pending reconnects). |
+| 3 | **Drives** | One card per disk, with its volumes. Connection state, speed badge, health badge, last scan, files, size, **only-on-this-drive** amount, encryption. Sorted by risk. |
+| 4 | **Drive detail** | SMART explained in plain words, connection history, scan history, error summary (grouped, not raw), largest folders, what's unique here, pending work, "Image with ddrescue". |
+| 5 | **Identify drive** (modal) | "New drive: give it a name" or "Is this *WD Passport 2014*?" with the evidence. Also shows the unlock steps for encrypted volumes. |
+| 6 | **Jobs** | Queue and history: progress, speed, ETA, limiting factor, pause/resume/cancel, grouped log. |
+| 7 | **Browse and search** | Per-drive folder tree with duplicate shading. Search by name, path or hash. *Where are all copies of this file?* and *Which drives have this folder?* File drawer: all instances, health, metadata, decision. |
+| 8 | **Health** | Grade counts by type. Damaged files with a thumbnail of the damage and *"good copy exists: yes/no"*. |
+| 9 | **Duplicates overview** | The summary banner, then tabs: Exact · Similar photos · Folders · Libraries · Music. Each tab shows counts, space saved and a drill-down to any decision and its explanation, with an override. |
+| 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. |
+| 11 | **Review queue** | The fast review screen (wireframes below). |
+| 12 | **Spot-check** | Same UI as the review queue, showing auto-decisions with ✓ correct / ✗ wrong, and per-rule accuracy. |
+| 13 | **Music** | Browse by artist and album as it *will* be. Before→after folder and tag diff, unsorted list, playlists and unmatched entries, summary line. |
+| 14 | **Plan** | Final archive tree with totals, pre-flight results, flagged and quarantined items, layout options, Export, **Approve**. |
+| 15 | **Execute** | Per-drive copy queues, the drive-swap planner, verify status, failures. |
+| 16 | **Reports** | Final, quarantine and verify reports, catalog backups. |
+| 17 | **Settings** | Rule chains (drag to reorder, with a diff preview), thresholds, junk and atomic patterns, layout templates, music preferences, online lookups, notifications, cache sizes, password, **dry-run switch**, Safety check. |
+
+### 7.2 Wireframes
+
+**Home** (stacks to a single column on a phone):
+```
+┌─ Archivist ───────────────────────────────────────── DRY RUN ● ─┐
+│ NEXT STEP                                                       │
+│ ▶ Connect "Seagate 2012". 140 GB on it exists nowhere else,     │
+│   and its health has been getting worse.             [Details]  │
+├─────────────────────────────────────────────────────────────────┤
+│ 14 drives · 9 deep-scanned · 6.2 TB found · 2.1 TB unique       │
+│ Duplicates: 4,812 resolved automatically · 37 suggestions       │
+│ Health: 312 damaged photos, 201 of them have a good copy        │
+├─ RUNNING ───────────────────────────────────────────────────────┤
+│ Deep scan · WD Passport 2014        ████████████░░░░  78%       │
+│ 112 MB/s · 41,220 / 52,800 files · about 38 min left            │
+│ Limited by: drive speed                               [Pause]   │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Drive card:**
+```
+┌─────────────────────────────────────────────────────────────────┐
+│ WD Passport 2014 – Photos                         ● Connected   │
+│ WDC WD20NMVW · NTFS · 2.0 TB · 1 volume                         │
+│ ⚠ Connected at USB 2 (480 Mb/s), but this drive supports USB 3. │
+│   Use a blue USB 3 port: scans will be about 4× faster.         │
+│ Health ● Good: SMART passed, 0 bad sectors, 3.1 years powered on│
+│ Last scan 12 Nov · 182,400 files · 1.42 TB                      │
+│ Only on this drive: 312 GB  ▲ most at risk                      │
+│ [Scan]  [Details]                                               │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Review queue, desktop:**
+```
+┌ Review · 12 of 37 · this group saves 2.4 MB · total left 18 GB ──── [U] Undo ┐
+│ Similar photos: is the smaller one just a copy?                              │
+│ ┌──────────────────── 1 ─────────────────┐ ┌──────────────── 2 ─────────────┐│
+│ │                                        │ │                                ││
+│ │           [ large preview ]            │ │       [ large preview ]        ││
+│ │                                        │ │                                ││
+│ └────────────────────────────────────────┘ └────────────────────────────────┘│
+│ ● Healthy · 4032×3024 · 3.1 MB            ● Healthy · 2048×1536 · 0.6 MB     │
+│ Canon EOS 70D · 2014-07-12 14:03:11       no camera info                     │
+│ WD Passport 2014                          Old Laptop                         │
+│ Pictures/2014 Italy/IMG_1234.JPG          Desktop/fb export/IMG_1234.jpg     │
+│ Suggestion: keep 1. Photo 2 looks like a downscaled export, but its file     │
+│ date is 3 days later and it has no camera info, so I'm asking.               │
+│ [1] keep 1  [2] keep 2  [B] keep both  [S] skip  [Z] zoom/flip  [←][→] move  │
+│ [A] apply "keep full-res over 'fb export'" to all 212 groups like this…      │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+Zoom (Z) shows a synced 100% crop. Space flips between the two images at the
+same position, which makes damage or recompression easy to spot. Full
+resolution needs the drive to be connected; otherwise cached previews are
+used and the screen says so. For music, each card has an audio player, and an
+A/B switch keeps the playback position when you switch.
+
+**Review queue, phone:**
+```
+┌─────────────────────────┐
+│ 12 / 37 · saves 2.4 MB  │
+│ ┌─────────────────────┐ │
+│ │                     │ │   tap photo  → flip 1 ⇄ 2 (same position)
+│ │     [ photo 1 ]     │ │   pinch      → synced zoom
+│ │                     │ │   long-press → full details
+│ └─────────────────────┘ │
+│ 1 of 2 · ● Healthy      │
+│ 4032×3024 · WD 2014     │
+│ Suggest: keep 1         │
+│ ─────────────────────── │
+│ swipe →  accept         │
+│ swipe ←  keep both      │
+│ swipe ↑  skip           │
+│ [Keep 1][Keep 2][Both]  │
+└─────────────────────────┘
+```
+Every decision shows an undo toast for 5 seconds and is listed under Review →
+History, where any decision can be undone until execution.
+
+**Plan:**
+```
+Plan #3 (draft) · 1.92 TB to copy · 182,410 files · saves 1.1 TB vs. copying everything
+✓ Free space: 3.6 TB free; needs 1.92 TB + margin
+⚠ 14 paths over 250 characters will be shortened                        [list]
+✓ No case-only name collisions · ✓ All names valid on ext4 · ✓ NFC
+▸ Photos/        612 GB   148,201 files   (layout: date + event)    [change]
+   ▸ 2014/  ▸ 2014-07 Italy Trip/   ← from WD 2014: Pictures/2014 Italy
+▸ Music/         188 GB    31,402 tracks · 2,100 duplicates removed · 85 suggestions
+▸ Files/         1.1 TB    per drive, original structure
+▸ _Quarantine/   240 MB    96 files                                   [why?]
+Flagged (Suspect, no better copy): 41 files                           [list]
+[Export CSV] [Export HTML]                                  [Approve plan…]
+```
+
+### 7.3 API and live updates
+
+- REST JSON under `/api/…`. TypeScript types are generated from the FastAPI
+  OpenAPI schema.
+- `GET /api/events` is an SSE stream of job progress, drive attach/detach and
+  alerts.
+- Source files are only ever served by `file_id`, never by path, so a request
+  can't traverse outside the catalog. Previews come from the SSD cache. RAW and
+  HEIC are converted to JPEG for browsers.
+
+### 7.4 Caches (internal SSD, configurable caps)
+
+| Cache | Size |
+|---|---|
+| Thumbnails, 256 px | about 15 KB each |
+| Review previews, 1600 px | about 150 KB each; for example ~15 GB per 100k photos |
+| Audio preview clips, 30 s Opus | about 250 KB each |
+
+Previews are generated during the deep scan, so review and planning work with
+every drive unplugged. If the SSD is small, previews can be limited to photos
+in near-duplicate candidate sets, at the cost of a second read during review.
+
+---
+
+## 8. Deployment
+
+### 8.1 Setup script (`deploy/setup.sh`, idempotent, Debian 12 / Ubuntu 22.04+)
+
+1. Install packages:
+   - imaging, audio and metadata: python3-venv, ffmpeg, flac,
+     libchromaprint-tools, libimage-exiftool-perl, libjpeg-turbo-progs;
+   - device and filesystem tools: smartmontools, gddrescue, ntfs-3g,
+     exfatprogs, hfsprogs, cryptsetup, libfvde-utils, apfs-fuse (from Ubuntu
+     universe; built from source on Debian if it isn't packaged).
+
+   Then create a venv in `/opt/archivist` and install the app.
+2. Create the `archivist` user and the directories
+   `/var/lib/archivist/{catalog,cache,logs,backups}` (on the SSD),
+   `/srv/archivist/src`, `/srv/archivist/dest`.
+3. Record the **system disk** (and later the destination) in the write
+   allowlist. Install the **udev read-only rule** and re-trigger it for
+   already-attached disks.
+4. Install the units: `archivist-helper`, `archivist-worker` (with
+   `AmbientCapabilities=CAP_DAC_READ_SEARCH`, `Nice=10`, systemd sandboxing)
+   and `archivist-web`. Enable them on boot with `Restart=always`.
+5. Disable things that could write to or interfere with source drives:
+   - mdadm auto-assembly (`AUTO -all`) and LVM auto-activation;
+   - udisks2 and gvfs automounting;
+   - tracker and baloo (only present if a desktop is installed);
+   - updatedb: add `/srv/archivist` to `PRUNEPATHS`;
+   - USB autosuspend for storage;
+   - smartd scans of removable disks (the app reads SMART itself);
+   - a check for any Samba/NFS export or antivirus on-access scanner covering
+     `/srv/archivist/src`.
+6. `archivist set-password`. Choose the bind address. Set up the firewall
+   (ufw: allow the port from the LAN subnet only). The app also rejects any
+   client IP that isn't private (RFC 1918, link-local, ULA). Optionally
+   generate a self-signed HTTPS certificate.
+7. Run `archivist doctor`. It prints the safety checklist, green or red.
+
+`docs/SETUP.md` explains every step and why, plus how to undo it.
+
+### 8.2 Read-only mounting by filesystem
+
+| Filesystem | Driver and options | Notes |
+|---|---|---|
+| NTFS | kernel `ntfs3`: `ro`, falling back to `ntfs-3g -o ro` | Hibernated or "Fast Startup" volumes mount read-only fine. Never use `remove_hiberfile`. EFS-encrypted files are reported, not read. OneDrive placeholders are detected. |
+| exFAT | kernel `exfat`: `ro,iocharset=utf8` | |
+| FAT32 | `vfat`: `ro,utf8,shortname=mixed` | |
+| HFS+ | kernel `hfsplus`: `ro` | Names are NFD, so NFC comparison matters here. macOS-compressed (decmpfs) files can't be read by Linux and are flagged. CoreStorage/FileVault 2 volumes need `fvdemount` (read-only). |
+| APFS | `apfs-fuse` (read-only by design) | **Limitations:** FUSE is slower; encrypted volumes need the password, and T2/Apple-silicon *internal* disks can't be read off-machine; Fusion drives are unsupported; snapshots and Time Machine-on-APFS are only partly browsable; it's less battle-tested, though our integrity checks will catch bad reads. For important APFS drives, the safest route is a ddrescue image first, then scanning the image. |
+| ext2/3/4 | `ro,noload` | Without `noload`, a read-only mount *still replays the journal*. |
+| XFS | `ro,norecovery` | |
+| Btrfs | `ro,rescue=nologreplay` | |
+| md RAID / LVM (old NAS disks) | `mdadm --assemble --readonly`, `vgchange -ay --readonly` | Manual, guided. See Q2. |
+| BitLocker | `cryptsetup open --type bitlk --readonly` | Password or recovery key. |
+| LUKS | `cryptsetup open --readonly` | |
+| VeraCrypt / unknown | — | No recognizable filesystem plus high-entropy data is shown as "possibly an encrypted container, or damaged". |
+
+All mounts also get `noatime,nosuid,nodev,noexec`, and the block device is
+already read-only (§2.1). Tip from experience: connect each drive through the
+enclosure it was formatted in. Some enclosures use 4K logical sectors, so the
+same disk in a different enclosure shows a broken partition table.
+
+### 8.3 Connection speed
+
+Detected from sysfs:
+- USB link: `…/speed` reports 480 / 5000 / 10000 / 20000 Mb/s;
+- driver: UAS or the older usb-storage;
+- SATA link speed from `ata_link`;
+- NVMe.
+
+A **slow-port warning** appears when the link is USB 2 and either the device
+looks USB 3-capable, or the PC has a free USB 3 port, or the measured read
+speed hits the USB 2 ceiling (about 35–40 MB/s). Rough read speeds for one full
+pass of a 2 TB HDD: USB 2 at ~35 MB/s takes about 16 h; USB 3 at ~130 MB/s
+takes about 4.5 h.
+
+### 8.4 Background reliability
+
+- The worker writes a heartbeat. On start, any job that was `running` is
+  re-queued and continues from its checkpoint, or waits for its drive.
+- **Nightly catalog backup.** SQLite's online backup API, then
+  `PRAGMA integrity_check` on the copy, then compression. Copies go to the SSD
+  (keep 14) and to `Archive/_Archivist/catalog-backups/` when the destination
+  is connected (keep 14 daily + 12 monthly). If the destination wasn't
+  connected, the backup is caught up when it reconnects.
+- **ntfy notifications** (optional): scan finished, drive disconnected, I/O
+  errors or job paused, plan ready, copy finished, verify mismatch, backup
+  failed. Messages contain drive labels only, no file paths. Use a random topic
+  name, or self-host ntfy.
+
+---
+
+## 9. Testing
+
+### 9.1 Synthetic dataset generator (`archivist-testdata`)
+
+The generator is deterministic (seeded) and scalable with `--scale`. It writes
+a set of fake drives together with a **ground-truth manifest** (JSON) that
+states the intended relationship of every file.
+
+The fake drives exist in two forms:
+- **as directories**, for fast unit and integration tests;
+- **as real filesystem images** (NTFS, exFAT, FAT32, HFS+, ext4, and one ext4
+  with a *dirty journal*). These are mounted through the real loop-device
+  mount stack. They need root, so they run on your box or in a VM.
+
+Contents:
+
+- **Photos:**
+  - procedurally generated images (texture, shapes, noise, so perceptual
+    hashes behave realistically) with full EXIF;
+  - HEIC; DNG built from synthetic sensor data; CC0 sample CR2/NEF/ARW files
+    if they can be downloaded, otherwise those tests skip;
+  - exact copies under other names and folders, re-saves at lower quality,
+    downscales, EXIF-stripped copies, crops, filters, rotations (EXIF vs
+    physical);
+  - bursts 0.2 s apart, RAW+JPG pairs, sidecars, Live Photo pairs with
+    ContentIdentifiers.
+- **Damage:**
+  - truncation at 5–95%, with and without a fake EOI marker added back;
+  - zeroed sectors mid-file, flipped bits in compressed data, broken headers;
+  - all-zero files, zero-byte files, trailing garbage.
+- **False-positive traps:** night skies, gray walls, white-out, screenshots
+  with flat areas, MPF multi-picture JPEGs, vendor trailers.
+- **Music:**
+  - synthetic "songs" (distinct melodies) in FLAC, ALAC, WAV, MP3 320/128,
+    AAC and OGG;
+  - live / remaster / radio-edit variants (tempo change, louder master,
+    shortened);
+  - complete, missing and wrong tags; compilations, multi-disc albums,
+    featured artists, `AC/DC`-style illegal characters;
+  - iTunes, WMP (`AlbumArt_{GUID}`, `desktop.ini`) and Winamp folder styles;
+  - m3u with Windows absolute paths, pls, iTunes XML;
+  - truncated or bit-flipped audio; a fake `.m4p` with a `drms` entry.
+- **Videos:** ffmpeg test clips, a truncated MP4, and an MP4 missing its moov.
+- **Structure:**
+  - fake Photos libraries, Lightroom catalogs, iTunes folders, .app bundles,
+    real git repos and VMware folders, duplicated and near-duplicated across
+    drives;
+  - duplicated folder trees with renames and 98% overlap; nested
+    duplicates;
+  - all the junk files;
+  - NFD vs NFC names, emoji, Windows-illegal names, case-only differences,
+    very long paths;
+  - hard links, symlinks, symlink loops, placeholder stubs.
+
+### 9.2 What the tests measure
+
+- **Hard invariants**, where any failure fails the build:
+  - the **no-loss invariant** (property-based tests with Hypothesis);
+  - no burst shot or edit is ever dropped;
+  - exact-duplicate detection is 100%;
+  - **the source filesystem images are byte-identical (SHA-256) before and
+    after a full run**, including the dirty-journal ext4 image;
+  - no write to any source path is possible through the app's I/O layer.
+- **Accuracy reports**, with thresholds tracked per phase:
+  - precision and recall for corrupt detection, with a separate false-positive
+    rate on the traps;
+  - a confusion matrix for near-duplicate classification;
+  - music same-version vs different-version accuracy;
+  - folder duplicate detection;
+  - atomic item detection.
+- **Fault injection:**
+  - disconnect mid-scan (remove the loop device): the job pauses with one log
+    entry and resumes after reattach;
+  - bad sectors via device-mapper `dm-dust`/`dm-flakey`: per-file errors, then
+    the failing-drive pause;
+  - `kill -9` of the worker at random points during copy: after restart, the
+    destination is consistent and every file is verified.
+- **UI:** Playwright tests for the review queue keyboard and touch gestures,
+  undo, and the main flows at phone and desktop sizes.
+
+---
+
+## 10. Build phases
+
+Each phase ends with tests passing, a short "try it on one real drive"
+checklist, and me waiting for your feedback. **Phases 1–3 together are a
+complete first version**: a full catalog, health report and duplicate map of
+every drive, with nothing copied yet.
+
+| Phase | Builds | Try on a real drive |
+|---|---|---|
+| **1. Foundation** | Setup script and guide, root helper, udev rule, `doctor`. Catalog and migrations. Drive detection, identity, encryption detection, SMART, link speed. Inventory and hashing (smart policy), junk rules, NFC, placeholders. Resumable jobs, disconnect handling, worker. Web: login, Home, Drives, Drive detail, Jobs, Browse/Search. ntfy. Nightly backup. Generator framework with files, folders, junk, Unicode, dups and atomic structures. | Install on the box, run `doctor`, connect one drive, label it, inventory it, pull the cable mid-scan, plug it back in, search the catalog. |
+| **2. Integrity** | Image, RAW, video, audio and other checks. Grading and reasons. Read-once pipeline. Thumbnails and previews. Health screen. Generator adds media and damage. *(Drives scanned during the Phase 1 trial need their media re-read once.)* | Deep-scan a drive with known bad JPGs; check the grades and reasons. |
+| **3. Duplicates** | Exact groups, units, atomic items, perceptual hashing and relations, bursts and edits, folder duplicates. Duplicates overview and Folder duplicates screens (read-only, "what we found"). | Scan two overlapping drives; look at "this folder is on both" and similar photos. |
+| **4. Resolution and review** | Rule chains, confidence, explanations, review queue (desktop and phone), bulk actions, spot-checks, undo, rule settings with a diff preview. | Let it auto-resolve, check the summary, do a few minutes of review on your phone. |
+| **5. Music** | Tags, fingerprints, version separation, quality preference, optional AcoustID/MusicBrainz, organization templates, art, playlists, Music screen. | Scan a messy music drive and walk through the before→after view. |
+| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine, tag writing with hash tracking. Verify job. Reports, manifest, archive README. | Turn off dry-run on a small approved plan for one drive, then run verify. |
+
+---
+
+## 11. Decisions to confirm, and open questions
+
+### Decisions I've made (tell me if you want any changed)
+
+1. Svelte frontend, prebuilt and committed (no Node on the server).
+2. BLAKE3 everywhere; partial hash = first + last 64 KiB.
+3. Small files and media files are always fully hashed; other large files only
+   when they might be duplicates.
+4. Review is optional: only high-confidence decisions drop anything.
+5. Non-media files go under `Files/<drive label>/<original path>`, one tree per
+   drive. The alternative is one merged tree for all drives.
+6. Camera videos are reorganized together with photos. Other videos keep their
+   folders.
+7. Loose photos are kept even if they also exist inside a Photos library or
+   Lightroom catalog.
+8. HTTP on the LAN by default, with self-signed HTTPS as an option.
+9. Folder near-duplicates resolve to "best copy + union of extras".
+
+### Open questions
+
+- **Q1. Destination.** Your request still has the placeholder. What is it: a
+  USB disk, or a NAS over SMB or NFS? Which filesystem, what capacity, and will
+  it be connected all the time? This decides the pre-flight rules, the
+  verification method, case sensitivity and whether hard links are available,
+  and whether there's room for ddrescue images.
+- **Q2. Source formats and special drives.** Also still a placeholder. Which
+  filesystems do you expect? Are any of these present:
+  - **old NAS disks** (RAID/LVM, e.g. Synology/QNAP);
+  - **Time Machine backups** (each HFS+ snapshot looks like a full copy; I
+    propose scanning only the latest snapshot by default);
+  - Windows system drives;
+  - drives whose original enclosure you no longer have?
+- **Q3. iTunes/Music libraries.** You asked for them to be atomic, and also for
+  your messy music to be cleaned up. Most of that music probably lives *inside*
+  `iTunes Media/`, so the two requests conflict. My recommendation: the
+  library *database* is an atomic item, archived as-is if you opt in. Its media
+  files go through the music cleanup, and its playlists are rebuilt from the
+  XML. Is that OK?
+- **Q4. Default photo layout.** *Date + event* (`2014/2014-07 Italy Trip/`),
+  which I recommend, or pure date, or by origin?
+- **Q5. Rough scale.** How many drives and TB in total? A guess at photo and
+  track counts? How big is the PC's internal SSD and how much RAM does it have?
+  This sets the preview cache size and the memory budget.
+
+---
+
+## 12. Known limitations (stated up front)
+
+- APFS support depends on apfs-fuse (§8.2). Disks encrypted by T2 or Apple
+  silicon Macs can't be read off-machine.
+- Classic Mac resource forks and macOS-compressed HFS+ files can't be read
+  faithfully on Linux. They are flagged, never silently mangled.
+- Perceptual matching is tuned for safety, not maximum savings. Some real
+  duplicates will be kept as "keep both". That costs disk space, never data.
+- A full video decode isn't feasible on an older CPU at scale. The default
+  video check (demux the whole file + decode start and end) catches truncation
+  and container damage, but not every corrupted frame in the middle.
