@@ -21,7 +21,7 @@ from archivist.devices.probe import VolumeInfo, disk_allowlisted, read_allowlist
 from archivist.helper import mountopts
 from archivist.helper.service import HelperError
 from archivist.jobs.queue import queue_job
-from archivist.util import human_bytes, now_iso
+from archivist.util import fs_name, human_bytes, now_iso
 
 log = logging.getLogger("archivist.devices")
 
@@ -167,7 +167,7 @@ class DeviceManager:
 
     @staticmethod
     def _describe(info: VolumeInfo) -> str:
-        bits = [info.label or info.model or info.kname, (info.fstype or "?").upper(), human_bytes(info.size)]
+        bits = [info.label or info.model or info.kname, fs_name(info.fstype), human_bytes(info.size)]
         return " · ".join(b for b in bits if b)
 
     def _volume_by_uuid(self, uuid: str) -> dict | None:

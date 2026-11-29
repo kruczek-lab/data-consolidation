@@ -10,7 +10,7 @@ from archivist import db
 from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
 from archivist.devices import linkspeed, smart
 from archivist.jobs.queue import KINDS
-from archivist.util import human_bytes, parse_iso
+from archivist.util import fs_name, human_bytes, parse_iso
 
 NC = int(NOT_CONTENT)
 NH = int(NOT_HASHED)
@@ -217,6 +217,13 @@ def drive_detail(conn, vid: int) -> dict | None:
 
 
 # ── attached devices that need you ─────────────────────────────────────────────
+def _top_level(names: list[str]) -> list[str]:
+    """Top-level folders first, then top-level files, without the sizes kept for fingerprinting."""
+    dirs = [n for n in names if n.endswith("/") and "/" not in n[:-1]]
+    files = [n.rsplit(":", 1)[0] for n in names if not n.endswith("/") and "/" not in n]
+    return (dirs + files)[:12]
+
+
 def devices(conn) -> list[dict]:
     out = []
     for r in db.fetch_all(conn, "SELECT * FROM attached_device ORDER BY first_seen"):
@@ -229,7 +236,7 @@ def devices(conn) -> list[dict]:
             "link": linkspeed.describe(info.get("link") or {}),
             "encryption": r["encryption"], "explanation": info.get("explanation") or "",
             "error": r["mount_error"], "candidates": json.loads(r["match_candidates"] or "[]"),
-            "top_folders": [n for n in (fp.get("listing_names") or []) if n.count("/") <= 1][:12],
+            "top_folders": _top_level(fp.get("listing_names") or []),
             "first_seen": r["first_seen"],
         })
     return out
@@ -264,7 +271,7 @@ def _alerts(conn, cards: list[dict], devs: list[dict], alive: bool) -> list[dict
         name = d["label"] or d["model"] or d["kname"]
         if d["state"] == "new":
             out.append({"level": "action", "kind": "new_drive", "kname": d["kname"], "title": "New drive: give it a name",
-                        "text": f"{name} · {(d['fstype'] or '').upper()} · {human_bytes(d['size'])}, mounted read-only."})
+                        "text": f"{name} · {fs_name(d['fstype'])} · {human_bytes(d['size'])}, opened read-only."})
         elif d["state"] == "ambiguous":
             best = d["candidates"][0]["label"] if d["candidates"] else "?"
             out.append({"level": "action", "kind": "ambiguous", "kname": d["kname"], "title": "Which drive is this?",

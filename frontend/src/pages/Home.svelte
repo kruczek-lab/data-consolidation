@@ -1,0 +1,182 @@
+<script>
+  import { api, live } from '../lib/state.svelte.js';
+  import { bytes, count, ago } from '../lib/format.js';
+  import JobCard from '../lib/components/JobCard.svelte';
+  import DeviceCard from '../lib/components/DeviceCard.svelte';
+
+  let s = $state(null);
+  let err = $state('');
+
+  async function load() {
+    try {
+      s = await api.get('/api/status');
+      err = '';
+    } catch (e) {
+      err = e.message;
+    }
+  }
+  $effect(() => {
+    live.devicesRev;
+    live.eventsRev;
+    load();
+  });
+  const jobs = $derived(live.connected ? live.jobs : s?.active_jobs || []);
+  const tone = { error: 'bad', warn: 'warn', action: 'info', info: 'neutral' };
+</script>
+
+<main class="page">
+  {#if err}<p class="note bad">{err}</p>{/if}
+  {#if s}
+    {#if s.dev_mode}
+      <p class="note info">Dev mode: these are simulated drives. Plug them in and out under <a href="/drives">Drives</a>.</p>
+    {/if}
+    {#if s.next_step}
+      <section class="hero" aria-labelledby="next-h">
+        <div class="hero-text">
+          <p class="hero-label">Next step</p>
+          <h1 id="next-h">{s.next_step.title}</h1>
+          <p class="hero-body">{s.next_step.text}</p>
+        </div>
+        <a class="btn hero-btn" href={s.next_step.href}>{s.next_step.action}</a>
+      </section>
+    {/if}
+
+    <section class="grid totals" aria-label="Totals">
+      <div class="card">
+        <p class="small muted">Drives</p>
+        <p class="big num">{s.totals.drives}</p>
+        <p class="small muted">{s.totals.deep_scanned} deep-scanned · {s.totals.connected} connected</p>
+      </div>
+      <div class="card">
+        <p class="small muted">Found on all drives</p>
+        <p class="big num">{bytes(s.totals.found_bytes)}</p>
+        <p class="small muted">{count(s.totals.files)} files</p>
+      </div>
+      <div class="card">
+        <p class="small muted">Without exact duplicates</p>
+        <p class="big num">{bytes(s.totals.distinct_bytes)}</p>
+        <p class="small muted">{bytes(s.totals.duplicate_bytes)} are exact copies{s.totals.estimate ? ' (so far)' : ''}</p>
+      </div>
+      <div class="card warmcard">
+        <p class="small">Exists on only one drive</p>
+        <p class="big num">{bytes(s.totals.only_one_drive_bytes)}</p>
+        <p class="small">No other copy anywhere: most at risk</p>
+      </div>
+    </section>
+
+    <div class="cols">
+      <div class="stack main-col">
+        {#if s.devices.length}
+          {#each s.devices as d (d.kname)}
+            <DeviceCard device={d} onchange={load} />
+          {/each}
+        {/if}
+        <section class="card stack" aria-labelledby="run-h">
+          <h2 id="run-h">Running now</h2>
+          {#if jobs.length}
+            {#each jobs as j (j.id)}
+              <JobCard job={j} />
+            {/each}
+          {:else}
+            <p class="muted">Nothing is running. Scans continue in the background even when this page is closed.</p>
+          {/if}
+        </section>
+      </div>
+      <div class="stack side-col">
+        <section class="card stack" aria-labelledby="att-h">
+          <h2 id="att-h">Needs a look</h2>
+          {#if s.alerts.length}
+            {#each s.alerts as a}
+              <div class="stack" style="gap:4px">
+                <p><span class="badge {tone[a.level]}">{a.title}</span></p>
+                <p class="small">{a.text}</p>
+                {#if a.volume_id}<p class="tiny"><a href="/drives/{a.volume_id}">Open drive</a></p>{/if}
+              </div>
+            {/each}
+          {:else}
+            <p class="muted small">All clear.</p>
+          {/if}
+        </section>
+        <section class="card stack" aria-labelledby="act-h">
+          <h2 id="act-h">Recent activity</h2>
+          {#each s.activity as e (e.id)}
+            <p class="small"><span class="muted">{ago(e.last_ts)}</span> · {e.message}{e.count > 1 ? ` (×${e.count})` : ''}</p>
+          {:else}
+            <p class="muted small">Nothing yet.</p>
+          {/each}
+          <p class="tiny"><a href="/jobs">All jobs and history</a></p>
+        </section>
+      </div>
+    </div>
+  {:else if !err}
+    <p class="muted">Loading…</p>
+  {/if}
+</main>
+
+<style>
+  .hero {
+    background: var(--hero);
+    color: var(--hero-ink);
+    border-radius: 16px;
+    padding: 24px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px 32px;
+    align-items: center;
+  }
+  .hero-text {
+    flex: 999 1 420px;
+    min-width: 0;
+  }
+  .hero-label {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--hero-accent);
+  }
+  .hero h1 {
+    margin: 6px 0 8px;
+  }
+  .hero-body {
+    color: var(--hero-muted);
+  }
+  .hero-btn {
+    background: #fff;
+    color: #1a1c1f;
+    border-color: #fff;
+  }
+  .totals {
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  }
+  @media (max-width: 420px) {
+    .totals {
+      gap: 10px;
+    }
+    .totals .card {
+      padding: 14px;
+    }
+    .totals :global(.big) {
+      font-size: 24px;
+    }
+  }
+  .warmcard {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn);
+  }
+  .cols {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+    align-items: flex-start;
+  }
+  .main-col {
+    flex: 999 1 540px;
+    min-width: 0;
+  }
+  .side-col {
+    flex: 1 1 320px;
+    min-width: 0;
+  }
+</style>

@@ -1,0 +1,9 @@
+{
+  "name": "Archivist",
+  "short_name": "Archivist",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f6f3",
+  "theme_color": "#2952cc",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

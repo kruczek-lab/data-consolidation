@@ -1,0 +1,186 @@
+<script>
+  import { onMount } from 'svelte';
+  import { api, toast, session, checkSession } from '../lib/state.svelte.js';
+
+  let s = $state(null);
+  let safety = $state(null);
+  let err = $state('');
+  let junkFiles = $state('');
+  let junkDirs = $state('');
+  let trashDirs = $state('');
+
+  async function load() {
+    try {
+      s = await api.get('/api/settings');
+      junkFiles = s.junk_files.join('\n');
+      junkDirs = s.junk_dirs.join('\n');
+      trashDirs = s.trash_dirs.join('\n');
+      err = '';
+    } catch (e) {
+      err = e.message;
+    }
+    try {
+      safety = await api.get('/api/safety');
+    } catch (e) {
+      safety = { overall: 'fail', checks: [{ id: 'x', status: 'fail', title: "Couldn't run the safety check", detail: e.message }] };
+    }
+  }
+  onMount(load);
+
+  async function save(body, msg = 'Saved.') {
+    try {
+      s = await api.patch('/api/settings', body);
+      toast(msg);
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+  }
+  const lines = (t) => t.split('\n').map((x) => x.trim()).filter(Boolean);
+  async function testNtfy() {
+    try {
+      const r = await api.post('/api/notify/test');
+      toast(r.ok ? 'Test notification sent. Check your phone.' : r.error, r.ok ? 'neutral' : 'bad');
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+  }
+  async function backupNow() {
+    try {
+      await api.post('/api/backup');
+      toast('Backing up the catalog…');
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+  }
+  async function logout() {
+    await api.post('/api/auth/logout');
+    await checkSession();
+  }
+  const tone = { ok: 'good', info: 'neutral', warn: 'warn', fail: 'bad' };
+  const word = { ok: 'OK', info: 'Info', warn: 'Check', fail: 'Problem' };
+</script>
+
+<main class="page">
+  <h1>Settings</h1>
+  {#if err}<p class="note bad">{err}</p>{/if}
+
+  <section class="card stack" aria-labelledby="safe-h">
+    <div class="row between">
+      <h2 id="safe-h">Safety</h2>
+      {#if safety}<span class="badge {tone[safety.overall]}">{safety.overall === 'ok' ? 'All good' : word[safety.overall]}</span>{/if}
+    </div>
+    <div class="row between note neutral">
+      <div>
+        <p><strong>Dry run is on.</strong> Nothing is copied anywhere.</p>
+        <p class="small">It can only be switched off once you've approved an archive plan, which arrives in Phase 6.</p>
+      </div>
+      <span class="badge warn">Locked on</span>
+    </div>
+    {#if safety}
+      {#each safety.checks as c (c.id)}
+        <div class="check-row">
+          <span class="badge {tone[c.status]}">{word[c.status]}</span>
+          <div class="small">
+            <p><strong>{c.title}</strong></p>
+            <p class="muted">{c.detail}</p>
+            {#if c.fix && (c.status === 'warn' || c.status === 'fail')}<p>Fix: <code>{c.fix}</code></p>{/if}
+          </div>
+        </div>
+      {/each}
+    {:else}
+      <p class="muted small">Checking…</p>
+    {/if}
+  </section>
+
+  {#if s}
+    <section class="card stack" aria-labelledby="scan-h">
+      <h2 id="scan-h">Scanning</h2>
+      <fieldset class="stack" style="border:none;margin:0;padding:0;gap:2px">
+        <legend class="small" style="font-weight:600;padding:0">Hashing</legend>
+        <label class="check">
+          <input type="radio" name="hash" checked={s.hash_mode === 'full'} onchange={() => save({ hash_mode: 'full' })} />
+          <span><strong>Read every file in full</strong> (recommended for 2–4 TB). Unreadable spots show up now, while you can
+            still image the drive, and no drive ever needs reconnecting to confirm a match.</span>
+        </label>
+        <label class="check">
+          <input type="radio" name="hash" checked={s.hash_mode === 'smart'} onchange={() => save({ hash_mode: 'smart' })} />
+          <span><strong>Smart hashing:</strong> size first, then the start and end of each file, then the full file only
+            for possible duplicates. Fewer reads, but you may be asked to reconnect a drive later.</span>
+        </label>
+      </fieldset>
+      <label class="check">
+        <input type="checkbox" checked={s.include_trash} onchange={(e) => save({ include_trash: e.currentTarget.checked })} />
+        <span>Include the contents of trash folders ($RECYCLE.BIN, .Trashes)<br /><span class="tiny muted">Applies to the next scan of each drive.</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={s.auto_resume} onchange={(e) => save({ auto_resume: e.currentTarget.checked })} />
+        <span>Resume a paused scan automatically when its drive is plugged back in</span>
+      </label>
+      <label class="stack small" style="gap:4px;max-width:420px">
+        <span>Time zone your old computers used (FAT drives store local time without a zone). Empty = this server's.</span>
+        <input type="text" value={s.home_tz} placeholder="e.g. Europe/Berlin" onchange={(e) => save({ home_tz: e.currentTarget.value })} />
+      </label>
+      <details>
+        <summary class="small">Junk and trash rules</summary>
+        <div class="stack" style="margin-top:10px">
+          <label class="stack small" style="gap:4px"><span>Junk files (listed, never read)</span><textarea bind:value={junkFiles}></textarea></label>
+          <label class="stack small" style="gap:4px"><span>Junk folders (not opened)</span><textarea bind:value={junkDirs}></textarea></label>
+          <label class="stack small" style="gap:4px"><span>Trash folders</span><textarea bind:value={trashDirs}></textarea></label>
+          <div><button class="btn" onclick={() => save({ junk_files: lines(junkFiles), junk_dirs: lines(junkDirs), trash_dirs: lines(trashDirs) })}>Save rules</button></div>
+        </div>
+      </details>
+    </section>
+
+    <section class="card stack" aria-labelledby="ntfy-h">
+      <h2 id="ntfy-h">Phone notifications</h2>
+      <p class="small muted">
+        Through ntfy: install the ntfy app, subscribe to a long random topic, and paste its address here. Messages name the
+        drive only, never files.
+      </p>
+      <label class="stack small" style="gap:4px">
+        <span>ntfy topic address</span>
+        <input type="url" value={s.ntfy_url} placeholder="https://ntfy.sh/archivist-…" onchange={(e) => save({ ntfy_url: e.currentTarget.value })} />
+      </label>
+      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed']] as [k, text]}
+        <label class="check">
+          <input type="checkbox" checked={s.notify[k]} onchange={(e) => save({ notify: { ...s.notify, [k]: e.currentTarget.checked } })} />
+          <span>{text}</span>
+        </label>
+      {/each}
+      <div><button class="btn" disabled={!s.ntfy_url} onclick={testNtfy}>Send a test</button></div>
+    </section>
+
+    <section class="card stack" aria-labelledby="bk-h">
+      <h2 id="bk-h">Catalog backups</h2>
+      <p class="small muted">
+        The catalog is backed up every night to this PC's SSD, and to the destination drive when it's connected.
+      </p>
+      <div class="row">
+        <label class="small">Hour
+          <input type="number" min="0" max="23" value={s.backup_hour} style="width:90px"
+            onchange={(e) => save({ backup_hour: Number(e.currentTarget.value) })} /></label>
+        <label class="small">Keep
+          <input type="number" min="1" max="365" value={s.backup_keep} style="width:90px"
+            onchange={(e) => save({ backup_keep: Number(e.currentTarget.value) })} /> backups</label>
+      </div>
+      <div><button class="btn" onclick={backupNow}>Back up now</button></div>
+    </section>
+  {/if}
+
+  <section class="card row between">
+    <p class="small muted">Archivist {session.version}</p>
+    <button class="btn" onclick={logout}>Log out</button>
+  </section>
+</main>
+
+<style>
+  .check-row {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .check-row .badge {
+    min-width: 72px;
+    justify-content: center;
+  }
+</style>

@@ -409,7 +409,7 @@ def create_app(cfg: Config) -> FastAPI:
         if path:
             candidate = (static_root / path).resolve()
             if candidate.is_file() and candidate.is_relative_to(static_root):
-                headers = {"Cache-Control": "public, max-age=31536000, immutable"} if "/immutable/" in f"/{path}" else {}
+                headers = {"Cache-Control": "public, max-age=31536000, immutable"} if path.startswith("assets/") else {}
                 return FileResponse(candidate, headers=headers)
         if index.is_file():
             return FileResponse(index, headers={"Cache-Control": "no-cache"})

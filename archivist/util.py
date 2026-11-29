@@ -77,5 +77,14 @@ for _kind, _exts in {
         EXT_KIND[_e] = _kind
 
 
+FS_NAMES = {"ntfs": "NTFS", "ntfs3": "NTFS", "vfat": "FAT", "msdos": "FAT", "exfat": "exFAT", "hfsplus": "HFS+ (Mac)",
+            "hfs": "HFS (Mac)", "apfs": "APFS (Mac)", "ext2": "ext2", "ext3": "ext3", "ext4": "ext4", "xfs": "XFS",
+            "btrfs": "Btrfs", "iso9660": "CD/DVD image", "udf": "UDF"}
+
+
+def fs_name(fstype: str | None) -> str:
+    return FS_NAMES.get((fstype or "").lower(), (fstype or "?").upper())
+
+
 def kind_of(ext: str) -> str:
     return EXT_KIND.get(ext, "other")

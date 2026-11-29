@@ -1,0 +1,169 @@
+<script>
+  import { route, live } from '../state.svelte.js';
+
+  const items = [
+    { href: '/', label: 'Home', icon: 'M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z' },
+    { href: '/drives', label: 'Drives', icon: 'M4 5h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 8h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z' },
+    { href: '/jobs', label: 'Jobs', icon: 'M4 6h16M4 12h10M4 18h6' },
+    { href: '/search', label: 'Search', icon: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.5-4.5' },
+    { href: '/settings', label: 'Settings', icon: 'M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2' },
+  ];
+
+  function active(href) {
+    if (href === '/') return route.path === '/';
+    if (href === '/search') return route.path === '/search' || route.path === '/browse';
+    return route.path === href || route.path.startsWith(href + '/');
+  }
+  const running = $derived(live.jobs.filter((j) => j.state === 'running').length);
+</script>
+
+<header class="top">
+  <a class="brand" href="/">
+    <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"
+      ><rect x="3" y="4" width="22" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2" /><rect
+        x="3" y="13" width="22" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"
+      /><path d="M8 24h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg
+    >
+    <span>Archivist</span>
+  </a>
+  <nav class="desk" aria-label="Main">
+    {#each items as it}
+      <a href={it.href} aria-current={active(it.href) ? 'page' : undefined}
+        >{it.label}{#if it.href === '/jobs' && running}<span class="count">{running}</span>{/if}</a
+      >
+    {/each}
+  </nav>
+  <div class="pills">
+    {#if !live.workerAlive}
+      <span class="badge bad">Worker stopped</span>
+    {/if}
+    <span class="badge warn" title="Nothing will be copied until you approve a plan (Phase 6).">
+      <span class="dot" aria-hidden="true"></span> Dry run: nothing is copied
+    </span>
+  </div>
+</header>
+
+<nav class="tabs-bottom" aria-label="Main">
+  {#each items as it}
+    <a href={it.href} aria-current={active(it.href) ? 'page' : undefined}>
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"
+        stroke-linecap="round" stroke-linejoin="round"><path d={it.icon} /></svg
+      >
+      <span>{it.label}</span>
+      {#if it.href === '/jobs' && running}<span class="count">{running}</span>{/if}
+    </a>
+  {/each}
+</nav>
+
+<style>
+  .top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 20px;
+    padding: 10px clamp(16px, 3vw, 24px);
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    color: var(--accent);
+    text-decoration: none;
+    font-weight: 750;
+    font-size: 19px;
+  }
+  .brand span {
+    color: var(--ink);
+  }
+  .desk {
+    display: flex;
+    gap: 2px;
+    flex: 1 1 auto;
+  }
+  .desk a {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 8px;
+    color: var(--ink-2);
+    text-decoration: none;
+    font-weight: 550;
+  }
+  .desk a[aria-current='page'] {
+    background: var(--accent-bg);
+    color: var(--accent-ink);
+    font-weight: 650;
+  }
+  .pills {
+    display: flex;
+    gap: 6px;
+    margin-left: auto;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .count {
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    border-radius: 999px;
+    padding: 0 7px;
+  }
+  .tabs-bottom {
+    display: none;
+  }
+  @media (max-width: 760px) {
+    .desk {
+      display: none;
+    }
+    .pills .badge {
+      font-size: 12px;
+    }
+    .tabs-bottom {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: calc(64px + env(safe-area-inset-bottom));
+      padding-bottom: env(safe-area-inset-bottom);
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      z-index: 30;
+    }
+    .tabs-bottom a {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      color: var(--ink-2);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 550;
+    }
+    .tabs-bottom a[aria-current='page'] {
+      color: var(--accent-ink);
+      font-weight: 700;
+    }
+    .tabs-bottom .count {
+      position: absolute;
+      top: 6px;
+      right: calc(50% - 22px);
+    }
+  }
+</style>
