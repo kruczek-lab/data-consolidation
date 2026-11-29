@@ -1056,6 +1056,9 @@ tab bar: **Home · Drives · Review · Jobs · More**. The app can be installed 
 the home screen (web app manifest). Every screen has a one-line *"What this
 means"* explanation, with ⓘ tooltips on terms like *SMART* and *partial hash*.
 
+A clickable mockup of the main screens (sample data) is at
+https://claude.ai/artifact/D5BW38ZgnB5xPYbtqjbB2H
+
 ### 7.1 Screens
 
 | # | Screen | Purpose |
@@ -1165,7 +1168,7 @@ Plan #3 (draft) · 1.92 TB to copy · 182,410 files · saves 1.1 TB vs. copying 
 ⚠ 14 paths over 250 characters will be shortened                        [list]
 ✓ No case-only name collisions · ✓ All names valid on ext4 · ✓ NFC
 ▸ Photos/        612 GB   148,201 files   (layout: by folder name)  [change]
-   ▸ 2014/  ▸ 2014-07 Italy Trip/   ← from WD 2014: Pictures/2014 Italy
+   ▸ 2014/  ▸ Italy 2014/           ← from WD 2014: Pictures/2014 Italy
 ▸ Music/         188 GB    31,402 tracks · 2,100 duplicates removed · 85 suggestions
 ▸ Files/         1.1 TB    per drive, original structure
 ▸ _Quarantine/   240 MB    96 files                                   [why?]
