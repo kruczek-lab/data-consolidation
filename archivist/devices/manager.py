@@ -78,8 +78,13 @@ class DeviceManager:
 
     @staticmethod
     def _same_device(row: dict, info: VolumeInfo) -> bool:
+        """Same device as last time? Fields the probe didn't report (lsblk without udev data) don't count."""
         old = json.loads(row["info"])
-        return all(old.get(k) == getattr(info, k) for k in ("uuid", "size", "fstype", "serial", "disk_kname"))
+        for k in ("uuid", "size", "fstype", "serial", "disk_kname"):
+            now = getattr(info, k)
+            if now not in ("", None, 0) and old.get(k) not in ("", None, 0) and old.get(k) != now:
+                return False
+        return True
 
     # ── attach ──────────────────────────────────────────────────────────────────
     def _upsert_row(self, info: VolumeInfo, state: str, **cols) -> None:
@@ -116,14 +121,29 @@ class DeviceManager:
             self._upsert_row(info, "error", mount_error=f"Already mounted at {foreign[0]} by something else. "
                              "Unmount it there, then unplug and replug the drive.")
             return True
-        cls = signatures.classify(info.fstype, info.parttype)
-        if not cls["fstype"] and not cls["encryption"]:
+        if not info.fstype or not info.uuid:
+            # lsblk has nothing when udev hasn't probed the device yet (or there's no udev):
+            # ask the helper, which reads the first sectors and runs blkid itself.
             try:
                 sig = self.helper.read_signature(info.dev_path)
-                head = base64.b64decode(sig.get("head_b64") or "")
-                cls = signatures.classify(sig.get("detected") or "", info.parttype, head, sig.get("entropy"))
+                b = sig.get("blkid") or {}
+                info.fstype = info.fstype or b.get("TYPE", "")
+                info.uuid = info.uuid or b.get("UUID", "")
+                info.label = info.label or b.get("LABEL", "")
+                info.partuuid = info.partuuid or b.get("PART_ENTRY_UUID", "")
+                info.parttype = info.parttype or b.get("PART_ENTRY_TYPE", "")
+                if not info.fstype:
+                    head = base64.b64decode(sig.get("head_b64") or "")
+                    info.fstype = signatures.classify("", info.parttype, head, sig.get("entropy"))["fstype"] or ""
+                    if not info.fstype:
+                        cls = signatures.classify("", info.parttype, head, sig.get("entropy"))
+                        if cls["encryption"]:
+                            self._upsert_row(info, "encrypted", encryption=cls["encryption"],
+                                             extra={"explanation": cls["explanation"]})
+                            return True
             except HelperError as e:
                 log.info("signature read failed for %s: %s", info.kname, e)
+        cls = signatures.classify(info.fstype, info.parttype)
         if cls["encryption"]:
             self._upsert_row(info, "encrypted", encryption=cls["encryption"], extra={"explanation": cls["explanation"]})
             log_event(self.conn, "warn", "drive_encrypted", f"{self._describe(info)} is encrypted. {cls['explanation']}",

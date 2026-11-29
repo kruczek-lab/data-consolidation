@@ -39,7 +39,10 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
 def default_runner(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=f"{cmd[0]} isn't installed")
 
 
 @dataclass
@@ -83,6 +86,8 @@ class HelperService:
             return {"ok": False, "error": f"bad arguments: {e}"}
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "the command timed out (the drive may be failing or unplugged)"}
+        except OSError as e:
+            return {"ok": False, "error": f"{cmd} failed: {e.strerror or e}"}
 
     # ── helpers ─────────────────────────────────────────────────────────────────
     @staticmethod
@@ -216,8 +221,14 @@ class HelperService:
             data = os.pread(fd, signatures.READ_BYTES, 0)
         finally:
             os.close(fd)
+        res = self.run(["blkid", "-p", "-o", "export", dev])
+        blkid = {}
+        for line in (res.stdout or "").splitlines():
+            key, _, value = line.partition("=")
+            if key in ("TYPE", "UUID", "LABEL", "PART_ENTRY_UUID", "PART_ENTRY_TYPE", "PTUUID"):
+                blkid[key] = value
         return {"detected": signatures.detect(data), "entropy": round(signatures.entropy(data), 3),
-                "head_b64": base64.b64encode(data[:4096]).decode()}
+                "head_b64": base64.b64encode(data[:4096]).decode(), "blkid": blkid}
 
     def cmd_mount_source(self, dev: str, fstype: str, codepage: str | None = None) -> dict:
         dev = self.check_dev(dev)

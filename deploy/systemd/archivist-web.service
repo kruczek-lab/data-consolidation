@@ -1,0 +1,28 @@
+[Unit]
+Description=Archivist web UI (local network only)
+Documentation=file:///opt/archivist/docs/SETUP.md
+After=network-online.target archivist-worker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=archivist
+Group=archivist
+ExecStart=/opt/archivist/venv/bin/archivist web
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/archivist
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

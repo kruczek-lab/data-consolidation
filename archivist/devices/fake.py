@@ -122,7 +122,9 @@ class FakeHelper:
 
     def read_signature(self, dev) -> dict:
         k = self._kname(dev)
-        return {"detected": self.hw.devices[k]["fstype"] or None, "entropy": 4.0}
+        d = self.hw.devices[k]
+        return {"detected": d["fstype"] or None, "entropy": 4.0,
+                "blkid": {"TYPE": d["fstype"], "UUID": d["uuid"], "LABEL": d["label"]}}
 
     def smart(self, dev, dtype=None) -> dict:
         k = self._kname(dev)

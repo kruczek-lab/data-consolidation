@@ -188,13 +188,16 @@ LSBLK = {"blockdevices": [
                         "fstype": "ext4", "size": 1000000}]}]},
     {"name": "sdc", "kname": "sdc", "type": "disk", "size": 2048000000, "tran": "usb", "fstype": "vfat", "uuid": "3A7F-12C9"},
     {"name": "loop0", "kname": "loop0", "type": "loop", "size": 100},
+    {"name": "loop1", "kname": "loop1", "type": "loop", "size": 160041885696, "ro": True,
+     "children": [{"name": "loop1p1", "kname": "loop1p1", "type": "part", "fstype": "ntfs", "uuid": "8C7E", "size": 160000000000}]},
 ]}
 
 
 def test_probe_parses_lsblk(tmp_path):
     vols = Probe(sysfs=str(tmp_path), lsblk_json=json.dumps(LSBLK)).list_volumes()
     by = {v.kname: v for v in vols}
-    assert set(by) == {"nvme0n1p2", "sdb1", "sdb2", "dm-3", "sdc"}
+    assert set(by) == {"nvme0n1p2", "sdb1", "sdb2", "dm-3", "sdc", "loop1p1"}   # writable loop0 is ignored
+    assert by["loop1p1"].link == {"bus": "loop"}
     assert by["sdb1"].serial == "WX31A14H2T7L" and by["sdb1"].disk_kname == "sdb" and by["sdb1"].tran == "usb"
     assert by["dm-3"].crypt_parent == "sdb2" and by["dm-3"].dev_path == "/dev/mapper/secret"
     assert by["sdc"].fstype == "vfat"            # superfloppy: filesystem on the whole disk

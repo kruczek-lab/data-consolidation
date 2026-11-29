@@ -1,0 +1,298 @@
+# Setting up Archivist
+
+This guide covers installing Archivist on the dedicated Linux PC, what the setup script
+changes and why, how to check the read-only protection yourself, and the jobs you do by
+hand for now: unlocking encrypted drives, imaging failing drives, and formatting the
+destination.
+
+Phase 1 status: drives, health, scanning, catalog and search work. Nothing is ever
+copied yet; dry run is locked on.
+
+---
+
+## 1. What you need
+
+- A PC running **Ubuntu Server 24.04** (or 22.04) or **Debian 12**, wired to your home
+  network. 8–16 GB of RAM, with the catalog on an internal SSD.
+- USB 3 ports if possible. A powered USB 3 dock for bare SATA/IDE drives helps a lot.
+- `git` to fetch the code.
+
+## 2. Install
+
+```sh
+git clone https://github.com/kruczek-lab/data-consolidation.git
+cd data-consolidation
+sudo ./deploy/setup.sh
+```
+
+The script is safe to run again, for example after `git pull` to update. At the end
+it asks for a web password, runs the safety check, and prints the address to open:
+`http://<this-pc>:8470` from a laptop or phone on the same network.
+
+## 3. What the setup script does, and how to undo it
+
+| Step | What | Why | Undo |
+|---|---|---|---|
+| 1 | Installs packages: python3, smartmontools, ntfs-3g, dosfstools, exfatprogs, hfsprogs, cryptsetup, gddrescue, and libfvde-utils/apfs-fuse where packaged | Reading every filesystem read-only, health data, imaging | `apt remove` them |
+| 2 | Creates the `archivist` system user, `/var/lib/archivist` (catalog), `/srv/archivist/src` and `/srv/archivist/dest` | The services run unprivileged | `userdel archivist` |
+| 3 | Installs the app into `/opt/archivist` and links `/usr/local/bin/archivist`; writes `/etc/archivist/config.toml` (kept if it exists) | | `rm -rf /opt/archivist /usr/local/bin/archivist` |
+| 4 | Records the **system disk** in `/etc/archivist/writable-disks` (by its partition-table ID and size) | So the next step can never make it read-only | Edit the file |
+| 5 | Installs the **kernel read-only rule** (`/etc/udev/rules.d/61-archivist-readonly.rules`) and a rule that keeps USB devices powered (`62-…`) | Every disk not on the list becomes read-only the moment it's plugged in | Delete both files, `sudo udevadm control --reload` |
+| 6 | Masks `udisks2` (automounting) and desktop file indexers, adds `AUTO -all` to `/etc/mdadm/mdadm.conf` (keeping any arrays you already use), makes `updatedb` skip `/srv/archivist` | Nothing else should mount, assemble or crawl the old drives. Assembling an old NAS disk into a RAID array can start a resync, and a resync **writes** | `systemctl unmask udisks2`; remove the `AUTO -all` lines and run `sudo update-initramfs -u` |
+| 7 | Installs and starts three services | See below | `systemctl disable --now archivist-web archivist-worker archivist-helper` |
+| 8 | If `ufw` is active, opens port 8470 to your LAN subnet only | | `sudo ufw delete allow 8470/tcp` |
+| 9 | Asks for the web password; runs `archivist doctor` | | |
+
+**The three services**
+
+- `archivist-helper` (root) does the privileged jobs: it mounts source volumes
+  read-only, unmounts them, reads SMART data and the first sectors of a device (to spot
+  encryption). It accepts a fixed list of checked commands over a Unix socket that only
+  the `archivist` user can use.
+- `archivist-worker` (user `archivist`) runs scans and other jobs, watches for drives
+  coming and going, and backs up the catalog every night. It can read any file on a
+  source drive (`CAP_DAC_READ_SEARCH`), and can't write to one.
+- `archivist-web` (user `archivist`, heavily sandboxed) serves the web UI. It never
+  touches hardware.
+
+All three start at boot. A scan that was running when the PC lost power picks up where
+it left off.
+
+## 4. Checking the read-only protection yourself
+
+```sh
+archivist doctor                       # every layer, OK / Check / Problem, with fixes
+cat /sys/block/sdb/ro                  # 1 = read-only in the kernel (use your drive's name)
+findmnt -o TARGET,FSTYPE,OPTIONS /srv/archivist/src/*   # every mount shows "ro"
+```
+
+The protection comes in layers, and any one of them would stop a write:
+
+1. **The kernel flag.** The udev rule runs `blockdev --setro` on every new disk and
+   partition before anything can mount it. The kernel then refuses writes from programs,
+   and filesystem drivers refuse to replay journals.
+2. **Read-only mounts, no journal replay.** For example, ext4 is mounted with
+   `ro,noload`. A plain `ro` mount of an ext4 drive that was unplugged mid-write still
+   writes to it. The test suite demonstrates this on a real image.
+3. **The helper checks its own work.** It refuses to mount anything as a source if the
+   device isn't read-only. Any mount that doesn't come up read-only is undone at once.
+4. **Single code path.** The app reads source files through one read-only code path. A
+   test fails if any other code writes files.
+
+The only disks that can be written are the system disk and a destination you registered
+by typing its name.
+
+## 5. Filesystems and encrypted drives
+
+| On the drive | Works? | Notes |
+|---|---|---|
+| NTFS | Yes | Through ntfs-3g, read-only. Fine with drives from Windows PCs that were hibernated or shut down with "Fast Startup". |
+| FAT32 / FAT16 / FAT12 | Yes | Old short file names use a Windows codepage: set it per drive if accented names look wrong (437 US, 850 Western Europe, 852 Central Europe). File times are local time; set your old time zone in Settings. |
+| exFAT | Yes | |
+| HFS+ (Mac OS Extended) | Yes | App files that macOS compressed can't be read on Linux. They're flagged and listed, never silently skipped. |
+| APFS (newer Macs) | Limited | See below. |
+| ext2/3/4, XFS, Btrfs | Yes | Mounted without journal replay. |
+
+**BitLocker** (Windows). Archivist shows the drive as locked. Unlock it read-only, with
+your password or recovery key:
+
+```sh
+sudo cryptsetup open --type bitlk --readonly /dev/sdc2 old-laptop-d
+```
+
+Within a few seconds the unlocked volume appears in the UI as a new drive. When you're
+done, run `sudo cryptsetup close old-laptop-d`.
+
+**LUKS** (Linux). Same idea: `sudo cryptsetup open --readonly /dev/sdc1 name`.
+
+**FileVault on older Macs** (Core Storage, about 2011–2016). Run
+`sudo fvdemount -p <password> /dev/sdc2 /mnt/fvde` (or `-r <recovery key>`). The decrypted volume then shows up
+as `/mnt/fvde/fvde1`; attach it with `sudo losetup -r -f /mnt/fvde/fvde1` and it
+appears in the UI.
+
+**APFS** is read with apfs-fuse, which is read-only by design. Its limits:
+
+- slower than the other filesystems;
+- encrypted volumes need the password, and the internal disks of Macs with a T2 or
+  Apple-silicon chip can't be decrypted on another computer at all;
+- Fusion drives aren't supported.
+
+If apfs-fuse isn't packaged for your system, build it from
+github.com/sgan81/apfs-fuse. For an important APFS drive, the safest route is a ddrescue
+image first (section 6), then attaching the image.
+
+## 6. Failing drives: make an image first
+
+When a drive's health shows *Caution* or *At risk*, or a scan pauses for read errors,
+make an image with ddrescue. It reads the drive once, start to finish, and leaves the
+damaged spots until last. From then on, everything uses the image and the drive can
+rest.
+
+The image needs as much free space as the whole drive. The destination drive is a good
+place for it. Use the drive's device name in place of `sdX`, which the drive's page in
+the UI shows:
+
+```sh
+sudo mkdir -p /srv/archivist/dest/_Archivist/images
+cd /srv/archivist/dest/_Archivist/images
+sudo ddrescue -d -n  /dev/sdX maxtor160.img maxtor160.map   # pass 1: everything easy, fast
+sudo ddrescue -d -r3 /dev/sdX maxtor160.img maxtor160.map   # pass 2: retry the bad spots 3 times
+```
+
+Either pass can be interrupted and run again: the `.map` file remembers progress. Then
+**unplug the original drive** and attach the image read-only:
+
+```sh
+sudo losetup -r -f -P --show maxtor160.img
+```
+
+Archivist recognises it as the same drive (same filesystem ID) and continues its catalog
+from the image. The connection shows as "Disk image". In-app imaging with a progress bar
+is planned for a later phase.
+
+## 7. Connection speed
+
+Each drive's card shows how it's connected. If a USB 3 drive is on a USB 2 port, you get
+a warning: try a blue port (or one marked SS), and use the drive's own cable.
+
+For one full read of a 2 TB hard drive, expect about 16 hours over USB 2 and about
+4–5 hours over USB 3.
+
+If a drive keeps disconnecting on USB 3, check the kernel log with `dmesg`. Repeated
+"uas" resets mean the USB bridge chip doesn't handle the faster UAS mode well:
+
+1. Find its ID with `lsusb` (for example `152d:0578`).
+2. Add `usb-storage.quirks=152d:0578:u` to `GRUB_CMDLINE_LINUX_DEFAULT` in
+   `/etc/default/grub`.
+3. Run `sudo update-grub` and reboot.
+
+Disconnects under load can also come from too little power: a powered hub or dock fixes
+that.
+
+## 8. The destination drive (needed from Phase 6, and for off-PC catalog backups)
+
+Format it as **NTFS** with a **GPT** partition table. Macs can then read it, Windows can
+read and write it, and the archive can't be changed by accident from a Mac.
+
+- **Easiest: format it on a Windows PC.** Open Disk Management, initialize the disk as
+  GPT, create a new simple volume, and choose NTFS.
+- **On the Archivist PC.** This **erases the disk**. Check the name, size and model three
+  times. New disks are made read-only when plugged in, so you pause that briefly. Don't
+  plug in anything else while you do this:
+
+  ```sh
+  lsblk -o NAME,SIZE,MODEL,SERIAL            # find the NEW, EMPTY disk, e.g. sdk
+  sudo udevadm control --stop-exec-queue
+  sudo blockdev --setrw /dev/sdk
+  sudo parted /dev/sdk --script mklabel gpt mkpart Archive ntfs 1MiB 100%
+  sudo mkfs.ntfs --quick --label Archive /dev/sdk1
+  sudo udevadm control --start-exec-queue
+  ```
+
+Then unplug it and plug it back in. In the UI it appears as a new drive: choose **Use as
+the destination instead…** and type its name to confirm. That adds it to the writable
+list and mounts it at `/srv/archivist/dest`. Archivist refuses to use a drive it has
+already cataloged as a source.
+
+## 9. Phone notifications (optional)
+
+1. Install the **ntfy** app on your phone.
+2. Subscribe to a long, random topic name (for example `archivist-7f3k9q2m`): anyone
+   who knows the name can read the messages.
+3. In Archivist, open Settings → Phone notifications, paste
+   `https://ntfy.sh/<your-topic>`, and press **Send a test**.
+
+Messages name the drive only, never files. If you'd rather not use the public ntfy.sh
+server, you can run your own ntfy server instead.
+
+## 10. HTTPS (optional)
+
+On a home network, plain HTTP plus the local-network-only rule is reasonable. For
+HTTPS with a self-signed certificate:
+
+```sh
+sudo mkdir -p /etc/archivist/tls
+sudo openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=archivist" \
+  -keyout /etc/archivist/tls/key.pem -out /etc/archivist/tls/cert.pem
+sudo chgrp archivist /etc/archivist/tls/key.pem && sudo chmod 640 /etc/archivist/tls/key.pem
+```
+
+Then uncomment `tls_cert` and `tls_key` in `/etc/archivist/config.toml` and run
+`sudo systemctl restart archivist-web`. Browsers warn once per device about the
+self-signed certificate.
+
+## 11. Catalog backups and restoring one
+
+Every night (02:00 by default, changeable in Settings) the catalog is checked and backed
+up:
+
+- to `/var/lib/archivist/backups/`, keeping 14;
+- to `_Archivist/catalog-backups/` on the destination when it's connected, keeping 14
+  daily plus 12 monthly.
+
+If the PC was off at backup time, the backup runs as soon as it's back on. To back up
+right away, run `sudo archivist backup-now`.
+
+To restore a backup:
+
+```sh
+sudo systemctl stop archivist-web archivist-worker
+cd /var/lib/archivist
+sudo -u archivist mv catalog.db catalog.db.old && sudo rm -f catalog.db-wal catalog.db-shm
+sudo -u archivist sh -c 'gunzip -c backups/catalog-YYYYMMDD-HHMMSS.db.gz > catalog.db'
+sudo systemctl start archivist-worker archivist-web
+```
+
+## 12. Running the tests on the box
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m pytest -q                                # about 3 minutes
+sudo .venv/bin/python -m pytest tests/test_real_filesystems.py -v
+```
+
+The second command builds real NTFS, FAT32, exFAT, HFS+ and ext4 images on loop
+devices. It scans each one through the real read-only stack and checks that every image
+is byte-for-byte unchanged. It also includes a demonstration of an ordinary read-only
+mount writing to a dirty ext4.
+
+## 13. Trying it without real drives
+
+```sh
+.venv/bin/archivist dev --password demo-password
+```
+
+This opens a full working copy at http://127.0.0.1:8470 with nine simulated drives
+(Windows XP disk, Mac drive, camera cards, a worn disk on a slow port, …). You can plug
+and unplug them from the Drives page. It runs on any computer and touches nothing real.
+Add `--host 0.0.0.0` to reach it from a phone.
+
+## 14. Uninstalling
+
+```sh
+sudo systemctl disable --now archivist-web archivist-worker archivist-helper
+sudo rm /etc/systemd/system/archivist-*.service /usr/local/bin/archivist \
+        /etc/udev/rules.d/61-archivist-readonly.rules /etc/udev/rules.d/62-archivist-usb-power.rules \
+        /usr/local/lib/archivist/archivist-ro
+sudo systemctl daemon-reload && sudo udevadm control --reload
+sudo rm -rf /opt/archivist
+```
+
+Your catalog stays in `/var/lib/archivist` and your settings in `/etc/archivist` until
+you delete them. Drives that are plugged in stay read-only until they're unplugged.
+
+## 15. Troubleshooting
+
+- **A drive doesn't appear.**
+  - `journalctl -u archivist-worker -n 50` shows what the worker saw.
+  - `lsblk` shows whether Linux sees the drive at all.
+  - A drive that was already mounted by something else is shown with "Already mounted
+    at …": unmount it there.
+- **"Couldn't open … read-only".** The message includes the mount error. Common causes:
+  - the filesystem is damaged (image it first, section 6);
+  - for HFS+, the kernel module is missing (`sudo apt install linux-modules-extra-$(uname -r)`).
+- **The web page won't load from the phone.** Check that both devices are on the same
+  network. Run `sudo systemctl status archivist-web`, and `sudo ufw status` if you use
+  ufw.
+- **Forgot the password.** Run `sudo archivist set-password`. Everyone is logged out.
+- **Everything at once.** Run `archivist doctor`.

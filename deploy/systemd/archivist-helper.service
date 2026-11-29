@@ -1,0 +1,19 @@
+[Unit]
+Description=Archivist root helper (mounts source drives read-only, reads SMART)
+Documentation=file:///opt/archivist/docs/SETUP.md
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/opt/archivist/venv/bin/archivist helper
+Restart=always
+RestartSec=2
+RuntimeDirectory=archivist
+RuntimeDirectoryMode=0755
+# No sandboxing options here on purpose: any of them would give the helper its own mount
+# namespace, and the read-only mounts it makes would be invisible to the worker. Its
+# safety comes from accepting only a fixed list of checked commands (see helper/service.py).
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

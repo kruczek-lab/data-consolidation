@@ -36,7 +36,7 @@ def read(helper, dev: str, tran: str) -> tuple[bool, dict]:
     for t in types:
         try:
             res = helper.smart(dev, t)
-        except HelperError:
+        except (HelperError, OSError):
             continue
         data = res.get("data") or {}
         last = data

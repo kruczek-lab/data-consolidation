@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Archivist setup for Ubuntu Server 22.04+/24.04 or Debian 12+.
+# Safe to run again (after a `git pull`, for example). Every step is explained in docs/SETUP.md.
+#
+#   sudo ./deploy/setup.sh
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PREFIX=/opt/archivist
+ETC=/etc/archivist
+DATA=/var/lib/archivist
+SRV=/srv/archivist
+SVC_USER=archivist
+PORT=8470
+ALLOW="$ETC/writable-disks"
+
+bold() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+note() { printf '   %s\n' "$*"; }
+warn() { printf '\033[33m!! %s\033[0m\n' "$*"; }
+die() { printf '\033[31mxx %s\033[0m\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "Run this with sudo: sudo ./deploy/setup.sh"
+. /etc/os-release
+case "${ID:-}" in
+  ubuntu|debian) ;;
+  *) warn "Untested system (${PRETTY_NAME:-unknown}). Continuing, but Ubuntu Server or Debian is expected." ;;
+esac
+
+# ── 1. Packages ──────────────────────────────────────────────────────────────────
+bold "1/9 Installing packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  python3 python3-venv python3-pip util-linux udev smartmontools ntfs-3g dosfstools exfatprogs hfsprogs \
+  cryptsetup gddrescue ca-certificates >/dev/null
+for optional in libfvde-utils apfs-fuse; do
+  if apt-cache show "$optional" >/dev/null 2>&1; then
+    apt-get install -y -qq --no-install-recommends "$optional" >/dev/null && note "installed $optional"
+  else
+    warn "$optional isn't packaged for this system. See docs/SETUP.md (APFS / FileVault) if you need it."
+  fi
+done
+if ! modprobe -n hfsplus >/dev/null 2>&1; then
+  if [[ "${ID:-}" == ubuntu ]]; then
+    apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || warn "couldn't install the HFS+ kernel module"
+  else
+    warn "The hfsplus kernel module isn't available: Mac HFS+ drives can't be read."
+  fi
+fi
+
+# ── 2. User and folders ──────────────────────────────────────────────────────────
+bold "2/9 Creating the '$SVC_USER' service user and folders"
+if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+  useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin --user-group "$SVC_USER"
+  note "created user $SVC_USER"
+fi
+install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA"
+install -d -o root -g root -m 0755 "$SRV" "$SRV/src" "$SRV/dest" "$ETC" /usr/local/lib/archivist
+note "catalog and caches: $DATA (should be on the internal SSD)"
+note "source drives appear under $SRV/src (read-only); the destination under $SRV/dest"
+
+# ── 3. Archivist itself ──────────────────────────────────────────────────────────
+bold "3/9 Installing Archivist into $PREFIX"
+[[ -f "$REPO/archivist/web/static/index.html" ]] || die "The web UI build is missing from the repository (archivist/web/static)."
+python3 -m venv "$PREFIX/venv"
+"$PREFIX/venv/bin/pip" install -q --upgrade pip
+"$PREFIX/venv/bin/pip" install -q --upgrade "$REPO"
+ln -sf "$PREFIX/venv/bin/archivist" /usr/local/bin/archivist
+install -d "$PREFIX/docs"
+install -m 0644 "$REPO"/docs/*.md "$PREFIX/docs/"
+if [[ ! -f "$ETC/config.toml" ]]; then
+  install -m 0644 "$REPO/deploy/config.toml" "$ETC/config.toml"
+  note "wrote $ETC/config.toml"
+else
+  note "kept your existing $ETC/config.toml"
+fi
+note "version: $("$PREFIX/venv/bin/archivist" --version)"
+
+# ── 4. Record the system disk (before any read-only rule exists) ─────────────────
+bold "4/9 Recording the system disk, so it is never made read-only"
+touch "$ALLOW"
+chmod 0644 "$ALLOW"
+system_disks=()
+add_disk() {   # whole-disk kernel name -> allowlist line
+  local d="$1" why="$2" pt size
+  pt=$(blkid -p -o value -s PTUUID "/dev/$d" 2>/dev/null | tr 'A-Z' 'a-z' || true)
+  size=$(cat "/sys/class/block/$d/size")
+  if [[ -z "$pt" ]]; then
+    warn "/dev/$d ($why) has no partition-table ID. It's protected anyway because it's in use, but check docs/SETUP.md."
+    return
+  fi
+  if ! grep -Eq "^ptuuid=$pt size=$size( |$)" "$ALLOW"; then
+    echo "ptuuid=$pt size=$size # system disk /dev/$d ($why), added by setup.sh $(date +%F)" >> "$ALLOW"
+    note "allowlisted /dev/$d ($why)"
+  fi
+  system_disks+=("$d")
+}
+disks_under() {   # device path -> whole disks beneath it (follows LVM, RAID, LUKS)
+  lsblk -nrso NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u
+}
+for mp in / /boot /boot/efi /usr /var /home; do
+  mountpoint -q "$mp" 2>/dev/null || continue
+  fstype=$(findmnt -no FSTYPE "$mp")
+  src=$(findmnt -no SOURCE "$mp" | sed 's/\[.*//')
+  if [[ "$fstype" == zfs ]]; then
+    command -v zpool >/dev/null || die "$mp is on ZFS but zpool isn't available, so its disks can't be identified."
+    pool="${src%%/*}"
+    while read -r dev; do
+      for d in $(disks_under "$dev"); do add_disk "$d" "ZFS pool $pool"; done
+    done < <(zpool status -P "$pool" | awk '$1 ~ /^\/dev\// { print $1 }')
+    continue
+  fi
+  [[ "$src" == /dev/* ]] || continue
+  for d in $(disks_under "$src"); do add_disk "$d" "$mp"; done
+done
+while read -r sw; do
+  [[ "$sw" == /dev/* ]] || continue
+  for d in $(disks_under "$sw"); do add_disk "$d" "swap"; done
+done < <(swapon --show=NAME --noheadings 2>/dev/null || true)
+[[ ${#system_disks[@]} -gt 0 ]] || die "Couldn't identify the system disk. Not installing the read-only rule. See docs/SETUP.md."
+
+# ── 5. Kernel read-only rule ─────────────────────────────────────────────────────
+bold "5/9 Installing the kernel read-only rule for every other disk"
+install -m 0755 "$REPO/deploy/udev/archivist-ro" /usr/local/lib/archivist/archivist-ro
+install -m 0644 "$REPO/deploy/udev/61-archivist-readonly.rules" /etc/udev/rules.d/
+install -m 0644 "$REPO/deploy/udev/62-archivist-usb-power.rules" /etc/udev/rules.d/
+udevadm control --reload
+udevadm trigger --action=change --subsystem-match=block
+udevadm trigger --action=add --subsystem-match=usb
+udevadm settle || true
+for d in "${system_disks[@]}"; do
+  [[ "$(cat /sys/class/block/$d/ro)" == 0 ]] || die "The system disk /dev/$d became read-only. Run: sudo blockdev --setrw /dev/$d and report this."
+done
+note "new disks are now read-only in the kernel the moment they're plugged in"
+
+# ── 6. Things that could touch the drives ────────────────────────────────────────
+bold "6/9 Turning off automounting, RAID auto-assembly and file indexers"
+if systemctl list-unit-files udisks2.service >/dev/null 2>&1 && systemctl list-unit-files udisks2.service | grep -q udisks2; then
+  systemctl mask --now udisks2.service >/dev/null 2>&1 && note "masked udisks2 (automounting)"
+fi
+for unit in tracker-miner-fs-3.service tracker-extract-3.service tracker-miner-fs.service; do
+  systemctl --global mask "$unit" >/dev/null 2>&1 && note "masked $unit for desktop users" || true
+done
+if command -v mdadm >/dev/null 2>&1; then
+  conf=/etc/mdadm/mdadm.conf
+  mkdir -p /etc/mdadm
+  touch "$conf"
+  changed=0
+  if mdadm --detail --scan 2>/dev/null | grep -q ARRAY; then
+    while read -r line; do
+      uuid=$(sed -n 's/.*UUID=\([^ ]*\).*/\1/p' <<<"$line")
+      grep -q "$uuid" "$conf" || { echo "$line" >> "$conf"; changed=1; }
+    done < <(mdadm --detail --scan)
+  fi
+  if ! grep -Eq '^\s*AUTO\s+-all' "$conf"; then
+    printf '\n# Archivist: never auto-assemble arrays found on plugged-in disks (a resync writes to them).\nAUTO -all\n' >> "$conf"
+    changed=1
+  fi
+  if [[ $changed == 1 ]] && command -v update-initramfs >/dev/null; then
+    update-initramfs -u >/dev/null 2>&1 || warn "update-initramfs failed; run it by hand"
+    note "RAID auto-assembly is off (your existing arrays, if any, are still listed and start normally)"
+  fi
+fi
+if [[ -f /etc/updatedb.conf ]] && ! grep -q "$SRV" /etc/updatedb.conf; then
+  sed -i "s|^PRUNEPATHS=\"|PRUNEPATHS=\"$SRV |" /etc/updatedb.conf
+  note "locate's nightly updatedb now skips $SRV"
+fi
+
+# ── 7. Services ──────────────────────────────────────────────────────────────────
+bold "7/9 Installing and starting the services"
+install -m 0644 "$REPO"/deploy/systemd/archivist-*.service /etc/systemd/system/
+systemctl daemon-reload
+sudo -u "$SVC_USER" "$PREFIX/venv/bin/archivist" init | sed 's/^/   /'
+for svc in archivist-helper archivist-worker archivist-web; do
+  systemctl enable "$svc" >/dev/null 2>&1
+  systemctl restart "$svc"
+  note "$svc: $(systemctl is-active "$svc")"
+done
+
+# ── 8. Firewall ──────────────────────────────────────────────────────────────────
+bold "8/9 Firewall"
+lan=$(ip -o -f inet route show scope link 2>/dev/null | awk '$1 ~ /\// && $3 !~ /^(docker|br-|virbr|veth|lo)/ { print $1; exit }')
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  if [[ -n "$lan" ]]; then
+    ufw allow from "$lan" to any port "$PORT" proto tcp comment "Archivist web UI (LAN only)" >/dev/null
+    note "ufw: port $PORT open to $lan only"
+  else
+    warn "Couldn't work out your LAN subnet; open port $PORT to it yourself (docs/SETUP.md)."
+  fi
+else
+  note "ufw isn't active. Archivist refuses non-local addresses itself; never forward port $PORT on your router."
+fi
+
+# ── 9. Password and safety check ─────────────────────────────────────────────────
+bold "9/9 Password and safety check"
+if ! sudo -u "$SVC_USER" "$PREFIX/venv/bin/python" -c "
+from archivist import db, settings
+from archivist.config import load_config
+c = db.connect(load_config().db_path)
+raise SystemExit(0 if settings.get(c, settings.PASSWORD_KEY) else 1)" 2>/dev/null; then
+  if [[ -t 0 ]]; then
+    archivist set-password
+  else
+    warn "No web password yet. Set one with: sudo archivist set-password"
+  fi
+fi
+sleep 3
+archivist doctor || true
+
+ip_addr=$(hostname -I 2>/dev/null | awk '{ print $1 }')
+bold "Done"
+note "Open http://${ip_addr:-<this-pc>}:$PORT from a laptop or phone on your home network."
+note "Plug in a drive: within a few seconds it's set read-only and shows up under Drives."
+note "Logs: journalctl -u archivist-worker -f    Safety check any time: archivist doctor"

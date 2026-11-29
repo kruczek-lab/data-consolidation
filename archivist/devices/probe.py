@@ -10,7 +10,7 @@ from pathlib import Path
 
 from archivist.devices import linkspeed
 
-SKIP_PREFIXES = ("loop", "ram", "zram", "sr", "fd", "nbd", "md", "dm-")
+SKIP_PREFIXES = ("ram", "zram", "sr", "fd", "nbd", "md", "dm-")
 
 
 @dataclass
@@ -79,7 +79,13 @@ class Probe:
         out: list[VolumeInfo] = []
         for disk in self._lsblk().get("blockdevices", []):
             kname = _s(disk.get("kname") or disk.get("name"))
-            if disk.get("type") != "disk" or kname.startswith(SKIP_PREFIXES):
+            if kname.startswith(SKIP_PREFIXES):
+                continue
+            if disk.get("type") == "loop":
+                # Only read-only loop devices: a ddrescue image attached with `losetup -r -P`.
+                if not disk.get("ro") or not disk.get("size"):
+                    continue
+            elif disk.get("type") != "disk":
                 continue
             base = dict(
                 disk_kname=kname,
@@ -91,7 +97,7 @@ class Probe:
                 wwn=_s(disk.get("wwn")),
                 tran=_s(disk.get("tran")),
                 rota=bool(disk.get("rota")) if disk.get("rota") is not None else True,
-                link=linkspeed.link_info(kname, self.sysfs),
+                link={"bus": "loop"} if disk.get("type") == "loop" else linkspeed.link_info(kname, self.sysfs),
             )
             children = disk.get("children") or []
             parts = [c for c in children if c.get("type") == "part"]

@@ -15,6 +15,21 @@ from archivist import __version__, db
 from archivist.config import load_config
 
 
+def _as_service_user(cfg) -> None:
+    """Run catalog commands as the service user when started with sudo, so the files it
+    creates (the catalog's -wal and -shm files) stay readable by the services."""
+    import os
+    import pwd
+    if os.geteuid() != 0 or cfg.fake_devices is not None:
+        return
+    try:
+        pw = pwd.getpwnam("archivist")
+    except KeyError:
+        return
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+
+
 def _cfg(args):
     cfg = load_config(getattr(args, "config", None))
     if getattr(args, "data", None):
@@ -107,6 +122,7 @@ def _set_password(cfg, password: str) -> None:
 
 def cmd_set_password(args) -> int:
     cfg = _cfg(args)
+    _as_service_user(cfg)
     if args.stdin:
         pw = sys.stdin.readline().rstrip("\n")
     else:
@@ -126,6 +142,7 @@ def cmd_doctor(args) -> int:
     from archivist.doctor import Doctor, summarize
     from archivist.helper.client import HelperClient
     cfg = _cfg(args)
+    _as_service_user(cfg)
     conn = db.connect(cfg.db_path, readonly=True) if cfg.db_path.exists() else None
     helper = None if cfg.fake_devices else HelperClient(str(cfg.helper_socket), timeout=5)
     results = Doctor(cfg, conn, helper=helper).run()
@@ -145,6 +162,7 @@ def cmd_doctor(args) -> int:
 def cmd_backup(args) -> int:
     from archivist.backup import backup_catalog
     cfg = _cfg(args)
+    _as_service_user(cfg)
     conn = db.open_catalog(cfg.db_path)
     print(backup_catalog(cfg, conn))
     return 0
@@ -159,6 +177,7 @@ def cmd_testdata(args) -> int:
 
 def cmd_init(args) -> int:
     cfg = _cfg(args)
+    _as_service_user(cfg)
     cfg.ensure_dirs()
     conn = db.open_catalog(cfg.db_path)
     print(f"Catalog ready at {cfg.db_path} (schema version {db.schema_version(conn)})")

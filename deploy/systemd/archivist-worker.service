@@ -1,0 +1,30 @@
+[Unit]
+Description=Archivist background worker (scans, jobs, catalog backups)
+Documentation=file:///opt/archivist/docs/SETUP.md
+After=archivist-helper.service network-online.target
+Wants=archivist-helper.service network-online.target
+
+[Service]
+Type=simple
+User=archivist
+Group=archivist
+ExecStart=/opt/archivist/venv/bin/archivist worker
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+Nice=10
+# Read any file on a source drive regardless of its owner and permissions. This grants
+# reading only: the worker still can't write anywhere except its own data folder and the
+# destination (which the helper mounts writable only for a registered destination disk).
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

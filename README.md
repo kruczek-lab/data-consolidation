@@ -1,5 +1,58 @@
-# data-consolidation
+# Archivist
 
-**Archivist** (working name) is a self-hosted web app for consolidating many old external drives into one deduplicated, verified archive. Source drives are never written to.
+A self-hosted web app that consolidates many old drives into one deduplicated, verified
+archive. **The source drives are never written to.**
 
-Status: design proposal. See [docs/DESIGN.md](docs/DESIGN.md).
+It runs on a dedicated Linux PC and is used from a laptop or phone browser on your home
+network. Plug in a few drives at a time: each one is set read-only in the kernel,
+mounted read-only, health-checked, cataloged and fingerprinted. Then you search, compare
+and (in later phases) build one clean archive.
+
+**Status: Phase 1 of 6.** You can see what's on every drive: health, connection speed,
+what exists only on that drive, and where every copy of a file lives. Nothing is copied
+yet.
+
+- Design: [docs/DESIGN.md](docs/DESIGN.md)
+- Setup guide: [docs/SETUP.md](docs/SETUP.md)
+
+## Quick start
+
+On the Archivist PC (Ubuntu Server / Debian):
+
+```sh
+git clone https://github.com/kruczek-lab/data-consolidation.git && cd data-consolidation
+sudo ./deploy/setup.sh
+```
+
+Then open `http://<that-pc>:8470` and plug in a drive.
+
+To try it anywhere, with simulated drives and nothing real touched:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/archivist dev --password demo-password     # http://127.0.0.1:8470
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `archivist/safety/` | the only code that reads sources (read-only) or writes files (confined) |
+| `archivist/helper/` | the small root helper: read-only mounts, SMART, destination allowlist |
+| `archivist/devices/` | probing drives, link speed, SMART verdicts, identity, attach/detach |
+| `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
+| `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |
+| `archivist/web/` | FastAPI app (LAN-only, login, CSRF header) and the prebuilt UI |
+| `archivist/testdata/` | generator for simulated drives with known contents |
+| `frontend/` | Svelte 5 UI source; `npm run build` writes `archivist/web/static` |
+| `deploy/` | setup script, udev rules, systemd units, config template |
+| `tests/` | unit, end-to-end, resilience and real-filesystem tests |
+
+## Development
+
+```sh
+.venv/bin/python -m pytest -q                       # all tests (~3 min)
+sudo .venv/bin/python -m pytest tests/test_real_filesystems.py -v   # real images on loop devices
+cd frontend && npm install && npm run dev            # UI with hot reload, proxying /api to `archivist dev`
+cd frontend && npm run build                         # rebuild archivist/web/static before committing
+```

@@ -1,0 +1,20 @@
+# Archivist configuration. After changing it, restart the services:
+#   sudo systemctl restart archivist-helper archivist-worker archivist-web
+# Most settings (hashing mode, notifications, junk rules, backup time) are in the web UI
+# under Settings instead.
+
+[paths]
+data_dir = "/var/lib/archivist"          # the catalog, caches and backups (keep it on the SSD)
+source_root = "/srv/archivist/src"       # where source drives are mounted, read-only
+dest_root = "/srv/archivist/dest"        # where the destination drive is mounted
+helper_socket = "/run/archivist/helper.sock"
+
+[web]
+host = "0.0.0.0"
+port = 8470
+# Only these networks may connect. Everything else is refused, even with the right password.
+allow_networks = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "127.0.0.0/8",
+                  "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"]
+# Optional HTTPS with a self-signed certificate (see docs/SETUP.md, "HTTPS"):
+# tls_cert = "/etc/archivist/tls/cert.pem"
+# tls_key = "/etc/archivist/tls/key.pem"

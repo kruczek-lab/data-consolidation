@@ -81,6 +81,8 @@ def describe(link: dict) -> str:
         return f"SATA ({link.get('sata_spd') or '?'})"
     if bus == "nvme":
         return f"NVMe ({link.get('pcie_speed') or '?'})"
+    if bus == "loop":
+        return "Disk image (read-only)"
     return "Unknown connection"
 
 
