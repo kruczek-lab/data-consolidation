@@ -1,6 +1,6 @@
 # Archivist: design proposal
 
-*Working name. Status: **proposal, revision 2, awaiting your OK**. Nothing below is built yet.*
+*Working name. Status: **proposal, revision 3, awaiting your OK**. Nothing below is built yet.*
 
 This document covers the architecture, database schema and UI screens, plus the
 setup, testing and phase plan around them. Revision 2 includes your answers
@@ -18,8 +18,9 @@ setup, testing and phase plan around them. Revision 2 includes your answers
   stays together (§4.7). Matching relies more on pixels and filenames (§4.4).
   Similar-video detection is added.
 - **At 2–4 TB in total, every file is fully hashed by default** (§4.1).
-- **Destination:** any mounted drive, with formatting advice and a second-copy
-  option (§8.5).
+- **Destination:** any mounted drive, with a second-copy option (§8.5).
+- **Archive disk format: NTFS**, so both Macs and Windows PCs can read it. It
+  is sized for this PC's 16 GB of RAM and 500 GB SSD (§3.3, §7.4, §8.5).
 
 ---
 
@@ -188,8 +189,8 @@ goes, so I recommend Svelte.
   the exception: the hash pass and the ffmpeg check run at the same time on the
   same file, so the second reader is served from the page cache.
 - **CPU pool** with *cores − 1* workers for decode and analysis. The reader
-  pauses when about 1 GB of data is in flight (configurable for 8 or 16 GB
-  RAM). Jobs report what limits them, for example "Limited by: drive speed" or
+  pauses when about 2 GB of data is in flight. That's sized for your 16 GB
+  of RAM, and the whole app stays under about 6 GB. Jobs report what limits them, for example "Limited by: drive speed" or
   "Limited by: CPU (HEIC decoding)", so you know whether a faster port would
   help.
 - On HDDs, files are read in on-disk order where the filesystem exposes it
@@ -1166,7 +1167,7 @@ History, where any decision can be undone until execution.
 Plan #3 (draft) · 1.92 TB to copy · 182,410 files · saves 1.1 TB vs. copying everything
 ✓ Free space: 3.6 TB free; needs 1.92 TB + margin
 ⚠ 14 paths over 250 characters will be shortened                        [list]
-✓ No case-only name collisions · ✓ All names valid on ext4 · ✓ NFC
+✓ No case-only name collisions · ✓ All names valid on Windows and Mac · ✓ NFC
 ▸ Photos/        612 GB   148,201 files   (layout: by folder name)  [change]
    ▸ 2014/  ▸ Italy 2014/           ← from WD 2014: Pictures/2014 Italy
 ▸ Music/         188 GB    31,402 tracks · 2,100 duplicates removed · 85 suggestions
@@ -1195,7 +1196,16 @@ Flagged (Suspect, no better copy): 41 files                           [list]
 | Audio preview clips, 30 s Opus | about 250 KB each |
 
 Previews are generated during the deep scan, so review and planning work with
-every drive unplugged. If the SSD is small, previews can be limited to photos
+every drive unplugged.
+
+**On your 500 GB SSD**, the default budget is:
+- the catalog: about 1 GB;
+- previews for every photo and video, capped at 60 GB (expect 10–30 GB for
+  2–4 TB of sources);
+- 14 local catalog backups: about 5 GB.
+
+That leaves well over 300 GB free, so the "candidates only" fallback below
+isn't needed. If the SSD is small, previews can be limited to photos
 in near-duplicate candidate sets, at the cost of a second read during review.
 
 ---
@@ -1297,15 +1307,33 @@ for read errors and stalls instead.
 - **Any mounted filesystem works:** a USB disk (the expected case), an internal
   disk or a network share. The app detects the filesystem and adjusts the
   pre-flight rules to it (§4.7).
-- **Formatting the new disk.** You do this; the app never formats anything.
-  - **ext4** if you'll mostly use the archive through this box. It's the most
-    robust choice on Linux, and it can be shared to your other computers over
-    the network later.
-  - **NTFS** if you'll plug the disk straight into Windows PCs. It's journaled,
-    and Macs can read it.
-  - Avoid **exFAT** and **FAT32** for an archive. They have no journal, so
-    unplugging mid-write can damage the filesystem, and FAT32 can't hold files
-    over 4 GB.
+- **Format: NTFS**, because you'll plug the disk into both Macs and Windows
+  PCs.
+  - **Windows** reads and writes it. **Macs** read it without extra software
+    but can't write to it. For an archive that's a plus: plugging it into a
+    Mac can't add `.DS_Store` files or change anything.
+  - **Journaled**, so unplugging at the wrong moment doesn't damage the
+    filesystem.
+  - **Written by ntfs-3g**, the mature NTFS driver, mounted with
+    `windows_names`, which refuses any name Windows couldn't open. It's a
+    little slower than the newer in-kernel driver, but the source drives are
+    the bottleneck anyway, and every copy is re-hashed after writing.
+  - **Rejected options:**
+    - **exFAT:** both systems can write it, but it has no journal;
+    - **ext4:** neither Mac nor Windows reads it without extra software;
+    - **HFS+ and APFS:** Windows can't read them.
+  - **Formatting:** done once, with `mkfs.ntfs` on this box (the setup guide
+    has the exact command) or in Windows. The app never formats anything.
+  - **Unclean unplugs:** if the disk was last removed from Windows without
+    ejecting, the app notices the unclean flag and asks you to check the disk
+    (chkdsk in Windows) before it writes anything.
+  - **Rules that follow from NTFS on Windows and Mac:**
+    - Windows-safe names (`: ? * " < > |`, trailing dots and spaces, and
+      reserved names are replaced);
+    - no two names that differ only in capitals;
+    - paths kept under 250 characters, so Explorer can open everything.
+
+    The plan's pre-flight check shows each change (§4.7).
 - **Size.** For 2–4 TB of sources, a 6–8 TB disk holds the whole archive, with
   room left for ddrescue images of the riskiest drives.
 - **A second copy.** Once the old drives are retired, the archive is the only
@@ -1429,6 +1457,8 @@ every drive, with nothing copied yet.
 | iTunes libraries | Old, no longer used | Not atomic. The music is cleaned up, playlists and history are kept, the databases are skipped (§4.6). |
 | Photo layout | Little metadata; lean on folder names | Folder-based layout where folders stay together (§4.7). More pixel and filename evidence in matching (§4.4). |
 | Scale | A dozen or more drives, under 2–4 TB | Every file fully hashed by default (§4.1). |
+| Using the archive | Plugged into Macs and Windows PCs | Formatted NTFS and written with ntfs-3g. Macs get read-only access, which protects the archive (§8.5). |
+| This PC | 16 GB RAM, 500 GB SSD | 2 GB read buffer. Previews for every photo, with the cache capped at 60 GB (§3.3, §7.4). |
 
 ### Decisions I've made (tell me if you want any changed)
 
@@ -1452,11 +1482,7 @@ every drive, with nothing copied yet.
 
 ### Open questions
 
-- **Q1. Destination filesystem.** Will you plug the archive disk straight into
-  Windows PCs, or mostly use it through this box? That decides between NTFS and
-  ext4 (§8.5).
-- **Q2. The PC's SSD and RAM size.** This one is minor, and the defaults are
-  safe either way. It only tunes the preview cache and the memory budget.
+None. Phase 1 starts when you give the go-ahead.
 
 ---
 
