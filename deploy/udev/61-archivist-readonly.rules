@@ -1,0 +1,6 @@
+# Archivist: make every new disk and partition read-only in the kernel, unless it is
+# on /etc/archivist/writable-disks (the system disk and registered destinations).
+# Runs after 60-persistent-storage and before RAID/LVM assembly (63-64, 69) and udisks (80).
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk|partition", \
+  KERNEL!="loop*|ram*|zram*|dm-*|md*|sr*|nbd*|fd*", \
+  RUN+="/usr/local/lib/archivist/archivist-ro %k"

@@ -1,0 +1,317 @@
+"""What the root helper is allowed to do, with all the checks.
+
+Every request names a device or a path. Devices must look like real block devices
+(``/dev/sdb1``, ``/dev/nvme0n1p2``, ...). Source mounts always go under the source
+root, read-only, after the device has been set read-only in the kernel, and the
+result is checked: a mount that isn't read-only is undone at once. Writable mounts
+are only possible for disks on the destination allowlist.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pwd
+import re
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from archivist.config import Config
+from archivist.devices import signatures
+from archivist.helper import mountopts
+
+DEV_RE = re.compile(r"^/dev/(sd[a-z]{1,3}\d{0,3}|nvme\d+n\d+(p\d+)?|mmcblk\d+(p\d+)?|vd[a-z]{1,2}\d{0,3}"
+                    r"|loop\d+(p\d+)?|mapper/[A-Za-z0-9_.-]{1,64})$")
+SMART_TYPES = {None, "sat", "usbjmicron", "usbcypress", "usbsunplus", "usbprolific",
+               "sntjmicron", "sntasmedia", "sntrealtek", "nvme", "ata", "scsi"}
+SYSTEM_MOUNTS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/etc"}
+
+
+class HelperError(Exception):
+    pass
+
+
+Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+
+def default_runner(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+
+
+@dataclass
+class MountEntry:
+    source: str
+    target: str
+    options: str
+    fstype: str
+
+
+class HelperService:
+    def __init__(self, config: Config, runner: Runner = default_runner, *,
+                 sysfs: str = "/sys", proc: str = "/proc", owner: str = "archivist"):
+        self.cfg = config
+        self.run = runner
+        self.sysfs = sysfs
+        self.proc = proc
+        try:
+            pw = pwd.getpwnam(owner)
+            self.uid, self.gid = pw.pw_uid, pw.pw_gid
+        except KeyError:
+            self.uid, self.gid = os.getuid(), os.getgid()
+
+    # ── request dispatch ────────────────────────────────────────────────────────
+    COMMANDS = ("status", "setro", "read_signature", "mount_source", "unmount", "smart",
+                "register_destination", "mount_destination", "allowlist")
+
+    def handle(self, request: dict) -> dict:
+        cmd = request.get("cmd")
+        if cmd not in self.COMMANDS:
+            return {"ok": False, "error": f"unknown command {cmd!r}"}
+        args = request.get("args") or {}
+        if not isinstance(args, dict):
+            return {"ok": False, "error": "args must be an object"}
+        try:
+            result = getattr(self, "cmd_" + cmd)(**args)
+            return {"ok": True, "result": result}
+        except HelperError as e:
+            return {"ok": False, "error": str(e)}
+        except TypeError as e:
+            return {"ok": False, "error": f"bad arguments: {e}"}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "the command timed out (the drive may be failing or unplugged)"}
+
+    # ── helpers ─────────────────────────────────────────────────────────────────
+    @staticmethod
+    def check_dev(dev: str) -> str:
+        if not isinstance(dev, str) or not DEV_RE.match(dev):
+            raise HelperError(f"not an allowed device path: {dev!r}")
+        return dev
+
+    def _require_block(self, dev: str) -> None:
+        import stat
+        try:
+            st = os.stat(dev)
+        except FileNotFoundError:
+            raise HelperError(f"{dev} is not connected") from None
+        if not stat.S_ISBLK(st.st_mode):
+            raise HelperError(f"{dev} is not a block device")
+
+    def kname(self, dev: str) -> str:
+        real = os.path.realpath(dev)
+        return os.path.basename(real)
+
+    def disk_of(self, kname: str) -> str:
+        node = Path(self.sysfs) / "class/block" / kname
+        if (node / "partition").exists():
+            return Path(os.path.realpath(node)).parent.name
+        return kname
+
+    def partitions_of(self, disk: str) -> list[str]:
+        base = Path(os.path.realpath(Path(self.sysfs) / "class/block" / disk))
+        return sorted(p.name for p in base.glob(f"{disk}*") if (p / "partition").exists())
+
+    def read_only_flag(self, kname: str) -> bool:
+        try:
+            return (Path(self.sysfs) / "class/block" / kname / "ro").read_text().strip() == "1"
+        except OSError:
+            return False
+
+    def mounts(self) -> list[MountEntry]:
+        out = []
+        try:
+            text = Path(self.proc, "self/mountinfo").read_text()
+        except OSError:
+            return out
+        for line in text.splitlines():
+            parts = line.split(" ")
+            try:
+                sep = parts.index("-")
+            except ValueError:
+                continue
+            target = parts[4].replace("\\040", " ")
+            options = parts[5]
+            fstype = parts[sep + 1]
+            source = parts[sep + 2]
+            out.append(MountEntry(source, target, options, fstype))
+        return out
+
+    def _mounts_of_disk(self, disk: str) -> list[MountEntry]:
+        names = {disk, *self.partitions_of(disk)}
+        devs = {f"/dev/{n}" for n in names}
+        return [m for m in self.mounts() if m.source in devs]
+
+    def disk_identity(self, disk: str) -> tuple[str, str]:
+        res = self.run(["blkid", "-p", "-o", "value", "-s", "PTUUID", f"/dev/{disk}"])
+        ptuuid = (res.stdout or "").strip()
+        try:
+            size = (Path(self.sysfs) / "class/block" / disk / "size").read_text().strip()
+        except OSError:
+            size = ""
+        return ptuuid, size
+
+    def allowlisted(self, disk: str) -> bool:
+        ptuuid, size = self.disk_identity(disk)
+        if not ptuuid:
+            return False
+        want = f"ptuuid={ptuuid} size={size}"
+        for line in self._allowlist_lines():
+            if line.split("#", 1)[0].strip() == want:
+                return True
+        return False
+
+    def _allowlist_lines(self) -> list[str]:
+        try:
+            return self.cfg.writable_disks_file.read_text().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def is_system_disk(self, disk: str) -> bool:
+        for m in self._mounts_of_disk(disk):
+            if m.target in SYSTEM_MOUNTS:
+                return True
+        try:
+            swaps = Path(self.proc, "swaps").read_text()
+        except OSError:
+            swaps = ""
+        names = {disk, *self.partitions_of(disk)}
+        if any(f"/dev/{n} " in swaps for n in names):
+            return True
+        for n in names:
+            holders = Path(self.sysfs) / "class/block" / n / "holders"
+            if holders.is_dir() and any(holders.iterdir()):
+                return True
+        return False
+
+    def _setro(self, kname: str) -> None:
+        disk = self.disk_of(kname)
+        for name in dict.fromkeys([disk, kname]):
+            res = self.run(["blockdev", "--setro", f"/dev/{name}"])
+            if res.returncode != 0:
+                raise HelperError(f"could not set /dev/{name} read-only: {res.stderr.strip()}")
+        if not self.read_only_flag(kname):
+            raise HelperError(f"/dev/{kname} did not become read-only; refusing to continue")
+
+    # ── commands ────────────────────────────────────────────────────────────────
+    def cmd_status(self) -> dict:
+        return {"uid": os.getuid(), "source_root": str(self.cfg.source_root), "dest_root": str(self.cfg.dest_root)}
+
+    def cmd_setro(self, dev: str) -> dict:
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        kname = self.kname(dev)
+        if self.allowlisted(self.disk_of(kname)):
+            raise HelperError("this disk is the system disk or a registered destination")
+        self._setro(kname)
+        return {"read_only": True}
+
+    def cmd_read_signature(self, dev: str) -> dict:
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        fd = os.open(dev, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            data = os.pread(fd, signatures.READ_BYTES, 0)
+        finally:
+            os.close(fd)
+        return {"detected": signatures.detect(data), "entropy": round(signatures.entropy(data), 3),
+                "head_b64": base64.b64encode(data[:4096]).decode()}
+
+    def cmd_mount_source(self, dev: str, fstype: str, codepage: str | None = None) -> dict:
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        kname = self.kname(dev)
+        disk = self.disk_of(kname)
+        if self.allowlisted(disk) or self.is_system_disk(disk):
+            raise HelperError("this disk is the system disk or a registered destination, so it can't be a source")
+        target = str(self.cfg.source_root / kname)
+        for m in self.mounts():
+            if m.source == f"/dev/{kname}":
+                if m.target == target and mountopts.is_read_only_mount(m.options):
+                    return {"mount_path": target, "already": True}
+                raise HelperError(f"/dev/{kname} is already mounted at {m.target}. Unmount it first.")
+        self._setro(kname)
+        os.makedirs(target, exist_ok=True)
+        cmd = mountopts.source_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid, codepage=codepage)
+        res = self.run(cmd)
+        if res.returncode != 0:
+            raise HelperError(f"mount failed: {(res.stderr or res.stdout).strip()}")
+        mine = [m for m in self.mounts() if m.target == target]
+        if not mine or not mountopts.is_read_only_mount(mine[-1].options):
+            self.run(["umount", target])
+            raise HelperError("the mount did not come up read-only, so it was undone")
+        return {"mount_path": target, "already": False, "command": cmd}
+
+    def cmd_unmount(self, path: str, lazy: bool = False) -> dict:
+        real = os.path.realpath(path)
+        src = os.path.realpath(self.cfg.source_root)
+        dst = os.path.realpath(self.cfg.dest_root)
+        if not (real.startswith(src + os.sep) or real == dst):
+            raise HelperError(f"{path} is not an Archivist mount")
+        if not any(m.target == real for m in self.mounts()):
+            return {"unmounted": False, "reason": "not mounted"}
+        res = self.run(["umount", "-l", real] if lazy else ["umount", real])
+        if res.returncode != 0:
+            raise HelperError(f"unmount failed: {res.stderr.strip()}")
+        return {"unmounted": True}
+
+    def cmd_smart(self, dev: str, dtype: str | None = None) -> dict:
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        if dtype not in SMART_TYPES:
+            raise HelperError(f"unsupported SMART device type {dtype!r}")
+        disk = "/dev/" + self.disk_of(self.kname(dev))
+        cmd = ["smartctl", "-j", "-a"] + (["-d", dtype] if dtype else []) + [disk]
+        res = self.run(cmd)
+        try:
+            data = json.loads(res.stdout or "{}")
+        except json.JSONDecodeError:
+            data = {}
+        return {"exit_code": res.returncode, "data": data}
+
+    def cmd_register_destination(self, dev: str, label: str = "") -> dict:
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        disk = self.disk_of(self.kname(dev))
+        if self.is_system_disk(disk) and not self.allowlisted(disk):
+            raise HelperError("this looks like the system disk; it can't be used as the destination")
+        ptuuid, size = self.disk_identity(disk)
+        if not ptuuid:
+            raise HelperError("this disk has no partition-table ID. Format it with a GPT partition table first "
+                              "(the setup guide shows how).")
+        if not self.allowlisted(disk):
+            clean = re.sub(r"[^\w .-]", "", label)[:60]
+            line = f"ptuuid={ptuuid} size={size} # destination {clean} added {datetime.now():%Y-%m-%d}\n"
+            path = self.cfg.writable_disks_file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a") as fh:
+                fh.write(line)
+        for name in [disk, *self.partitions_of(disk)]:
+            self.run(["blockdev", "--setrw", f"/dev/{name}"])
+        return {"registered": True, "ptuuid": ptuuid}
+
+    def cmd_mount_destination(self, dev: str, fstype: str) -> dict:
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        kname = self.kname(dev)
+        disk = self.disk_of(kname)
+        if not self.allowlisted(disk):
+            raise HelperError("this disk isn't registered as a destination")
+        target = str(self.cfg.dest_root)
+        for m in self.mounts():
+            if m.target == target:
+                if m.source == f"/dev/{kname}":
+                    return {"mount_path": target, "already": True}
+                raise HelperError(f"something else is mounted at {target}")
+        os.makedirs(target, exist_ok=True)
+        res = self.run(mountopts.dest_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid))
+        if res.returncode != 0:
+            raise HelperError(f"mount failed: {(res.stderr or res.stdout).strip()}")
+        if fstype in ("ext4", "xfs", "btrfs"):
+            os.chown(target, self.uid, self.gid)
+        return {"mount_path": target, "already": False}
+
+    def cmd_allowlist(self) -> dict:
+        return {"lines": [ln for ln in self._allowlist_lines() if ln.strip() and not ln.startswith("#")]}

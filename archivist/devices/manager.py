@@ -1,0 +1,335 @@
+"""Attach and detach: mounting, identifying and health-checking drives as they come and go.
+
+Runs inside the worker. The web UI never touches hardware: to register a drive it
+writes a request into ``attached_device`` and this manager carries it out on its
+next refresh (within a couple of seconds).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import sqlite3
+from typing import Callable
+
+from archivist import db, settings
+from archivist.catalog import log_event
+from archivist.config import Config
+from archivist.devices import identity, linkspeed, signatures, smart
+from archivist.devices.probe import VolumeInfo, disk_allowlisted, read_allowlist
+from archivist.helper import mountopts
+from archivist.helper.service import HelperError
+from archivist.jobs.queue import queue_job
+from archivist.util import human_bytes, now_iso
+
+log = logging.getLogger("archivist.devices")
+
+SYSTEM_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "[SWAP]"}
+# Partition types that hold nothing of yours.
+IGNORED_PARTTYPES = {
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system partition (boot files only)",
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae": "Microsoft reserved partition (empty by design)",
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "Windows recovery partition",
+    "426f6f74-0000-11aa-aa11-00306543ecac": "Apple boot partition",
+    "52637672-7900-11aa-aa11-00306543ecac": "Apple recovery partition",
+    "0xef": "EFI system partition (boot files only)",
+    "0x27": "Windows recovery partition",
+}
+
+
+class DeviceManager:
+    def __init__(self, cfg: Config, conn: sqlite3.Connection, probe, helper,
+                 notify: Callable[[str, str, str], None] | None = None):
+        self.cfg = cfg
+        self.conn = conn
+        self.probe = probe
+        self.helper = helper
+        self.notify = notify or (lambda kind, title, msg: None)
+
+    # ── main loop entry ─────────────────────────────────────────────────────────
+    def refresh(self) -> dict:
+        changes = {"attached": [], "detached": [], "linked": []}
+        try:
+            current = {v.kname: v for v in self.probe.list_volumes()}
+        except Exception as e:  # noqa: BLE001 - a probe failure must not stop the worker
+            log.warning("device probe failed: %s", e)
+            return changes
+        allow = read_allowlist(self.cfg.writable_disks_file)
+        rows = {r["kname"]: r for r in db.fetch_all(self.conn, "SELECT * FROM attached_device")}
+        for kname in set(rows) - set(current):
+            self._detached(rows[kname])
+            changes["detached"].append(kname)
+        for kname, info in current.items():
+            row = rows.get(kname)
+            if row and self._same_device(row, info):
+                continue
+            if row:
+                self._detached(row)
+            if self._attached(info, allow):
+                changes["attached"].append(kname)
+        for row in db.fetch_all(self.conn, "SELECT * FROM attached_device WHERE match_state IN ('link_requested', 'dest_requested')"):
+            if row["match_state"] == "link_requested":
+                self._link(row["kname"], row["volume_id"], identity_state="confirmed")
+            else:
+                self._make_destination(row)
+            changes["linked"].append(row["kname"])
+        return changes
+
+    @staticmethod
+    def _same_device(row: dict, info: VolumeInfo) -> bool:
+        old = json.loads(row["info"])
+        return all(old.get(k) == getattr(info, k) for k in ("uuid", "size", "fstype", "serial", "disk_kname"))
+
+    # ── attach ──────────────────────────────────────────────────────────────────
+    def _upsert_row(self, info: VolumeInfo, state: str, **cols) -> None:
+        now = now_iso()
+        payload = info.to_dict()
+        payload.update(cols.pop("extra", {}))
+        self.conn.execute(
+            "INSERT INTO attached_device (kname, dev_path, disk_kname, info, encryption, match_state, match_candidates, "
+            "volume_id, mount_path, mount_error, first_seen, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(kname) DO UPDATE SET dev_path=excluded.dev_path, disk_kname=excluded.disk_kname, info=excluded.info, "
+            "encryption=excluded.encryption, match_state=excluded.match_state, match_candidates=excluded.match_candidates, "
+            "volume_id=excluded.volume_id, mount_path=excluded.mount_path, mount_error=excluded.mount_error, "
+            "updated_at=excluded.updated_at",
+            (info.kname, info.dev_path, info.disk_kname, json.dumps(payload), cols.get("encryption"), state,
+             json.dumps(cols.get("candidates") or []), cols.get("volume_id"), cols.get("mount_path"),
+             cols.get("mount_error"), now, now),
+        )
+
+    def _attached(self, info: VolumeInfo, allow) -> bool:
+        if any(mp in SYSTEM_MOUNTPOINTS for mp in info.mountpoints):
+            return False
+        if disk_allowlisted(info, allow):
+            dest = self._destination_for(info)
+            if dest:
+                self._mount_destination(info, dest)
+                return True
+            return False  # the system disk or an allowlisted disk we don't manage
+        ignored = IGNORED_PARTTYPES.get((info.parttype or "").lower())
+        if ignored:
+            self._upsert_row(info, "ignored", extra={"explanation": ignored + ": nothing of yours is stored here."})
+            return True
+        foreign = [m for m in info.mountpoints if not m.startswith(str(self.cfg.source_root))]
+        if foreign:
+            self._upsert_row(info, "error", mount_error=f"Already mounted at {foreign[0]} by something else. "
+                             "Unmount it there, then unplug and replug the drive.")
+            return True
+        cls = signatures.classify(info.fstype, info.parttype)
+        if not cls["fstype"] and not cls["encryption"]:
+            try:
+                sig = self.helper.read_signature(info.dev_path)
+                head = base64.b64decode(sig.get("head_b64") or "")
+                cls = signatures.classify(sig.get("detected") or "", info.parttype, head, sig.get("entropy"))
+            except HelperError as e:
+                log.info("signature read failed for %s: %s", info.kname, e)
+        if cls["encryption"]:
+            self._upsert_row(info, "encrypted", encryption=cls["encryption"], extra={"explanation": cls["explanation"]})
+            log_event(self.conn, "warn", "drive_encrypted", f"{self._describe(info)} is encrypted. {cls['explanation']}",
+                      dedup_key=f"encrypted:{info.uuid or info.kname}")
+            return True
+        fstype = cls["fstype"]
+        if fstype not in mountopts.SOURCE_FS:
+            why = cls["explanation"] or f"Archivist can't read {fstype} volumes."
+            self._upsert_row(info, "unsupported", extra={"explanation": why, "fstype": fstype})
+            return True
+        info.fstype = fstype
+        known = self._volume_by_uuid(info.uuid)
+        codepage = (known or {}).get("codepage") or "437"
+        try:
+            mount_path = self.helper.mount_source(info.dev_path, fstype, codepage)
+        except HelperError as e:
+            self._upsert_row(info, "error", mount_error=str(e))
+            log_event(self.conn, "error", "mount_failed", f"Couldn't open {self._describe(info)} read-only: {e}",
+                      dedup_key=f"mount:{info.uuid or info.kname}")
+            return True
+        listing = identity.root_listing(mount_path)
+        fp = identity.fingerprint(info, listing)
+        attached_ids = {r["volume_id"] for r in db.fetch_all(
+            self.conn, "SELECT volume_id FROM attached_device WHERE volume_id IS NOT NULL AND match_state = 'matched'")}
+        cands = [{"volume_id": v["id"], "label": v["label"], "fingerprint": json.loads(v["fingerprint"] or "{}")}
+                 for v in db.fetch_all(self.conn, "SELECT id, label, fingerprint FROM volume WHERE role = 'source'")
+                 if v["id"] not in attached_ids]
+        res = identity.match(fp, cands)
+        self._upsert_row(info, res["state"] if res["state"] != "matched" else "matching",
+                         candidates=res["candidates"], mount_path=mount_path, extra={"fingerprint": fp})
+        if res["state"] == "matched":
+            self._link(info.kname, res["volume_id"], identity_state="auto")
+        elif res["state"] == "ambiguous":
+            log_event(self.conn, "info", "drive_ambiguous",
+                      f"{self._describe(info)} looks like a drive you registered before. Please confirm which one.",
+                      dedup_key=f"ask:{info.uuid or info.kname}")
+        else:
+            log_event(self.conn, "info", "drive_new", f"New drive connected: {self._describe(info)}. Give it a name to start.",
+                      dedup_key=f"new:{info.uuid or info.kname}")
+        return True
+
+    @staticmethod
+    def _describe(info: VolumeInfo) -> str:
+        bits = [info.label or info.model or info.kname, (info.fstype or "?").upper(), human_bytes(info.size)]
+        return " · ".join(b for b in bits if b)
+
+    def _volume_by_uuid(self, uuid: str) -> dict | None:
+        if not uuid:
+            return None
+        return db.fetch_one(self.conn, "SELECT * FROM volume WHERE fs_uuid = ? AND role = 'source' ORDER BY id LIMIT 1", (uuid,))
+
+    def _upsert_disk(self, info: VolumeInfo) -> int:
+        now = now_iso()
+        row = None
+        if info.ptuuid:
+            row = db.fetch_one(self.conn, "SELECT id FROM disk WHERE ptuuid = ? AND size_bytes = ?", (info.ptuuid, info.disk_size))
+        trusted = identity.serial_trusted(info.serial)
+        if row is None and trusted:
+            row = db.fetch_one(self.conn, "SELECT id FROM disk WHERE serial = ? AND model = ? AND size_bytes = ?",
+                               (info.serial, info.model, info.disk_size))
+        if row:
+            self.conn.execute("UPDATE disk SET last_seen = ? WHERE id = ?", (now, row["id"]))
+            return row["id"]
+        cur = self.conn.execute(
+            "INSERT INTO disk (serial, serial_trusted, wwn, ptuuid, model, vendor, size_bytes, rotational, first_seen, last_seen) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (info.serial, int(trusted), info.wwn, info.ptuuid, info.model, info.vendor, info.disk_size, int(info.rota), now, now))
+        return cur.lastrowid
+
+    def _link(self, kname: str, volume_id: int, identity_state: str) -> None:
+        row = db.fetch_one(self.conn, "SELECT * FROM attached_device WHERE kname = ?", (kname,))
+        vol = db.fetch_one(self.conn, "SELECT * FROM volume WHERE id = ?", (volume_id,))
+        if not row or not vol:
+            return
+        payload = json.loads(row["info"])
+        fp = payload.pop("fingerprint", None) or json.loads(vol["fingerprint"] or "{}")
+        payload.pop("explanation", None)
+        info = VolumeInfo(**{k: v for k, v in payload.items() if k in VolumeInfo.__dataclass_fields__})
+        now = now_iso()
+        with db.tx(self.conn):
+            disk_id = self._upsert_disk(info)
+            self.conn.execute(
+                "UPDATE volume SET disk_id=?, fingerprint=?, fs_type=?, fs_uuid=?, fs_label=?, part_uuid=?, part_number=?, "
+                "part_offset=?, size_bytes=?, identity_state=? WHERE id=?",
+                (disk_id, json.dumps(fp), info.fstype, info.uuid, info.label, info.partuuid, info.part_number,
+                 info.part_offset, info.size, identity_state, volume_id))
+            slow, reason = linkspeed.assess(info.link, self.probe.usb3_ports_available())
+            cur = self.conn.execute(
+                "INSERT INTO connection (volume_id, kname, dev_path, mount_path, attached_at, bus, link_mbps, usb_driver, "
+                "device_usb_version, slow_port, slow_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (volume_id, kname, info.dev_path, row["mount_path"], now, info.link.get("bus"), info.link.get("mbps"),
+                 info.link.get("driver"), info.link.get("device_version"), int(slow), reason))
+            self.conn.execute("UPDATE attached_device SET volume_id=?, connection_id=?, match_state='matched', updated_at=? "
+                              "WHERE kname=?", (volume_id, cur.lastrowid, now, kname))
+        health = self._smart_snapshot(info, disk_id, volume_id)
+        label = vol["label"]
+        msg = f"“{label}” connected ({linkspeed.describe(info.link)}). Health: {health['summary']}."
+        log_event(self.conn, "info", "drive_connected", msg, volume_id=volume_id)
+        if slow:
+            log_event(self.conn, "warn", "slow_port", f"“{label}”: {reason}", volume_id=volume_id,
+                      dedup_key=f"slow:{volume_id}", window_minutes=24 * 60)
+        if smart.needs_imaging(health["verdict"]):
+            text = (f"“{label}”: {health['summary']}. Consider imaging it with ddrescue before a deep scan, "
+                    "so it's read only once.")
+            log_event(self.conn, "warn", "drive_health", text, volume_id=volume_id,
+                      dedup_key=f"health:{volume_id}", window_minutes=24 * 60)
+            self.notify("drive_errors", f"{label}: health warning", text)
+        pending = self.conn.execute("SELECT count(*) FROM file WHERE volume_id=? AND hash_state='pending_reconnect'",
+                                    (volume_id,)).fetchone()[0]
+        if pending:
+            queue_job(self.conn, "hash", volume_id)
+            log_event(self.conn, "info", "confirming", f"Reading {pending} files on “{label}” to confirm possible "
+                      "duplicates found on other drives.", volume_id=volume_id)
+        if settings.get(self.conn, "auto_resume"):
+            resumed = self.conn.execute(
+                "UPDATE job SET state='queued', pause_reason=NULL WHERE volume_id=? AND state='waiting_for_drive'",
+                (volume_id,)).rowcount
+            if resumed:
+                log_event(self.conn, "info", "job_resumed", f"“{label}” is back. Resuming where the scan left off.",
+                          volume_id=volume_id)
+
+    def _smart_snapshot(self, info: VolumeInfo, disk_id: int, volume_id: int) -> dict:
+        available, data = smart.read(self.helper, info.dev_path, info.tran)
+        a = smart.assess(data if available else None)
+        prev = db.fetch_one(self.conn, "SELECT reallocated, taken_at FROM smart_snapshot WHERE volume_id=? AND available=1 "
+                                       "ORDER BY id DESC LIMIT 1", (volume_id,))
+        summary = a["summary"]
+        if prev and a["reallocated"] is not None and prev["reallocated"] is not None and a["reallocated"] > prev["reallocated"]:
+            summary += f" (was {prev['reallocated']} on {prev['taken_at'][:10]})"
+            a["summary"] = summary
+        self.conn.execute(
+            "INSERT INTO smart_snapshot (disk_id, volume_id, taken_at, available, verdict, summary, passed, reallocated, pending, "
+            "uncorrectable, crc_errors, power_on_hours, temp_c, raw_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (disk_id, volume_id, now_iso(), int(a["available"]), a["verdict"], summary,
+             None if a["passed"] is None else int(a["passed"]), a["reallocated"], a["pending"], a["uncorrectable"],
+             a["crc_errors"], a["power_on_hours"], a["temp_c"], json.dumps(data)[:200_000] if data else None))
+        return a
+
+    # ── destination ─────────────────────────────────────────────────────────────
+    def _destination_for(self, info: VolumeInfo) -> dict | None:
+        if not info.uuid:
+            return None
+        return db.fetch_one(self.conn, "SELECT * FROM volume WHERE role='destination' AND fs_uuid=?", (info.uuid,))
+
+    def _mount_destination(self, info: VolumeInfo, vol: dict) -> None:
+        try:
+            path = self.helper.mount_destination(info.dev_path, info.fstype)
+            self._upsert_row(info, "destination", volume_id=vol["id"], mount_path=path)
+            log_event(self.conn, "info", "destination_connected", f"Destination “{vol['label']}” connected.", volume_id=vol["id"])
+        except HelperError as e:
+            self._upsert_row(info, "error", volume_id=vol["id"], mount_error=str(e))
+            log_event(self.conn, "error", "destination_mount_failed", f"Couldn't open the destination: {e}", volume_id=vol["id"])
+
+    def _make_destination(self, row: dict) -> None:
+        payload = json.loads(row["info"])
+        label = payload.get("requested_label") or "Archive"
+        fp = payload.get("fingerprint") or {}
+        info = VolumeInfo(**{k: v for k, v in payload.items() if k in VolumeInfo.__dataclass_fields__})
+        has_data = db.fetch_one(self.conn, "SELECT id, label FROM volume WHERE role='source' AND fs_uuid=? AND "
+                                           "coalesce(file_count, 0) > 0", (info.uuid,)) if info.uuid else None
+        if has_data:
+            self._upsert_row(info, "error", mount_error=f"This is your source drive “{has_data['label']}”. "
+                             "A source drive can't become the destination.")
+            return
+        if info.fstype not in mountopts.DEST_FS:
+            self._upsert_row(info, "error", mount_error=f"The destination must be NTFS (recommended) or ext4, not {info.fstype or 'unformatted'}.")
+            return
+        try:
+            if row.get("mount_path"):
+                self.helper.unmount(row["mount_path"])
+            self.helper.register_destination(info.dev_path, label)
+        except HelperError as e:
+            self._upsert_row(info, "error", mount_error=str(e))
+            return
+        now = now_iso()
+        disk_id = self._upsert_disk(info)
+        cur = self.conn.execute(
+            "INSERT INTO volume (label, role, disk_id, fs_type, fs_uuid, fs_label, part_uuid, size_bytes, fingerprint, created_at) "
+            "VALUES (?, 'destination', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (label, disk_id, info.fstype, info.uuid, info.label, info.partuuid, info.size, json.dumps(fp), now))
+        self._mount_destination(info, {"id": cur.lastrowid, "label": label})
+
+    # ── detach ──────────────────────────────────────────────────────────────────
+    def _detached(self, row: dict) -> None:
+        now = now_iso()
+        if row.get("connection_id"):
+            self.conn.execute("UPDATE connection SET detached_at=? WHERE id=? AND detached_at IS NULL", (now, row["connection_id"]))
+        if row.get("mount_path"):
+            try:
+                self.helper.unmount(row["mount_path"], lazy=True)
+            except HelperError as e:
+                log.info("unmount after detach failed: %s", e)
+        self.conn.execute("DELETE FROM attached_device WHERE kname=?", (row["kname"],))
+        if row.get("volume_id"):
+            vol = db.fetch_one(self.conn, "SELECT label FROM volume WHERE id=?", (row["volume_id"],))
+            busy = db.fetch_one(self.conn, "SELECT id FROM job WHERE volume_id=? AND state='running'", (row["volume_id"],))
+            label = vol["label"] if vol else row["kname"]
+            if busy:
+                text = f"“{label}” was unplugged during a scan. The scan is paused and continues when you plug it back in."
+                log_event(self.conn, "warn", "drive_disconnected", text, volume_id=row["volume_id"],
+                          dedup_key=f"unplug:{row['volume_id']}", window_minutes=5)
+            else:
+                log_event(self.conn, "info", "drive_disconnected", f"“{label}” unplugged.", volume_id=row["volume_id"])
+
+    # ── for jobs ────────────────────────────────────────────────────────────────
+    @staticmethod
+    def mount_of(conn: sqlite3.Connection, volume_id: int) -> dict | None:
+        return db.fetch_one(conn, "SELECT kname, mount_path, connection_id FROM attached_device "
+                                  "WHERE volume_id=? AND match_state='matched'", (volume_id,))

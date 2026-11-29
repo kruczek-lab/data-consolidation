@@ -1,0 +1,254 @@
+"""The background worker (``archivist worker``): devices, jobs, schedules.
+
+Every second (or immediately when udev reports a device change) it refreshes the
+device list, starts queued jobs whose drive is connected, runs the nightly catalog
+backup, watches for stalled reads and writes a heartbeat. Jobs run in their own
+threads with their own catalog connections; at most one job per drive at a time,
+because parallel reads on one spinning disk make it seek and slow down.
+
+After a reboot or crash, jobs that were running are queued again and continue from
+their last checkpoint.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+
+from archivist import db, settings
+from archivist.backup import backup_catalog
+from archivist.catalog import log_event
+from archivist.config import Config
+from archivist.devices.manager import DeviceManager
+from archivist.jobs.context import JobContext, JobStopped
+from archivist.jobs.queue import queue_job
+from archivist.notify import Notifier
+from archivist.scan.hashing import run_hash
+from archivist.scan.inventory import run_inventory
+from archivist.util import now_iso, parse_iso
+
+log = logging.getLogger("archivist.worker")
+
+
+def run_backup(ctx: JobContext) -> str:
+    return backup_catalog(ctx.cfg, ctx.conn)
+
+
+JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup}
+
+
+class Worker:
+    def __init__(self, cfg: Config, *, probe=None, helper=None, poll: float = 1.0, notifier=None):
+        self.cfg = cfg
+        cfg.ensure_dirs()
+        self.conn = db.open_catalog(cfg.db_path)
+        if cfg.fake_devices is not None and probe is None:
+            from archivist.devices.fake import FakeHardware, FakeHelper, FakeProbe
+            hw = FakeHardware(cfg.fake_devices)
+            probe, helper = FakeProbe(hw), FakeHelper(hw)
+        if probe is None:
+            from archivist.devices.probe import Probe
+            probe = Probe()
+        if helper is None:
+            from archivist.helper.client import HelperClient
+            helper = HelperClient(str(cfg.helper_socket))
+        self.probe = probe
+        self.helper = helper
+        self.notify = notifier if notifier is not None else Notifier(cfg.db_path)
+        self.devices = DeviceManager(cfg, self.conn, probe, helper, notify=self.notify)
+        self.poll = poll
+        self.threads: dict[int, threading.Thread] = {}
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self._observer = None
+        self._stall_noted: set[int] = set()
+
+    # ── lifecycle ───────────────────────────────────────────────────────────────
+    def recover(self) -> int:
+        """Requeue jobs that were running when the worker stopped (reboot, power cut, crash)."""
+        rows = db.fetch_all(self.conn, "SELECT id, volume_id FROM job WHERE state='running'")
+        for r in rows:
+            self.conn.execute("UPDATE job SET state='queued', pause_reason='restart', requested=NULL WHERE id=?", (r["id"],))
+            log_event(self.conn, "info", "job_recovered", "Picking up a scan that was interrupted by a restart.",
+                      job_id=r["id"], volume_id=r["volume_id"])
+        return len(rows)
+
+    def start_device_monitor(self) -> None:
+        if self.cfg.fake_devices is not None:
+            return
+        try:
+            import pyudev
+            context = pyudev.Context()
+            monitor = pyudev.Monitor.from_netlink(context)
+            monitor.filter_by(subsystem="block")
+            self._observer = pyudev.MonitorObserver(monitor, callback=lambda device: self.wake.set(), name="udev-monitor")
+            self._observer.daemon = True
+            self._observer.start()
+        except Exception as e:  # noqa: BLE001 - polling still works without udev
+            log.info("udev monitor unavailable (%s); polling every %.0fs", e, self.poll)
+
+    def run_forever(self) -> None:
+        self.recover()
+        self.start_device_monitor()
+        log.info("worker started")
+        while not self.stopping.is_set():
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001
+                log.exception("worker tick failed")
+            self.wake.wait(self.poll)
+            self.wake.clear()
+        self.shutdown()
+
+    def shutdown(self, timeout: float = 10) -> None:
+        self.stopping.set()
+        for jid in list(self.threads):
+            self.conn.execute("UPDATE job SET requested='pause' WHERE id=? AND state='running'", (jid,))
+        deadline = time.monotonic() + timeout
+        for t in list(self.threads.values()):
+            t.join(max(0.1, deadline - time.monotonic()))
+        # Paused by shutdown, not by you: make them resume on the next start.
+        self.conn.execute("UPDATE job SET state='queued', pause_reason='restart' WHERE state='paused' AND pause_reason='shutdown'")
+
+    def tick(self) -> None:
+        self.devices.refresh()
+        self.dispatch()
+        self.schedule()
+        self.watch_stalls()
+        self.conn.execute("INSERT INTO meta (key, value) VALUES ('worker_heartbeat', ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now_iso(),))
+
+    # ── jobs ────────────────────────────────────────────────────────────────────
+    def dispatch(self) -> None:
+        busy_volumes = {self._job_volume(j) for j in self.threads}
+        auto = settings.get(self.conn, "auto_resume")
+        for job in db.fetch_all(self.conn, "SELECT * FROM job WHERE state IN ('queued', 'waiting_for_drive') ORDER BY id"):
+            if job["id"] in self.threads:
+                continue
+            vid = job["volume_id"]
+            if vid is not None:
+                if vid in busy_volumes:
+                    continue
+                if not DeviceManager.mount_of(self.conn, vid):
+                    if job["state"] == "queued":
+                        self.conn.execute("UPDATE job SET state='waiting_for_drive' WHERE id=?", (job["id"],))
+                    continue
+                if job["state"] == "waiting_for_drive" and not auto and job.get("pause_reason") == "drive_disconnected":
+                    continue
+                busy_volumes.add(vid)
+            elif any(self._job_kind(j) == job["kind"] for j in self.threads):
+                continue
+            self._start(job)
+
+    def _job_volume(self, job_id: int):
+        row = self.conn.execute("SELECT volume_id FROM job WHERE id=?", (job_id,)).fetchone()
+        return row[0] if row else None
+
+    def _job_kind(self, job_id: int):
+        row = self.conn.execute("SELECT kind FROM job WHERE id=?", (job_id,)).fetchone()
+        return row[0] if row else None
+
+    def _start(self, job: dict) -> None:
+        self.conn.execute("UPDATE job SET state='running', started_at=coalesce(started_at, ?), heartbeat_at=?, "
+                          "requested=NULL, pause_reason=NULL WHERE id=?", (now_iso(), now_iso(), job["id"]))
+        t = threading.Thread(target=self._run, args=(job["id"],), name=f"job-{job['id']}", daemon=True)
+        self.threads[job["id"]] = t
+        t.start()
+
+    def _run(self, job_id: int) -> None:
+        conn = db.connect(self.cfg.db_path)
+        try:
+            job = db.fetch_one(conn, "SELECT * FROM job WHERE id=?", (job_id,))
+            ctx = JobContext(conn, job, self.cfg, self.probe, self.notify)
+            label = ""
+            if job["volume_id"]:
+                v = db.fetch_one(conn, "SELECT label FROM volume WHERE id=?", (job["volume_id"],))
+                label = v["label"] if v else ""
+            try:
+                summary = JOB_FUNCS[job["kind"]](ctx)
+            except JobStopped as stop:
+                self._stopped(conn, job, ctx, stop, label)
+                return
+            except Exception as e:  # noqa: BLE001
+                log.exception("job %s failed", job_id)
+                conn.execute("UPDATE job SET state='failed', error=?, finished_at=? WHERE id=?", (str(e), now_iso(), job_id))
+                log_event(conn, "error", "job_failed", f"{job['kind'].title()} of “{label}” stopped with an error: {e}",
+                          job_id=job_id, volume_id=job["volume_id"])
+                return
+            ctx.report(force=True, phase="Done")
+            conn.execute("UPDATE job SET state='done', summary=?, finished_at=?, requested=NULL WHERE id=?",
+                         (summary, now_iso(), job_id))
+            log_event(conn, "info", "job_done", f"“{label}”: {summary}" if label else summary, job_id=job_id,
+                      volume_id=job["volume_id"])
+            if job["then_kind"]:
+                queue_job(conn, job["then_kind"], job["volume_id"])
+            elif job["kind"] in ("inventory", "hash"):
+                self.notify("scan_finished", f"{label}: scan finished", summary + " You can unplug the drive.")
+        finally:
+            conn.close()
+            self.threads.pop(job_id, None)
+            self.wake.set()
+
+    def _stopped(self, conn, job: dict, ctx: JobContext, stop: JobStopped, label: str) -> None:
+        jid = job["id"]
+        ctx.report(force=True)
+        if stop.reason == "pause":
+            reason = "shutdown" if self.stopping.is_set() else "user"
+            conn.execute("UPDATE job SET state='paused', pause_reason=?, requested=NULL WHERE id=?", (reason, jid))
+        elif stop.reason == "cancel":
+            conn.execute("UPDATE job SET state='cancelled', requested=NULL, finished_at=? WHERE id=?", (now_iso(), jid))
+            log_event(conn, "info", "job_cancelled", f"Cancelled the {job['kind']} of “{label}”.", job_id=jid,
+                      volume_id=job["volume_id"])
+        elif stop.reason == "drive_disconnected":
+            conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='drive_disconnected', requested=NULL "
+                         "WHERE id=?", (jid,))
+            text = (f"“{label}” disconnected. The scan is paused and continues when you plug the drive back in. "
+                    "Nothing was lost.")
+            log_event(conn, "warn", "job_waiting", text, job_id=jid, volume_id=job["volume_id"], dedup_key=f"waiting:{jid}")
+            self.notify("drive_disconnected", f"{label} unplugged", text)
+        elif stop.reason == "io_errors":
+            conn.execute("UPDATE job SET state='paused', pause_reason='io_errors', requested=NULL WHERE id=?", (jid,))
+            text = (f"Paused scanning “{label}”: {stop.message} Consider imaging the drive with ddrescue before "
+                    "going on; resuming will keep trying file by file.")
+            log_event(conn, "error", "job_io_errors", text, job_id=jid, volume_id=job["volume_id"])
+            self.notify("drive_errors", f"{label}: read errors", text)
+
+    # ── schedules ───────────────────────────────────────────────────────────────
+    def schedule(self) -> None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key='last_backup_at'").fetchone()
+        last = parse_iso(row[0]) if row else None
+        now = datetime.now(timezone.utc)
+        hour = int(settings.get(self.conn, "backup_hour"))
+        local = datetime.now().astimezone()
+        due = False
+        if last is None:
+            first = self.conn.execute("SELECT min(created_at) FROM volume").fetchone()[0]
+            due = bool(first)  # back up as soon as there's something to back up
+        elif (now - last).total_seconds() > 26 * 3600:
+            due = True          # missed a night (PC was off): catch up
+        elif local.hour == hour and last.astimezone().date() != local.date():
+            due = True
+        if due:
+            queue_job(self.conn, "backup")
+
+    def watch_stalls(self) -> None:
+        limit = int(settings.get(self.conn, "stall_seconds"))
+        for job in db.fetch_all(self.conn, "SELECT j.id, j.progress, j.volume_id, v.label FROM job j "
+                                           "LEFT JOIN volume v ON v.id=j.volume_id WHERE j.state='running'"):
+            prog = json.loads(job["progress"] or "{}")
+            t = parse_iso(prog.get("updated_at"))
+            if not t:
+                continue
+            idle = (datetime.now(timezone.utc) - t).total_seconds()
+            if idle > limit and job["id"] not in self._stall_noted:
+                self._stall_noted.add(job["id"])
+                text = (f"Reading from “{job['label']}” has stalled for {int(idle)} s. The drive may be struggling "
+                        "with a damaged spot; it will either recover or report an error.")
+                log_event(self.conn, "warn", "read_stall", text, job_id=job["id"], volume_id=job["volume_id"],
+                          dedup_key=f"stall:{job['id']}")
+                self.notify("drive_errors", f"{job['label']}: reading stalled", text)
+            elif idle < limit:
+                self._stall_noted.discard(job["id"])

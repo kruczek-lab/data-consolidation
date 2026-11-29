@@ -1,0 +1,79 @@
+#!/bin/sh
+# archivist-ro: run by udev (61-archivist-readonly.rules) for every new block device.
+#
+# Marks the device read-only in the kernel unless its disk is on the writable
+# allowlist (the system disk and registered destinations). Default-deny: a disk
+# Archivist doesn't know is never writable. Once a device is read-only, the kernel
+# refuses writes from userspace and filesystem drivers refuse to replay journals.
+#
+# A disk that is already in use (mounted read-write, used as swap, or held by
+# LVM/RAID/dm) is left alone, so this can never take the running system down.
+#
+# The ARCHIVIST_* variables exist only so the tests can point this at a fake /sys.
+
+set -u
+SYSFS=${ARCHIVIST_SYSFS:-/sys}
+PROC=${ARCHIVIST_PROC:-/proc}
+DEVDIR=${ARCHIVIST_DEVDIR:-/dev}
+ALLOW=${ARCHIVIST_ALLOWLIST:-/etc/archivist/writable-disks}
+
+say() {
+    if command -v logger >/dev/null 2>&1; then logger -t archivist-ro "$*"; fi
+    [ -n "${ARCHIVIST_VERBOSE:-}" ] && echo "$*"
+    return 0
+}
+
+k="${1:-}"
+case "$k" in
+    ""|*/*|*..*) exit 0 ;;
+    loop*|ram*|zram*|dm-*|md*|sr*|nbd*|fd*) exit 0 ;;
+esac
+node="$SYSFS/class/block/$k"
+[ -e "$node" ] || exit 0
+
+# The whole disk this device belongs to.
+if [ -e "$node/partition" ]; then
+    disk=$(basename "$(dirname "$(readlink -f "$node")")")
+else
+    disk="$k"
+fi
+disknode="$SYSFS/class/block/$disk"
+diskdir=$(readlink -f "$disknode")
+
+# Allowlisted (system disk or registered destination)? Then leave it writable.
+ptuuid=$(blkid -p -o value -s PTUUID "$DEVDIR/$disk" 2>/dev/null | tr 'A-Z' 'a-z')
+size=$(cat "$disknode/size" 2>/dev/null)
+if [ -n "$ptuuid" ] && [ -r "$ALLOW" ]; then
+    if sed 's/#.*//' "$ALLOW" | tr 'A-Z' 'a-z' | grep -Eq "^[[:space:]]*ptuuid=$ptuuid[[:space:]]+size=$size([[:space:]]|$)"; then
+        exit 0
+    fi
+fi
+
+in_use() {
+    for name in "$disk" $(cd "$diskdir" 2>/dev/null && ls -d "$disk"* 2>/dev/null); do
+        dev="$DEVDIR/$name"
+        if [ -r "$PROC/mounts" ] && awk -v d="$dev" '$1 == d && $4 !~ /(^|,)ro(,|$)/ { found = 1 } END { exit !found }' "$PROC/mounts"; then
+            return 0
+        fi
+        if [ -r "$PROC/swaps" ] && awk -v d="$dev" '$1 == d { found = 1 } END { exit !found }' "$PROC/swaps"; then
+            return 0
+        fi
+        holders="$SYSFS/class/block/$name/holders"
+        if [ -d "$holders" ] && [ -n "$(ls -A "$holders" 2>/dev/null)" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if in_use; then
+    say "left /dev/$k writable: its disk is in use by the running system (add it to $ALLOW to silence this)"
+    exit 0
+fi
+
+blockdev --setro "$DEVDIR/$k" || say "FAILED to set /dev/$k read-only"
+if [ "$k" != "$disk" ]; then
+    blockdev --setro "$DEVDIR/$disk" || say "FAILED to set /dev/$disk read-only"
+fi
+say "set /dev/$k read-only"
+exit 0

@@ -1,0 +1,70 @@
+"""Talking to the root helper, and the interface the worker relies on."""
+
+from __future__ import annotations
+
+import json
+import socket
+from typing import Protocol
+
+from archivist.helper.service import HelperError
+
+
+class Helper(Protocol):
+    def mount_source(self, dev: str, fstype: str, codepage: str | None = None) -> str: ...
+    def unmount(self, path: str, lazy: bool = False) -> None: ...
+    def setro(self, dev: str) -> None: ...
+    def read_signature(self, dev: str) -> dict: ...
+    def smart(self, dev: str, dtype: str | None = None) -> dict: ...
+    def register_destination(self, dev: str, label: str = "") -> dict: ...
+    def mount_destination(self, dev: str, fstype: str) -> str: ...
+
+
+class HelperClient:
+    def __init__(self, socket_path: str, timeout: float = 240):
+        self.path = str(socket_path)
+        self.timeout = timeout
+
+    def call(self, cmd: str, **args) -> dict:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(self.timeout)
+                s.connect(self.path)
+                s.sendall(json.dumps({"cmd": cmd, "args": args}).encode() + b"\n")
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    part = s.recv(65536)
+                    if not part:
+                        break
+                    buf += part
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise HelperError("the Archivist helper service isn't running (systemctl status archivist-helper)") from None
+        except socket.timeout:
+            raise HelperError(f"the helper didn't answer {cmd} in time") from None
+        resp = json.loads(buf or b"{}")
+        if not resp.get("ok"):
+            raise HelperError(resp.get("error") or "helper error")
+        return resp.get("result") or {}
+
+    def status(self) -> dict:
+        return self.call("status")
+
+    def mount_source(self, dev, fstype, codepage=None) -> str:
+        return self.call("mount_source", dev=dev, fstype=fstype, codepage=codepage)["mount_path"]
+
+    def unmount(self, path, lazy=False) -> None:
+        self.call("unmount", path=path, lazy=lazy)
+
+    def setro(self, dev) -> None:
+        self.call("setro", dev=dev)
+
+    def read_signature(self, dev) -> dict:
+        return self.call("read_signature", dev=dev)
+
+    def smart(self, dev, dtype=None) -> dict:
+        return self.call("smart", dev=dev, dtype=dtype)
+
+    def register_destination(self, dev, label="") -> dict:
+        return self.call("register_destination", dev=dev, label=label)
+
+    def mount_destination(self, dev, fstype) -> str:
+        return self.call("mount_destination", dev=dev, fstype=fstype)["mount_path"]

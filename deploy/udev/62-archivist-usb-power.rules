@@ -1,0 +1,2 @@
+# Archivist: keep USB devices powered. USB autosuspend can drop a drive mid-scan.
+ACTION=="add", SUBSYSTEM=="usb", TEST=="power/control", ATTR{power/control}="on"

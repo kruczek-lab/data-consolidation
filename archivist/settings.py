@@ -1,0 +1,109 @@
+"""Settings you can change from the UI, stored as JSON in the catalog."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from copy import deepcopy
+from typing import Any
+
+# Files that are system or app clutter. Cataloged by name and size, never hashed.
+JUNK_FILES = [
+    ".DS_Store", "Thumbs.db", "ehthumbs.db", "ehthumbs_vista.db", "desktop.ini", "Desktop.ini",
+    "._*", ".localized", "Icon\r", ".directory", "~$*", ".~lock.*#",
+]
+# Folders that are pure system clutter. Not entered at all.
+JUNK_DIRS = [
+    "System Volume Information", ".Spotlight-V100", ".fseventsd", ".TemporaryItems",
+    ".DocumentRevisions-V100", ".MobileBackups", ".PKInstallSandboxManager", "$Extend",
+]
+# Trash folders. Skipped by default; you can choose to include their contents.
+TRASH_DIRS = ["$RECYCLE.BIN", "RECYCLER", "RECYCLED", ".Trashes", ".Trash", ".Trash-*"]
+
+DEFAULTS: dict[str, Any] = {
+    "dry_run": True,
+    "hash_mode": "full",            # full | smart
+    "include_trash": False,
+    "junk_files": JUNK_FILES,
+    "junk_dirs": JUNK_DIRS,
+    "trash_dirs": TRASH_DIRS,
+    "auto_resume": True,            # resume a paused job when its drive comes back
+    "io_error_pause_threshold": 5,  # read errors within a minute before pausing a job
+    "stall_seconds": 60,            # a read taking this long counts as a stall
+    "home_tz": "",                  # time zone your old PCs used ('' = this computer's)
+    "backup_hour": 2,               # nightly catalog backup, local time
+    "backup_keep": 14,
+    "ntfy_url": "",                 # e.g. https://ntfy.sh/your-random-topic
+    "ntfy_token": "",
+    "notify": {
+        "scan_finished": True,
+        "drive_disconnected": True,
+        "drive_errors": True,
+        "backup_failed": True,
+    },
+}
+
+PASSWORD_KEY = "auth.password_hash"
+
+
+def get(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
+    row = conn.execute("SELECT value FROM setting WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        if key in DEFAULTS:
+            return deepcopy(DEFAULTS[key])
+        return default
+    return json.loads(row[0])
+
+
+def put(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute(
+        "INSERT INTO setting (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, json.dumps(value)),
+    )
+
+
+def all_settings(conn: sqlite3.Connection) -> dict[str, Any]:
+    out = deepcopy(DEFAULTS)
+    for row in conn.execute("SELECT key, value FROM setting WHERE key NOT LIKE 'auth.%'"):
+        out[row[0]] = json.loads(row[1])
+    return out
+
+
+# Which settings the UI may change, and how to validate them.
+def validate_update(key: str, value: Any) -> Any:
+    if key == "dry_run":
+        if value is not True:
+            # Copying arrives in Phase 6. Until then dry run cannot be switched off.
+            raise ValueError("Dry run can only be switched off once a plan has been approved.")
+        return True
+    if key == "hash_mode":
+        if value not in ("full", "smart"):
+            raise ValueError("hash_mode must be 'full' or 'smart'")
+        return value
+    if key in ("include_trash", "auto_resume"):
+        return bool(value)
+    if key in ("junk_files", "junk_dirs", "trash_dirs"):
+        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+            raise ValueError(f"{key} must be a list of patterns")
+        return value
+    if key in ("io_error_pause_threshold", "stall_seconds", "backup_hour", "backup_keep"):
+        value = int(value)
+        limits = {"io_error_pause_threshold": (1, 1000), "stall_seconds": (10, 3600),
+                  "backup_hour": (0, 23), "backup_keep": (1, 365)}[key]
+        if not limits[0] <= value <= limits[1]:
+            raise ValueError(f"{key} must be between {limits[0]} and {limits[1]}")
+        return value
+    if key in ("home_tz", "ntfy_url", "ntfy_token"):
+        value = str(value).strip()
+        if key == "ntfy_url" and value and not value.startswith(("https://", "http://")):
+            raise ValueError("The ntfy address must start with https:// or http://")
+        if key == "home_tz" and value:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(value)  # raises if unknown
+        return value
+    if key == "notify":
+        if not isinstance(value, dict):
+            raise ValueError("notify must be an object")
+        return {k: bool(v) for k, v in value.items() if k in DEFAULTS["notify"]}
+    raise KeyError(key)
