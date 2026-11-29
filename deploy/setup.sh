@@ -85,15 +85,15 @@ add_disk() {   # whole-disk kernel name -> allowlist line
   local d="$1" why="$2" pt size
   pt=$(blkid -p -o value -s PTUUID "/dev/$d" 2>/dev/null | tr 'A-Z' 'a-z' || true)
   size=$(cat "/sys/class/block/$d/size")
+  system_disks+=("$d")
   if [[ -z "$pt" ]]; then
-    warn "/dev/$d ($why) has no partition-table ID. It's protected anyway because it's in use, but check docs/SETUP.md."
+    note "/dev/$d ($why) has no partition-table ID; the rule leaves it alone because it's in use"
     return
   fi
   if ! grep -Eq "^ptuuid=$pt size=$size( |$)" "$ALLOW"; then
     echo "ptuuid=$pt size=$size # system disk /dev/$d ($why), added by setup.sh $(date +%F)" >> "$ALLOW"
     note "allowlisted /dev/$d ($why)"
   fi
-  system_disks+=("$d")
 }
 disks_under() {   # device path -> whole disks beneath it (follows LVM, RAID, LUKS)
   lsblk -nrso NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u
