@@ -1,0 +1,211 @@
+import json
+import os
+from pathlib import Path
+
+from archivist.devices import identity, linkspeed, signatures, smart
+from archivist.devices.probe import Probe, VolumeInfo, disk_allowlisted, read_allowlist
+
+
+# ── link speed ─────────────────────────────────────────────────────────────────
+def usb_sysfs(tmp: Path, speed: str, version: str, driver: str) -> str:
+    sysfs = tmp / "sys"
+    dev = sysfs / "devices/pci0000:00/0000:00:14.0/usb2/2-1"
+    iface = dev / "2-1:1.0"
+    block = iface / "host6/target6:0:0/6:0:0:0/block/sdb"
+    block.mkdir(parents=True)
+    (dev / "speed").write_text(speed + "\n")
+    (dev / "idVendor").write_text("1058\n")
+    (dev / "version").write_text(f" {version}\n")
+    (iface / "bInterfaceClass").write_text("08\n")
+    drv = sysfs / "bus/usb/drivers" / driver
+    drv.mkdir(parents=True)
+    (iface / "driver").symlink_to(drv)
+    (sysfs / "class/block").mkdir(parents=True)
+    (sysfs / "class/block/sdb").symlink_to(block)
+    for hub, sp in (("usb1", "480"), ("usb2", "5000")):
+        (sysfs / "bus/usb/devices" / hub).mkdir(parents=True)
+        (sysfs / "bus/usb/devices" / hub / "speed").write_text(sp)
+    return str(sysfs)
+
+
+def test_usb3_uas(tmp_path):
+    info = linkspeed.link_info("sdb", usb_sysfs(tmp_path, "5000", "3.10", "uas"))
+    assert info["bus"] == "usb" and info["mbps"] == 5000 and info["driver"] == "uas"
+    assert linkspeed.describe(info) == "USB 3 (5 Gb/s), UAS"
+    assert linkspeed.assess(info, True) == (False, "")
+
+
+def test_usb3_drive_on_usb2_port(tmp_path):
+    sysfs = usb_sysfs(tmp_path, "480", "2.10", "usb-storage")
+    info = linkspeed.link_info("sdb", sysfs)
+    slow, why = linkspeed.assess(info, linkspeed.has_usb3_root_hub(sysfs))
+    assert slow and "USB 3-capable" in why and "4×" in why
+
+
+def test_usb2_only_drive_with_usb3_ports_available():
+    slow, why = linkspeed.assess({"bus": "usb", "mbps": 480, "device_version": "2.00"}, True)
+    assert slow and "This PC has USB 3 ports" in why
+    slow, why = linkspeed.assess({"bus": "usb", "mbps": 480, "device_version": "2.00"}, False)
+    assert slow and "no USB 3 ports" in why
+
+
+def test_sata_link(tmp_path):
+    sysfs = tmp_path / "sys"
+    block = sysfs / "devices/pci0000:00/0000:00:1f.2/ata3/host2/target2:0:0/2:0:0:0/block/sdc"
+    block.mkdir(parents=True)
+    (sysfs / "class/block").mkdir(parents=True)
+    (sysfs / "class/block/sdc").symlink_to(block)
+    (sysfs / "class/ata_link/link3").mkdir(parents=True)
+    (sysfs / "class/ata_link/link3/sata_spd").write_text("6.0 Gbps\n")
+    info = linkspeed.link_info("sdc", str(sysfs))
+    assert info == {"bus": "sata", "mbps": 6000, "sata_spd": "6.0 Gbps"}
+
+
+# ── SMART ──────────────────────────────────────────────────────────────────────
+def ata(**raw):
+    ids = {"reallocated": 5, "pending": 197, "uncorrectable": 198, "crc": 199}
+    return {"smart_status": {"passed": raw.pop("passed", True)}, "power_on_time": {"hours": 26298},
+            "temperature": {"current": 40},
+            "ata_smart_attributes": {"table": [{"id": ids[k], "raw": {"value": v}} for k, v in raw.items()]}}
+
+
+def test_smart_verdicts():
+    assert smart.assess(ata(reallocated=0, pending=0))["verdict"] == "good"
+    good = smart.assess(ata(reallocated=0))
+    assert good["summary"].startswith("Good: SMART passed, 0 bad sectors, 3.0 years")
+    c = smart.assess(ata(reallocated=4))
+    assert c["verdict"] == "caution" and c["summary"] == "Caution: 4 reallocated sectors"
+    r = smart.assess(ata(reallocated=0, pending=3))
+    assert r["verdict"] == "at_risk" and "3 sectors are unreadable" in r["summary"]
+    assert smart.assess(ata(passed=False))["verdict"] == "at_risk"
+    assert smart.needs_imaging("caution") and not smart.needs_imaging("good")
+
+
+def test_smart_unavailable_and_nvme():
+    assert smart.assess({})["verdict"] == "unknown"
+    nv = smart.assess({"smart_status": {"passed": True},
+                       "nvme_smart_health_information_log": {"media_errors": 0, "percentage_used": 3, "power_on_hours": 100}})
+    assert nv["verdict"] == "good"
+    assert smart.assess({"smart_status": {"passed": True},
+                         "nvme_smart_health_information_log": {"media_errors": 2}})["verdict"] == "at_risk"
+
+
+def test_smart_tries_usb_bridge_types():
+    class H:
+        def __init__(self):
+            self.tried = []
+
+        def smart(self, dev, dtype=None):
+            self.tried.append(dtype)
+            return {"data": ata(reallocated=0) if dtype == "sat" else {}}
+
+    h = H()
+    ok, data = smart.read(h, "/dev/sdb", "usb")
+    assert ok and h.tried == [None, "sat"]
+
+
+# ── signatures ─────────────────────────────────────────────────────────────────
+def test_signature_detection():
+    sector = bytearray(4096)
+    sector[3:11] = b"-FVE-FS-"
+    assert signatures.detect(bytes(sector)) == "bitlocker"
+    sector[3:11] = b"NTFS    "
+    assert signatures.detect(bytes(sector)) == "ntfs"
+    fat = bytearray(4096)
+    fat[82:90] = b"FAT32   "
+    assert signatures.detect(bytes(fat)) == "vfat"
+    hfs = bytearray(4096)
+    hfs[1024:1026] = b"H+"
+    assert signatures.detect(bytes(hfs)) == "hfsplus"
+    assert signatures.detect(b"LUKS\xba\xbe" + bytes(100)) == "crypto_LUKS"
+
+
+def test_classify_encryption():
+    assert signatures.classify("BitLocker", "")["encryption"] == "bitlocker"
+    assert signatures.classify("crypto_LUKS", "")["encryption"] == "luks"
+    assert signatures.classify("", signatures.CORESTORAGE_GUID)["encryption"] == "filevault"
+    noise = os.urandom(65536)
+    assert signatures.classify("", "", noise)["encryption"] == "unknown"
+    assert signatures.classify("", "", bytes(65536))["encryption"] is None
+    assert signatures.classify("ntfs", "")["encryption"] is None
+
+
+# ── identity ───────────────────────────────────────────────────────────────────
+def fp(**kw):
+    base = {"fstype": "ntfs", "fs_uuid": "4A3C2B1D9E8F7A6B", "part_uuid": "6f1e-01", "fs_label": "WD", "size": 2000,
+            "part_offset": 1048576, "disk_serial": "WX31A14H2T7L", "listing_hash": "h1",
+            "listing_names": [f"n{i}" for i in range(20)], "listing_count": 20}
+    base.update(kw)
+    return base
+
+
+def test_serial_trust():
+    assert identity.serial_trusted("WX31A14H2T7L")
+    for s in ("", "000000000000", "123456789", "AAAAAAAAAAAA", "11111"):
+        assert not identity.serial_trusted(s)
+
+
+def test_same_ntfs_drive_matches_even_if_contents_changed():
+    res = identity.match(fp(listing_hash="other", listing_names=["x"]), [{"volume_id": 1, "label": "WD", "fingerprint": fp()}])
+    assert res["state"] == "matched" and res["volume_id"] == 1
+
+
+def test_clone_with_same_uuid_asks():
+    cands = [{"volume_id": 1, "label": "A", "fingerprint": fp()}, {"volume_id": 2, "label": "B", "fingerprint": fp()}]
+    res = identity.match(fp(), cands)
+    assert res["state"] == "ambiguous" and {c["volume_id"] for c in res["candidates"]} == {1, 2}
+
+
+def test_fat_serial_alone_is_not_enough():
+    fat = dict(fstype="vfat", fs_uuid="3A7F-12C9", part_uuid="", disk_serial="000000000000")
+    old = fp(**fat)
+    same = identity.match(fp(**fat), [{"volume_id": 1, "label": "card", "fingerprint": old}])
+    assert same["state"] == "matched"            # identical deep listing
+    other = identity.match(fp(**fat, listing_hash="x", listing_names=["DCIM/", "other"]),
+                           [{"volume_id": 1, "label": "card", "fingerprint": old}])
+    assert other["state"] == "ambiguous"         # same serial and size: never silently new
+
+
+def test_different_drive_is_new():
+    res = identity.match(fp(fs_uuid="0000111122223333", size=500, listing_hash="z", listing_names=["a"], disk_serial="ZZZ999888"),
+                         [{"volume_id": 1, "label": "WD", "fingerprint": fp()}])
+    assert res["state"] == "new"
+
+
+# ── lsblk parsing and the allowlist ────────────────────────────────────────────
+LSBLK = {"blockdevices": [
+    {"name": "nvme0n1", "kname": "nvme0n1", "type": "disk", "size": 500107862016, "tran": "nvme", "rota": False,
+     "ptuuid": "11111111-aaaa", "serial": "S5GXNX0R", "model": "Samsung SSD 970",
+     "children": [{"name": "nvme0n1p2", "kname": "nvme0n1p2", "type": "part", "fstype": "ext4", "mountpoints": ["/"],
+                   "size": 499000000000, "uuid": "root-uuid"}]},
+    {"name": "sdb", "kname": "sdb", "type": "disk", "size": 2000398934016, "tran": "usb", "rota": True,
+     "ptuuid": "6f1e2d3c", "serial": "WX31A14H2T7L", "model": "WDC WD20NMVW", "vendor": "WD",
+     "children": [
+         {"name": "sdb1", "kname": "sdb1", "path": "/dev/sdb1", "type": "part", "fstype": "ntfs", "uuid": "4A3C",
+          "label": "WD Passport", "size": 2000397885440, "partuuid": "6f1e2d3c-01", "mountpoints": [None]},
+         {"name": "sdb2", "kname": "sdb2", "type": "part", "fstype": "crypto_LUKS", "size": 1048576,
+          "children": [{"name": "secret", "kname": "dm-3", "path": "/dev/mapper/secret", "type": "crypt",
+                        "fstype": "ext4", "size": 1000000}]}]},
+    {"name": "sdc", "kname": "sdc", "type": "disk", "size": 2048000000, "tran": "usb", "fstype": "vfat", "uuid": "3A7F-12C9"},
+    {"name": "loop0", "kname": "loop0", "type": "loop", "size": 100},
+]}
+
+
+def test_probe_parses_lsblk(tmp_path):
+    vols = Probe(sysfs=str(tmp_path), lsblk_json=json.dumps(LSBLK)).list_volumes()
+    by = {v.kname: v for v in vols}
+    assert set(by) == {"nvme0n1p2", "sdb1", "sdb2", "dm-3", "sdc"}
+    assert by["sdb1"].serial == "WX31A14H2T7L" and by["sdb1"].disk_kname == "sdb" and by["sdb1"].tran == "usb"
+    assert by["dm-3"].crypt_parent == "sdb2" and by["dm-3"].dev_path == "/dev/mapper/secret"
+    assert by["sdc"].fstype == "vfat"            # superfloppy: filesystem on the whole disk
+    assert by["nvme0n1p2"].mountpoints == ["/"]
+
+
+def test_allowlist(tmp_path):
+    f = tmp_path / "writable-disks"
+    f.write_text("# system disk\nptuuid=6F1E2D3C size=3907029168 # destination\n\nnot a line\n")
+    allow = read_allowlist(f)
+    v = VolumeInfo(kname="sdb1", dev_path="/dev/sdb1", disk_kname="sdb", ptuuid="6f1e2d3c", disk_size=3907029168 * 512)
+    assert disk_allowlisted(v, allow)
+    v.disk_size = 1000 * 512
+    assert not disk_allowlisted(v, allow)
