@@ -1,10 +1,25 @@
 # Archivist: design proposal
 
-*Working name. Status: **proposal, awaiting your OK**. Nothing below is built yet.*
+*Working name. Status: **proposal, revision 2, awaiting your OK**. Nothing below is built yet.*
 
 This document covers the architecture, database schema and UI screens, plus the
-setup, testing and phase plan around them. The open questions are in §11. A few
-of them affect Phase 1, so please answer those first.
+setup, testing and phase plan around them. Revision 2 includes your answers
+(§11). The main changes:
+
+- **Sources are mostly NTFS and FAT, plus a few HFS+.** FAT handling is added:
+  local-time timestamps, codepages, weak volume IDs (§8.2). RAID and NAS disk
+  support is dropped from scope.
+- **Old Windows and macOS system drives** get a profile: user folders are
+  archived, and the OS and installed programs are skipped by default (§4.3).
+- **Old iTunes, WMP and Winamp libraries are no longer atomic.** Their music
+  goes through the cleanup, their playlists and play history are kept, and the
+  databases themselves are skipped by default (§4.6).
+- **Little metadata:** photos are organized by folder name, and a folder always
+  stays together (§4.7). Matching relies more on pixels and filenames (§4.4).
+  Similar-video detection is added.
+- **At 2–4 TB in total, every file is fully hashed by default** (§4.1).
+- **Destination:** any mounted drive, with formatting advice and a second-copy
+  option (§8.5).
 
 ---
 
@@ -46,11 +61,10 @@ drives to connect next and why.
 | **5. Verify** | Re-hash the archive against the catalog. Can repeat monthly. | None (destination only) | No |
 
 Doing round 1 for every drive before deep scans is recommended but not
-required. It gives an early "what's on every drive" map, and it lets the deep
-scan know exactly which large non-media files need a full hash (§4.1). You can
-also do a full scan in a single connection. If a later drive reveals a possible
-match, the dashboard says exactly which earlier drive to reconnect and how much
-it needs to read.
+required. It gives an early "what's on every drive" map within an evening, and
+it lets the app suggest the deep-scan order. You can also do the inventory and
+deep scan in a single connection. Every file is fully hashed by default (§4.1),
+so no drive ever has to be reconnected just to confirm a match.
 
 ---
 
@@ -248,7 +262,15 @@ udev "remove" or ENODEV/ENXIO ─► pause job (checkpoint saved), lazy-unmount,
   decompress. The report says "This file's content isn't actually on this
   drive", not "corrupt".
 
-**Hashing policy** (size first, then partial, then full only where needed):
+**Hashing policy.** At your scale the default is to **hash every file in
+full**. With 2–4 TB in total, this costs at most a few extra hours of reading
+across all drives. Media is read in full anyway, so only large non-media files
+get an extra read. In return, every unreadable sector shows up during the scan,
+while you can still image the drive, and no drive ever needs reconnecting to
+confirm a match.
+
+The smart policy you asked for (size first, then partial, then full only where
+needed) stays available as a setting for bigger collections:
 
 | File | What gets computed | Cost |
 |---|---|---|
@@ -258,14 +280,11 @@ udev "remove" or ENODEV/ENXIO ─► pause job (checkpoint saved), lazy-unmount,
 | Other large files | partial hash (BLAKE3 of size + first 64 KiB + last 64 KiB) | two small reads |
 | …which share size and partial hash with any other file in the catalog | full BLAKE3 | one full read |
 
-If a match turns up against a file on a drive that's now disconnected, that
-file is marked `pending_reconnect`. The dashboard then says, for example,
-*"Connect 'Seagate 2012' to confirm 132 possible duplicates (4.2 GB to read)."*
-Unconfirmed matches are **never** treated as duplicates; they're kept.
-
-Any file without a full hash gets one at copy time anyway. "Hash everything" is
-an option: off by default, on by default for ddrescue images, where reads are
-cheap and harmless.
+In smart mode, if a match turns up against a file on a drive that's now
+disconnected, that file is marked `pending_reconnect`. The dashboard then says,
+for example, *"Connect 'Seagate 2012' to confirm 132 possible duplicates
+(4.2 GB to read)."* Unconfirmed matches are **never** treated as duplicates;
+they're kept. Any file without a full hash gets one at copy time.
 
 **Progress:** files and bytes done/total, rate (exponentially weighted MB/s and
 files/s), ETA, current folder, error count and the limiting factor. The worker
@@ -324,16 +343,35 @@ savings, never dropped automatically.
 |---|---|
 | Apple Photos / iPhoto / Aperture | `*.photoslibrary`, `*.photolibrary`, `*.aplibrary` |
 | Lightroom catalog | `*.lrcat` + `* Previews.lrdata` + `* Smart Previews.lrdata` + `*.lrcat-data` + catalog `Backups/` |
-| iTunes / Music library | See open question Q3. My recommendation: the *database* (`iTunes Library.itl`, `iTunes Music Library.xml`, `*.musiclibrary`, `Album Artwork/`) is the atomic item. The media files inside `iTunes Media/` take part in the music cleanup. |
+| Old iTunes / WMP / Winamp libraries | **Not atomic**, since your libraries are no longer used. Their music goes through the cleanup; see §4.6, *Old player libraries*. |
 | App bundles | `*.app` |
 | Git repositories | a working tree containing `.git/`, or a bare repo |
 | Virtual machines | `*.vmwarevm`, `*.pvm`, `*.utm`, VMware folders with `.vmx` + `.vmdk` |
-| Also | `*.sparsebundle`, `*.fcpbundle`, `*.imovielibrary`, `*.logicx`, `*.band`, Time Machine `Backups.backupdb` (see Q2) |
+| Also | `*.sparsebundle`, `*.fcpbundle`, `*.imovielibrary`, `*.logicx`, `*.band`, Time Machine `Backups.backupdb` (only the latest snapshot is scanned) |
 
 Files inside an atomic item never count as "a copy exists" for loose files by
 default. A loose photo that also exists inside a Photos library is kept, so you
 never have to open a library package to reach it. The report shows the overlap
 ("2,300 photos also exist in 'Photos Library 2016', 8 GB").
+
+**Old system drives.** A volume that holds a Windows install
+(`Windows/System32`, `pagefile.sys`, `Program Files`) or a macOS install
+(`System/Library/CoreServices`) gets the *system drive* profile:
+- **Kept:**
+  - everything in user folders (`Documents and Settings/*`, `Users/*`):
+    Desktop, Documents/My Documents, Pictures, Music, Videos, Downloads,
+    Favorites;
+  - known valuable app data inside AppData or Library: mail stores such as
+    Outlook `.pst`, Outlook Express `.dbx` and Thunderbird profiles; browser
+    bookmarks; Sticky Notes; saved games.
+- **Skipped by default:**
+  - Windows OS and programs: `Windows`, `Program Files*`, `ProgramData`
+    caches, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `$WINDOWS.~BT`,
+    `Windows.old/Windows`, `MSOCache`, driver folders;
+  - macOS: `System`, `Library` caches, `Applications`, `private/var`.
+- **Anything outside those known folders** (say, `C:\Family Stuff`) is kept.
+
+The plan lists every skipped folder with its size, and one click includes it.
 
 **Classification**, which decides what gets reorganized:
 - **Photos:** camera-like images (camera EXIF, RAW, or from DCIM/phone folders).
@@ -366,6 +404,26 @@ the rules are adjustable.
 | `edit` | different aspect ratio or crop (template match), tone or color shift, rotation, filename hints (`IMG_E1234`, `-edited`), editing software in EXIF | **keep both**, always |
 | `burst` | same camera, timestamps within about 2 s, consecutive numbers or Apple BurstUUID, small but real differences | **keep both**, always |
 | `similar` | anything else that is close | keep both, no question asked |
+
+**When there's little metadata**, which is likely for most of your photos:
+- Pixel evidence carries the match, but a *drop* still needs high confidence.
+  That means a near-exact pixel match **plus** at least one corroborating sign:
+  - the same filename stem (`IMG_0412` and `IMG_0412`);
+  - a matching folder name;
+  - matching EXIF, where any exists;
+  - a known export pattern on the smaller copy (`for email`, `resized`,
+    `_small`, `web`, `fb`).
+
+  Without one of these, both copies are kept.
+- Burst detection falls back to consecutive filenames plus small pixel
+  differences. Missing a burst is harmless, because similar photos are kept
+  anyway.
+
+**Similar videos.** Videos re-encoded or downscaled for sharing are matched by
+duration (±0.5 s) and perceptual hashes of frames sampled at fixed points. The
+same rules apply: a smaller re-encode is dropped only with high confidence.
+Otherwise both are kept, and, since videos are large, the pair is suggested in
+the review queue.
 
 Drops come only from directed "same picture, strictly worse copy" edges.
 `edit` and `burst` edges can never cause a drop, even through a chain of
@@ -418,8 +476,42 @@ Instead I'll use:
 The archive will have a clean, standard layout that you can still point beets
 at later if you want.
 
+**Old player libraries (iTunes, Windows Media Player, Winamp).** Your old
+libraries are no longer used, so they are not treated as atomic items. An old
+iTunes folder has two halves, and they're handled differently:
+
+- **The music files** (`iTunes Media/Music/Artist/Album/01 Song.m4a`, or
+  `iTunes Music/…` in older versions) go through the cleanup like all your
+  other music: deduplicated across drives, best version kept, and filed under
+  `Music/Album Artist/Album (Year)/`.
+- **The database** (`iTunes Library.itl`, `iTunes Music Library.xml`,
+  `Album Artwork/`, `Previous iTunes Libraries/`) only means something to
+  iTunes, so it is **not archived by default**. Before it's skipped, the XML
+  is read for what's worth keeping:
+  - playlists, rebuilt as `.m3u8` files that point at the new locations;
+  - tags for files that carried none themselves (iTunes kept WAV tags only in
+    its database);
+  - ratings, play counts and date added, saved to
+    `Music/_Playlists/library-history.csv` (and optionally written as tags on
+    the copies).
+- **The other iTunes folders aren't music.**
+  - Podcasts, Audiobooks, Movies, TV Shows, Ringtones and Voice Memos keep
+    their original structure under `Files/`.
+  - Old iPhone apps (`Mobile Applications/*.ipa`) are useless today, so they
+    are skipped by default and listed in the plan.
+  - DRM-protected purchases (`.m4p`, protected `.m4v`) are flagged.
+- **Windows Media Player** (`.wmdb` databases, `.wpl` playlists, hidden
+  `AlbumArt_*` files) and **Winamp** (`ml/` database and its playlists) get the
+  same treatment.
+- **One setting** archives the old databases as-is anyway, if you'd rather keep
+  them. They're small.
+
 Pipeline:
-1. **Read tags** (ID3, MP4, Vorbis/FLAC, WMA, APE) and normalize them.
+1. **Read tags** (ID3, MP4, Vorbis/FLAC, WMA, APE) and normalize them. Where
+   tags are missing, fall back to the folder and filename pattern the old
+   player used (`Artist/Album/01 Title` from iTunes and WMP, `Artist - Title`
+   from Winamp) and to the iTunes XML. Both fallbacks count as medium
+   confidence.
 2. **During the integrity decode, in the same pass:**
    - Chromaprint fingerprint of the decoded audio;
    - EBU R128 loudness;
@@ -485,9 +577,9 @@ Archive layout (each part is configurable; defaults shown):
 ```
 Archive/
 ├── README.txt                    explains this layout; readable without the app
-├── Photos/                       camera photos and camera videos
-│   ├── 2014/2014-07 Italy Trip/  IMG_1234.CR2 · IMG_1234.JPG · IMG_1234.xmp
-│   └── _Undated/<source folder>/
+├── Photos/                       camera photos and camera videos, by folder
+│   ├── 2009/Christmas 2009/      IMG_0412.JPG · IMG_0413.CR2 · IMG_0413.JPG
+│   └── _Undated/<folder name>/
 ├── Music/
 │   ├── Radiohead/OK Computer (1997)/01 - Airbag.flac
 │   ├── Compilations/ · _Unsorted/<drive>/<folder>/ · _Playlists/
@@ -496,16 +588,34 @@ Archive/
 └── _Archivist/   manifest.csv.gz · reports/ · catalog-backups/ · logs/ · superseded/
 ```
 
-- **Photo layout options:**
-  - **date + event (default):** `{year}/{year}-{month} {event}`, where *event*
-    is the source folder name when it is meaningful (not `DCIM/100CANON`,
-    `Camera Roll`, `Pictures`, …);
-  - pure date: `{year}/{year}-{month}`;
-  - by origin: `{drive}/{original path}`.
-- **Photo date sources, in order:** EXIF, then QuickTime, then the filename
-  pattern (`IMG_20140712_…`, `2014-07-12 13.45.10`, WhatsApp `IMG-20140712-WA…`),
-  then the earliest mtime seen across all copies (marked *estimated*). Each
-  file's explanation says which source was used.
+- **Photo layout: by folder name.** This is the default, because your photos
+  carry little metadata. Folders are the organizing unit, and **a folder
+  always stays together**.
+  - **Name:** the folder keeps its most meaningful name. Noise segments are
+    stripped: drive roots, `My Documents`, `My Pictures`, `Pictures`,
+    `Backup`, `Copy of`, `New Folder`, `DCIM`, camera folders like
+    `100CANON`, and numbers-only names.
+  - **Year:** each folder goes under a year, taken from the first of these
+    that exists:
+    1. the folder's own name ("Christmas 2009", "2014-07 Italy");
+    2. a parent folder's name ("2009/");
+    3. the majority year of its photos' EXIF dates or filename dates
+       (`IMG_20140712_…`, `2014-07-12 13.45.10`, WhatsApp
+       `IMG-20140712-WA…`);
+    4. the earliest file dates seen across all copies, marked *estimated*;
+    5. otherwise, `_Undated/`.
+  - **Across drives:** the same event folder found on several drives is merged
+    into one, once duplicate-folder detection confirms it holds the same
+    content. Same-named folders with different content stay separate, with the
+    drive label added.
+  - **Camera dumps** with no meaningful name (`DCIM/100MSDCF`) become
+    `{year}/{year}-{month} camera import` when dated, otherwise
+    `_Undated/{drive} 100MSDCF`.
+  - Example: `My Documents/My Pictures/2009/Christmas 2009/IMG_0412.JPG` →
+    `Photos/2009/Christmas 2009/IMG_0412.JPG`.
+- **Other layouts:** **by date** (`{year}/{year}-{month}`, best when EXIF is
+  good) or **by origin** (`{drive}/{original path}`). The plan preview shows
+  how many photos would end up in `_Undated` under each, so you can compare.
 - **Name collisions** get ` (2)`. Companions get the same suffix, so a unit
   stays matched. Nothing is ever overwritten.
 - **The archived file's mtime** is the oldest mtime seen across all identical
@@ -695,7 +805,7 @@ catalog per file; thumbnails and previews are separate (§7.4).
 ```sql
 -- ───────────── Settings, auth, schema ─────────────
 CREATE TABLE schema_version (version INTEGER NOT NULL);
-CREATE TABLE setting  (key TEXT PRIMARY KEY, value TEXT NOT NULL);           -- JSON values; includes dry_run=true
+CREATE TABLE setting  (key TEXT PRIMARY KEY, value TEXT NOT NULL);           -- JSON values; includes dry_run=true, home_tz
 CREATE TABLE web_session (token_hash BLOB PRIMARY KEY, created_at TEXT, expires_at TEXT, user_agent TEXT);
 
 -- ───────────── Devices and volumes ─────────────
@@ -716,6 +826,8 @@ CREATE TABLE volume (
   fingerprint TEXT NOT NULL,                 -- JSON identity evidence (root listing hash, sampled files…)
   identity_state TEXT NOT NULL,              -- confirmed | auto | needs_confirmation
   encryption TEXT,                           -- NULL | bitlocker | luks | filevault | apfs_encrypted | unknown
+  profile TEXT,                              -- NULL | windows_system | macos_system
+  codepage TEXT,                             -- FAT short-name codepage, e.g. cp437, cp850
   image_of INTEGER REFERENCES volume(id),    -- set if this volume is a ddrescue image of another
   image_path TEXT,
   scan_state TEXT NOT NULL DEFAULT 'never',  -- never | inventoried | deep | deep_partial
@@ -810,7 +922,9 @@ CREATE TABLE phash_band (band INTEGER, value INTEGER, content_id INTEGER, PRIMAR
 CREATE TABLE video_meta (
   content_id INTEGER PRIMARY KEY REFERENCES content(id),
   duration_s REAL, width INTEGER, height INTEGER, codec TEXT, creation_time TEXT,
-  make TEXT, model TEXT, live_photo_id TEXT, preview_path TEXT
+  make TEXT, model TEXT, live_photo_id TEXT,
+  frame_hashes BLOB,                         -- pHashes of frames at fixed points, for similar-video matching
+  preview_path TEXT
 );
 CREATE TABLE audio_meta (
   content_id INTEGER PRIMARY KEY REFERENCES content(id),
@@ -1050,7 +1164,7 @@ Plan #3 (draft) · 1.92 TB to copy · 182,410 files · saves 1.1 TB vs. copying 
 ✓ Free space: 3.6 TB free; needs 1.92 TB + margin
 ⚠ 14 paths over 250 characters will be shortened                        [list]
 ✓ No case-only name collisions · ✓ All names valid on ext4 · ✓ NFC
-▸ Photos/        612 GB   148,201 files   (layout: date + event)    [change]
+▸ Photos/        612 GB   148,201 files   (layout: by folder name)  [change]
    ▸ 2014/  ▸ 2014-07 Italy Trip/   ← from WD 2014: Pictures/2014 Italy
 ▸ Music/         188 GB    31,402 tracks · 2,100 duplicates removed · 85 suggestions
 ▸ Files/         1.1 TB    per drive, original structure
@@ -1125,15 +1239,14 @@ in near-duplicate candidate sets, at the cost of a second read during review.
 
 | Filesystem | Driver and options | Notes |
 |---|---|---|
-| NTFS | kernel `ntfs3`: `ro`, falling back to `ntfs-3g -o ro` | Hibernated or "Fast Startup" volumes mount read-only fine. Never use `remove_hiberfile`. EFS-encrypted files are reported, not read. OneDrive placeholders are detected. |
+| NTFS | kernel `ntfs3`: `ro`, falling back to `ntfs-3g -o ro` | Hibernated or "Fast Startup" volumes mount read-only fine. Never use `remove_hiberfile`. EFS-encrypted files are reported, not read. OneDrive placeholders are detected. Old Windows system drives get the system-drive profile (§4.3). |
 | exFAT | kernel `exfat`: `ro,iocharset=utf8` | |
-| FAT32 | `vfat`: `ro,utf8,shortname=mixed` | |
+| FAT12/16/32 | `vfat`: `ro,utf8,shortname=mixed,tz=UTC,codepage=<per volume>` | **Identity:** FAT has no real UUID, only a 32-bit serial, so identification relies on the content fingerprint. **Timestamps:** stored in local time with 2-second resolution. They're read raw (`tz=UTC`) and interpreted in the timezone your old PCs used (a setting). Comparisons with NTFS or HFS+ copies tolerate 2-second and whole-hour differences. **Names:** names without long-filename entries (very old drives and cards) use the original Windows codepage. The codepage is set per volume, with a preview of a few names, so accented letters come out right. |
 | HFS+ | kernel `hfsplus`: `ro` | Names are NFD, so NFC comparison matters here. macOS-compressed (decmpfs) files can't be read by Linux and are flagged. CoreStorage/FileVault 2 volumes need `fvdemount` (read-only). |
 | APFS | `apfs-fuse` (read-only by design) | **Limitations:** FUSE is slower; encrypted volumes need the password, and T2/Apple-silicon *internal* disks can't be read off-machine; Fusion drives are unsupported; snapshots and Time Machine-on-APFS are only partly browsable; it's less battle-tested, though our integrity checks will catch bad reads. For important APFS drives, the safest route is a ddrescue image first, then scanning the image. |
 | ext2/3/4 | `ro,noload` | Without `noload`, a read-only mount *still replays the journal*. |
 | XFS | `ro,norecovery` | |
 | Btrfs | `ro,rescue=nologreplay` | |
-| md RAID / LVM (old NAS disks) | `mdadm --assemble --readonly`, `vgchange -ay --readonly` | Manual, guided. See Q2. |
 | BitLocker | `cryptsetup open --type bitlk --readonly` | Password or recovery key. |
 | LUKS | `cryptsetup open --readonly` | |
 | VeraCrypt / unknown | — | No recognizable filesystem plus high-entropy data is shown as "possibly an encrypted container, or damaged". |
@@ -1157,6 +1270,11 @@ speed hits the USB 2 ceiling (about 35–40 MB/s). Rough read speeds for one ful
 pass of a 2 TB HDD: USB 2 at ~35 MB/s takes about 16 h; USB 3 at ~130 MB/s
 takes about 4.5 h.
 
+Many older drives sit in USB 2 enclosures or IDE/SATA-to-USB adapters. For bare
+drives, a USB 3 dock is the cheapest speed-up. IDE adapters often don't pass
+SMART data through. Health then shows *unknown*, and the app relies on watching
+for read errors and stalls instead.
+
 ### 8.4 Background reliability
 
 - The worker writes a heartbeat. On start, any job that was `running` is
@@ -1170,6 +1288,30 @@ takes about 4.5 h.
   errors or job paused, plan ready, copy finished, verify mismatch, backup
   failed. Messages contain drive labels only, no file paths. Use a random topic
   name, or self-host ntfy.
+
+### 8.5 Destination
+
+- **Any mounted filesystem works:** a USB disk (the expected case), an internal
+  disk or a network share. The app detects the filesystem and adjusts the
+  pre-flight rules to it (§4.7).
+- **Formatting the new disk.** You do this; the app never formats anything.
+  - **ext4** if you'll mostly use the archive through this box. It's the most
+    robust choice on Linux, and it can be shared to your other computers over
+    the network later.
+  - **NTFS** if you'll plug the disk straight into Windows PCs. It's journaled,
+    and Macs can read it.
+  - Avoid **exFAT** and **FAT32** for an archive. They have no journal, so
+    unplugging mid-write can damage the filesystem, and FAT32 can't hold files
+    over 4 GB.
+- **Size.** For 2–4 TB of sources, a 6–8 TB disk holds the whole archive, with
+  room left for ddrescue images of the riskiest drives.
+- **A second copy.** Once the old drives are retired, the archive is the only
+  copy. A *mirror* job (Phase 6) copies the archive to a second disk with the
+  same verification, and the verify job checks both. Keep the two disks in
+  different places if you can.
+- **Registering it.** The first time you plug the new disk in, it's read-only
+  like every other disk (§2.1). Choose *Use as destination* in the UI and type
+  its label to confirm.
 
 ---
 
@@ -1269,53 +1411,49 @@ every drive, with nothing copied yet.
 | **3. Duplicates** | Exact groups, units, atomic items, perceptual hashing and relations, bursts and edits, folder duplicates. Duplicates overview and Folder duplicates screens (read-only, "what we found"). | Scan two overlapping drives; look at "this folder is on both" and similar photos. |
 | **4. Resolution and review** | Rule chains, confidence, explanations, review queue (desktop and phone), bulk actions, spot-checks, undo, rule settings with a diff preview. | Let it auto-resolve, check the summary, do a few minutes of review on your phone. |
 | **5. Music** | Tags, fingerprints, version separation, quality preference, optional AcoustID/MusicBrainz, organization templates, art, playlists, Music screen. | Scan a messy music drive and walk through the before→after view. |
-| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine, tag writing with hash tracking. Verify job. Reports, manifest, archive README. | Turn off dry-run on a small approved plan for one drive, then run verify. |
+| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine, tag writing with hash tracking. Verify job. Mirror job to a second disk. Reports, manifest, archive README. | Turn off dry-run on a small approved plan for one drive, then run verify. |
 
 ---
 
-## 11. Decisions to confirm, and open questions
+## 11. Decisions and open questions
+
+### Your answers (revision 2)
+
+| Question | Your answer | What changed |
+|---|---|---|
+| Destination | A USB disk, possibly any mountable drive | Any mounted path works. Formatting advice and a mirror copy added (§8.5). |
+| Source formats | Mostly NTFS and FAT, a few macOS partitions | FAT details (§8.2) and a system-drive profile (§4.3). RAID/NAS disk support dropped. |
+| iTunes libraries | Old, no longer used | Not atomic. The music is cleaned up, playlists and history are kept, the databases are skipped (§4.6). |
+| Photo layout | Little metadata; lean on folder names | Folder-based layout where folders stay together (§4.7). More pixel and filename evidence in matching (§4.4). |
+| Scale | A dozen or more drives, under 2–4 TB | Every file fully hashed by default (§4.1). |
 
 ### Decisions I've made (tell me if you want any changed)
 
 1. Svelte frontend, prebuilt and committed (no Node on the server).
-2. BLAKE3 everywhere; partial hash = first + last 64 KiB.
-3. Small files and media files are always fully hashed; other large files only
-   when they might be duplicates.
-4. Review is optional: only high-confidence decisions drop anything.
+2. BLAKE3 everywhere. Every file is fully hashed by default; smart hashing is a
+   setting.
+3. Review is optional: only high-confidence decisions drop anything.
+4. Photos are organized by folder name, and a folder is never split up.
 5. Non-media files go under `Files/<drive label>/<original path>`, one tree per
    drive. The alternative is one merged tree for all drives.
 6. Camera videos are reorganized together with photos. Other videos keep their
    folders.
-7. Loose photos are kept even if they also exist inside a Photos library or
+7. On old system drives, user folders are archived and the OS and programs are
+   skipped. Skipped folders are listed, and one click includes them.
+8. Old player databases are skipped, but their playlists and play history are
+   kept.
+9. Loose photos are kept even if they also exist inside a Photos library or
    Lightroom catalog.
-8. HTTP on the LAN by default, with self-signed HTTPS as an option.
-9. Folder near-duplicates resolve to "best copy + union of extras".
+10. HTTP on the LAN by default, with self-signed HTTPS as an option.
+11. Folder near-duplicates resolve to "best copy + union of extras".
 
 ### Open questions
 
-- **Q1. Destination.** Your request still has the placeholder. What is it: a
-  USB disk, or a NAS over SMB or NFS? Which filesystem, what capacity, and will
-  it be connected all the time? This decides the pre-flight rules, the
-  verification method, case sensitivity and whether hard links are available,
-  and whether there's room for ddrescue images.
-- **Q2. Source formats and special drives.** Also still a placeholder. Which
-  filesystems do you expect? Are any of these present:
-  - **old NAS disks** (RAID/LVM, e.g. Synology/QNAP);
-  - **Time Machine backups** (each HFS+ snapshot looks like a full copy; I
-    propose scanning only the latest snapshot by default);
-  - Windows system drives;
-  - drives whose original enclosure you no longer have?
-- **Q3. iTunes/Music libraries.** You asked for them to be atomic, and also for
-  your messy music to be cleaned up. Most of that music probably lives *inside*
-  `iTunes Media/`, so the two requests conflict. My recommendation: the
-  library *database* is an atomic item, archived as-is if you opt in. Its media
-  files go through the music cleanup, and its playlists are rebuilt from the
-  XML. Is that OK?
-- **Q4. Default photo layout.** *Date + event* (`2014/2014-07 Italy Trip/`),
-  which I recommend, or pure date, or by origin?
-- **Q5. Rough scale.** How many drives and TB in total? A guess at photo and
-  track counts? How big is the PC's internal SSD and how much RAM does it have?
-  This sets the preview cache size and the memory budget.
+- **Q1. Destination filesystem.** Will you plug the archive disk straight into
+  Windows PCs, or mostly use it through this box? That decides between NTFS and
+  ext4 (§8.5).
+- **Q2. The PC's SSD and RAM size.** This one is minor, and the defaults are
+  safe either way. It only tunes the preview cache and the memory budget.
 
 ---
 
