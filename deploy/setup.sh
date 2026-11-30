@@ -32,7 +32,8 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   python3 python3-venv python3-pip util-linux udev smartmontools ntfs-3g dosfstools exfatprogs hfsprogs \
-  cryptsetup gddrescue ca-certificates >/dev/null
+  cryptsetup gddrescue ca-certificates \
+  ffmpeg flac libjpeg-turbo-progs >/dev/null   # file checks: video/audio decoding, FLAC checksums, djpeg
 for optional in libfvde-utils apfs-fuse; do
   if apt-cache show "$optional" >/dev/null 2>&1; then
     apt-get install -y -qq --no-install-recommends "$optional" >/dev/null && note "installed $optional"

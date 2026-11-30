@@ -28,6 +28,12 @@
     <div class="small">
       <p>{drive.scan_label}</p>
       {#if drive.file_count !== null}<p class="muted">{count(drive.file_count)} files · {bytes(drive.total_bytes)}</p>{/if}
+      {#if drive.checks?.corrupt || drive.checks?.suspect}
+        <p><a href="/health?volume={drive.id}{drive.checks.corrupt ? '' : '&grade=suspect'}" class="checks">
+          {#if drive.checks.corrupt}<span class="bad-text">{count(drive.checks.corrupt)} damaged</span>{/if}
+          {#if drive.checks.suspect}<span>{drive.checks.corrupt ? '· ' : ''}{count(drive.checks.suspect)} worth a look</span>{/if}
+        </a></p>
+      {/if}
     </div>
     {#if drive.file_count !== null}
       <div style="text-align:right">
@@ -67,5 +73,12 @@
   }
   .only.hot {
     color: var(--warn);
+  }
+  .checks {
+    color: var(--warn);
+  }
+  .bad-text {
+    color: var(--bad);
+    font-weight: 650;
   }
 </style>

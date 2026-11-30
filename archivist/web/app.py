@@ -29,10 +29,12 @@ from archivist.config import Config
 from archivist.jobs.queue import queue_job, request as job_request
 from archivist.notify import send_ntfy
 from archivist.util import now_iso
-from archivist.web import auth, views
+from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
+from archivist.web import auth, health, views
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
+HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -93,7 +95,7 @@ def create_app(cfg: Config) -> FastAPI:
         response = await call_next(request)
         for k, v in SECURITY_HEADERS.items():
             response.headers.setdefault(k, v)
-        if path.startswith("/api/"):
+        if path.startswith("/api/") and not (path.startswith("/api/preview/") and response.status_code == 200):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -300,6 +302,23 @@ def create_app(cfg: Config) -> FastAPI:
         if not b:
             error(404, "No such folder.")
         return b
+
+    # ── health ──────────────────────────────────────────────────────────────────
+    @app.get("/api/health")
+    def health_page(grade: str = "corrupt", group: str | None = None, volume_id: int | None = None,
+                    offset: int = 0, limit: int = 60):
+        return health.page(conn(), grade, group, volume_id, max(0, offset), min(max(1, limit), 200))
+
+    @app.get("/api/preview/{hexdigest}/{kind}")
+    def preview(hexdigest: str, kind: str):
+        """Thumbnails, previews and clips, by content hash (they never change, so they're cached for good)."""
+        if not HEX_RE.match(hexdigest) or kind not in PREVIEW_KINDS:
+            error(404, "No such preview.")
+        path = cfg.cache_dir / PreviewCache.rel(hexdigest, kind)
+        if not path.is_file():
+            error(404, "No preview for this file.")
+        return FileResponse(path, media_type=PREVIEW_KINDS[kind][2],
+                            headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
     # ── settings, safety, backups, notifications ────────────────────────────────
     @app.get("/api/settings")

@@ -11,8 +11,13 @@ Phase 1 covers the catalog: duplicates under different names and folders, duplic
 folder trees, junk and trash, Windows and macOS system drives, Unicode NFC/NFD names,
 case-only differences, characters Windows forbids, very long paths, hard links,
 symbolic links (including loops), a FIFO, cloud placeholders, empty files and folders,
-and partial-hash traps (same size, start and end, different middle). Later phases add
-real photos, damaged images and music.
+and partial-hash traps (same size, start and end, different middle).
+
+Phase 2 makes the media real (see :mod:`archivist.testdata.media`): photos are JPEGs
+with camera EXIF data and thumbnails, music and video come from ffmpeg, and documents
+have the structure of their format. The worn ext4 drive also holds a damaged set (cut
+off, zeroed sectors, cross-linked clusters, damaged-then-resaved photos) and traps that
+look damaged but aren't. Every file's expected health grade is in the manifest.
 
 Everything is deterministic for a given seed: the same logical file has the same bytes
 on every drive it appears on.
@@ -31,6 +36,8 @@ from pathlib import Path
 
 from blake3 import blake3
 
+from archivist.testdata import media
+
 # What the scanner should make of an entry.
 CATALOG = "catalog"        # cataloged as a normal file and hashed
 ABSENT = "absent"          # inside a junk or trash folder: not cataloged at all
@@ -45,6 +52,7 @@ class Entry:
     blake3: str = ""
     expect: str = CATALOG          # catalog | absent | junk | trash | system | placeholder | symlink | special | hardlink_dup
     note: str = ""
+    health: str = ""               # expected grade (healthy | suspect | corrupt | unchecked) for cataloged files
 
 
 @dataclass
@@ -111,14 +119,27 @@ class _Builder:
         return prefix + body + suffix
 
     def photo(self, key: str) -> bytes:
+        if media.available():
+            return media.photo(self.seed, key)
         size = random.Random(f"{self.seed}:size:{key}").randint(150_000, 600_000)
         return self.blob("photo:" + key, size, prefix=b"\xff\xd8\xff\xe0\x00\x10JFIF\x00", suffix=b"\xff\xd9")
 
     def doc(self, key: str) -> bytes:
         size = random.Random(f"{self.seed}:size:{key}").randint(1_000, 300_000)
-        return self.blob("doc:" + key, size)
+        body = self.blob("doc:" + key, size)
+        ext = key.rsplit(".", 1)[-1].lower() if "." in key else ""
+        if ext == "pdf":
+            return media.pdf(body)
+        if ext in ("docx", "xlsx", "pptx"):
+            return media.office_zip(body)
+        if ext in ("doc", "xls", "ppt"):
+            return media.ole(body)
+        return body
 
-    def track(self, key: str) -> bytes:
+    def track(self, key: str, artist: str = "", album: str = "", title: str = "", number: int = 0) -> bytes:
+        if media.available():
+            ext = key.rsplit(".", 1)[-1].lower()
+            return media.track(self.seed, key, ext, artist, album, title, number)
         size = random.Random(f"{self.seed}:size:{key}").randint(300_000, 900_000)
         return self.blob("track:" + key, size, prefix=b"ID3\x04\x00\x00")
 
@@ -127,14 +148,16 @@ class _Builder:
         return self.ds.drive_path(drive) / rel
 
     def file(self, drive: str, rel: str, data: bytes, expect: str = CATALOG, note: str = "",
-             mtime: float | None = None) -> None:
+             mtime: float | None = None, health: str | None = None) -> None:
         p = self._abs(drive, rel)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "wb") as fh:
             fh.write(data)
         if mtime is not None:
             os.utime(p, (mtime, mtime))
-        self.ds.entries.append(Entry(drive, rel, "file", len(data), blake3(data).hexdigest(), expect, note))
+        if health is None:
+            health = "" if expect != CATALOG or not media.available() else ("unchecked" if not data else "healthy")
+        self.ds.entries.append(Entry(drive, rel, "file", len(data), blake3(data).hexdigest(), expect, note, health))
 
     def dir(self, drive: str, rel: str, expect: str = CATALOG, note: str = "") -> None:
         self._abs(drive, rel).mkdir(parents=True, exist_ok=True)
@@ -152,7 +175,7 @@ class _Builder:
         os.link(self._abs(drive, existing), p)
         src = next(e for e in self.ds.entries if e.drive == drive and e.path == existing)
         self.ds.entries.append(Entry(drive, rel, "file", src.size, src.blake3, "hardlink_dup",
-                                     note=f"hard link to {existing}"))
+                                     note=f"hard link to {existing}", health=src.health))
 
     def fifo(self, drive: str, rel: str) -> None:
         p = self._abs(drive, rel)
@@ -206,7 +229,7 @@ def generate(root: str | os.PathLike, *, seed: int = 1, scale: int = 1, clean: b
     trap_b[150_000:150_016] = b"DIFFERENT-MIDDLE"
     same1 = b.blob("same-size-1", 100_000)
     same2 = b.blob("same-size-2", 100_000)
-    video = b.blob("holiday-video", 6_000_000)
+    video = media.video(seed, "holiday") if media.available() else b.blob("holiday-video", 6_000_000)
     iso = b.blob("win7-iso", 8_000_000)
 
     # ── wd2014: NTFS, USB 3, healthy. Your main photo and document drive. ──────────
@@ -261,13 +284,16 @@ def generate(root: str | os.PathLike, *, seed: int = 1, scale: int = 1, clean: b
         b.file(d, f"{home}/Desktop/xmas pics/{name}", b.photo("xmas:" + name))
     for i in range(450, 453):
         b.file(d, f"{home}/Desktop/xmas pics/IMG_{i:04d}.JPG", b.photo(f"xmas-extra:{i}"), note="only on this drive")
-    b.file(d, f"{home}/Desktop/for email/IMG_0412.jpg", b.photo("email:IMG_0412"), note="same name, different bytes")
+    b.file(d, f"{home}/Desktop/for email/IMG_0412.jpg",
+           media.emailed(seed, "xmas:IMG_0412.JPG") if media.available() else b.photo("email:IMG_0412"),
+           note="same name, different bytes: shrunk for email")
     b.file(d, f"{home}/Desktop/Thumbs.db", b.blob("thumbs2", 9_000), "junk")
     itunes = f"{home}/My Documents/My Music/iTunes"
     b.file(d, f"{itunes}/iTunes Library.itl", b.blob("itl", 80_000))
     b.file(d, f"{itunes}/iTunes Music Library.xml", b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n")
     for t in tracks:
-        b.file(d, f"{itunes}/iTunes Music/Marta Reyes/Night Trains/{t}", b.track("night:" + t))
+        b.file(d, f"{itunes}/iTunes Music/Marta Reyes/Night Trains/{t}",
+               b.track("night:" + t, "Marta Reyes", "Night Trains", t[3:-4], int(t[:2])))
     b.file(d, f"{home}/Local Settings/Temp/~tmp123.tmp", b.blob("tmp", 3_000), "system")
     b.file(d, f"{home}/Local Settings/Application Data/Microsoft/Outlook/Outlook.pst", b.blob("pst", 400_000),
            note="valuable app data: kept")
@@ -352,6 +378,8 @@ def generate(root: str | os.PathLike, *, seed: int = 1, scale: int = 1, clean: b
     b.file(d, "empty.txt", b"", note="zero-byte file")
     b.dir(d, "empty folder")
     b.file(d, "big/Holiday video.mov", video)
+    if media.available():
+        _health_set(b, d, seed)
 
     ds.devices = [
         Device("wd2014", "sdb1", "sdb", "ntfs", "4A3C2B1D9E8F7A6B", "6f1e2d3c-01", "WD Passport", 2_000_398_934_016,
@@ -390,6 +418,58 @@ def generate(root: str | os.PathLike, *, seed: int = 1, scale: int = 1, clean: b
     (root / "manifest.json").write_text(json.dumps(
         {"seed": seed, "scale": scale, "entries": [asdict(e) for e in ds.entries]}, indent=1, ensure_ascii=False))
     return ds
+
+
+def _health_set(b: _Builder, d: str, seed: int) -> None:
+    """Damaged files (with a known grade) and traps that look damaged but are fine."""
+    M = media
+    xmas = lambda n: M.photo(seed, f"xmas:IMG_{n:04d}.JPG")  # noqa: E731
+    lake = lambda n: M.photo(seed, f"lake:DSCN{n:04d}.JPG")  # noqa: E731
+    h = "recovered/Christmas 2009"
+    b.file(d, f"{h}/IMG_0405.JPG", M.truncated(xmas(405), 0.6), health="corrupt",
+           note="copy cut off: healthy copies exist elsewhere")
+    b.file(d, f"{h}/IMG_0406.JPG", M.truncated(xmas(406), 0.55, add_eoi=True), health="corrupt",
+           note="cut off but still ends with an end marker: bottom shows flat gray")
+    b.file(d, f"{h}/IMG_0407.JPG", M.zeroed(xmas(407), 0.5), health="corrupt", note="a 4 KB sector of zeros")
+    b.file(d, f"{h}/IMG_0408.JPG", M.crosslinked(xmas(408), lake(880), 0.45), health="corrupt",
+           note="a cluster of another photo's data (FAT cross-link)")
+    b.file(d, f"{h}/IMG_0409.JPG", M.zeroed(xmas(409), 0.3, 512), health="corrupt", note="one 512-byte sector of zeros")
+    b.file(d, "recovered/Lake 2011/DSCN0871.JPG", M.resaved_damaged(seed, "lake:DSCN0871.JPG"), health="corrupt",
+           note="damaged, then opened and saved again: the camera thumbnail shows what's missing")
+    dmg = "recovered/damaged"
+    b.file(d, f"{dmg}/resaved no thumbnail.jpg", M.resaved_damaged(seed, "lake:DSCN0872.JPG", camera=False),
+           health="suspect", note="flat gray bottom and nothing to compare with: worth a look")
+    b.file(d, f"{dmg}/header gone.jpg", M.zeroed(xmas(410), 0.0), health="corrupt", note="first sector zeroed")
+    b.file(d, f"{dmg}/all zeros.jpg", bytes(200_000), health="corrupt", note="nothing but zeros")
+    b.file(d, f"{dmg}/cut off.png", M.truncated(M.png(seed, "png:cut"), 0.5), health="corrupt")
+    song = M.track(seed, "dmg:song.mp3", "mp3", "Marta Reyes", "Night Trains", "Signal Box", 4)
+    b.file(d, f"{dmg}/cut off song.mp3", M.truncated(song, 0.5), health="corrupt")
+    b.file(d, f"{dmg}/cut off song.m4a", M.truncated(M.track(seed, "dmg:song.m4a", "m4a"), 0.7), health="corrupt",
+           note="the index is at the end, so it won't open at all")
+    b.file(d, f"{dmg}/damaged song.flac", M.zeroed(M.track(seed, "dmg:song.flac", "flac"), 0.5, 16384),
+           health="corrupt", note="FLAC's built-in checksum catches it")
+    b.file(d, f"{dmg}/cut off video.mov", M.truncated(M.video(seed, "holiday"), 0.8), health="corrupt")
+    b.file(d, f"{dmg}/cut off.pdf", M.pdf(b.blob("pdfcut", 40_000), complete=False), health="suspect")
+    b.file(d, f"{dmg}/cut off.docx", M.truncated(M.office_zip(b.blob("docxcut", 40_000)), 0.7), health="corrupt")
+    b.file(d, f"{dmg}/zeros.doc", bytes(30_000), health="suspect", note="all zeros, but it isn't a decodable format")
+    t = "recovered/traps"
+    second = M.encode(M.scene(seed, "mpf", 160, 120))
+    b.file(d, f"{t}/phone photo with second image.jpg", M.with_trailer(lake(873), second),
+           note="a second picture after the end marker, as phones store them")
+    b.file(d, f"{t}/stray bytes.jpg", M.stray_bytes_before_eoi(lake(874)), note="harmless encoder quirk")
+    b.file(d, f"{t}/scan with white margin.jpg", M.flat_bottom(seed, "scan", 255))
+    b.file(d, f"{t}/night sky.jpg", M.flat_bottom(seed, "night", 0))
+    b.file(d, f"{t}/mostly black.jpg", M.flat_dark_optimised(seed, "dark"),
+           note="long runs of zero bytes, legitimately")
+    b.file(d, f"{t}/progressive.jpg", M.encode(M.scene(seed, "prog"), progressive=True))
+    b.file(d, f"{t}/grayscale.jpg", M.encode(M.scene(seed, "gray"), mode="L"))
+    b.file(d, f"{t}/cmyk.jpg", M.encode(M.scene(seed, "cmyk"), mode="CMYK"))
+    b.file(d, f"{t}/no exif.jpg", M.photo(seed, "noexif", camera=False))
+    b.file(d, f"{t}/screenshot.png", M.png(seed, "png:ok"))
+    b.file(d, f"{t}/song.wav", M.track(seed, "trap:song.wav", "wav"))
+    b.file(d, f"{t}/song.flac", M.track(seed, "trap:song.flac", "flac"))
+    b.file(d, f"{t}/letter.pdf", M.pdf(b.blob("pdfok", 20_000)))
+    b.file(d, f"{t}/budget.xlsx", M.office_zip(b.blob("xlsxok", 20_000), "xl/workbook.xml"))
 
 
 def load(root: str | os.PathLike) -> Dataset:

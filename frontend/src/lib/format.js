@@ -74,3 +74,25 @@ export function fsName(fs) {
 export function plural(n, one, many = one + 's') {
   return `${count(n)} ${Number(n) === 1 ? one : many}`;
 }
+
+// File health (Phase 2): how a file's check came out.
+export const GRADE = {
+  corrupt: { tone: 'bad', icon: '✕', word: 'Damaged' },
+  suspect: { tone: 'warn', icon: '▲', word: 'Worth a look' },
+  healthy: { tone: 'good', icon: '●', word: 'Healthy' },
+  unchecked: { tone: 'neutral', icon: '○', word: "Couldn't check" },
+  pending: { tone: 'neutral', icon: '○', word: 'Not checked yet' },
+};
+
+export function seconds(s) {
+  if (s === null || s === undefined) return '';
+  s = Math.round(s);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
+export function previewUrl(hex, kind = 'thumb') {
+  return `/api/preview/${hex}/${kind}`;
+}

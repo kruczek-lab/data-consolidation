@@ -1,7 +1,10 @@
 <script>
   import { onMount } from 'svelte';
   import { api, query, setQuery } from '../lib/state.svelte.js';
-  import { bytes, mtime } from '../lib/format.js';
+  import { bytes } from '../lib/format.js';
+  import FileSheet from '../lib/components/FileSheet.svelte';
+  import Thumb from '../lib/components/Thumb.svelte';
+  import GradeBadge from '../lib/components/GradeBadge.svelte';
 
   const q0 = query();
   let q = $state(q0.get('q') || '');
@@ -41,12 +44,8 @@
     clearTimeout(timer);
     timer = setTimeout(run, 250);
   }
-  async function open(f) {
-    try {
-      detail = await api.get(`/api/files/${f.id}`);
-    } catch (e) {
-      err = e.message;
-    }
+  function open(f) {
+    detail = f.id;
   }
 </script>
 
@@ -101,9 +100,15 @@
               {#each res.files as f (f.id)}
                 <tr>
                   <td class="wrap">
-                    <button class="linklike" onclick={() => open(f)}>{f.name}</button><br />
-                    <span class="tiny muted">{f.dir_path || '/'}</span>
-                    {#if f.flag_labels.length}<br /><span class="tiny muted">{f.flag_labels.join(', ')}</span>{/if}
+                    <div class="fileline">
+                      <Thumb hex={f.hex} has={f.thumb} kind={f.kind} grade={f.health} size={44} />
+                      <div>
+                        <button class="linklike" onclick={() => open(f)}>{f.name}</button><br />
+                        <span class="tiny muted">{f.dir_path || '/'}</span>
+                        {#if f.flag_labels.length}<br /><span class="tiny muted">{f.flag_labels.join(', ')}</span>{/if}
+                        {#if f.health === 'corrupt' || f.health === 'suspect'}<br /><GradeBadge grade={f.health} title={f.health_why || ''} />{/if}
+                      </div>
+                    </div>
                   </td>
                   <td class="nowrap">{f.label}</td>
                   <td class="nowrap">
@@ -124,29 +129,7 @@
   {/if}
 
   {#if detail}
-    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="det-h">
-      <div class="card stack sheet-body">
-        <div class="row between">
-          <h2 id="det-h" class="wrap">{detail.name}</h2>
-          <button class="btn small" onclick={() => (detail = null)}>Close</button>
-        </div>
-        <p class="small"><strong>{detail.label}</strong> · <span class="wrap">{detail.path}</span></p>
-        <p class="small muted">{bytes(detail.size)} · modified {mtime(detail.mtime_ns)}{detail.flag_labels.length ? ` · ${detail.flag_labels.join(', ')}` : ''}</p>
-        {#if detail.read_error}<p class="note bad">Couldn't be read: {detail.read_error}</p>{/if}
-        {#if detail.blake3}<p class="tiny muted wrap">Fingerprint (BLAKE3): <span class="mono">{detail.blake3}</span></p>{/if}
-        <h3>{detail.copies.length ? `${detail.copies.length} other ${detail.copies.length === 1 ? 'copy' : 'copies'}, byte for byte identical` : detail.blake3 ? 'No other copies anywhere' : 'Not fingerprinted yet'}</h3>
-        {#each detail.copies as c}
-          <p class="small"><strong>{c.label}</strong>{c.connected ? ' (connected)' : ''} · <a class="wrap" href="/browse?volume={c.volume_id}&dir={c.dir_id}">{c.path}</a></p>
-        {/each}
-        {#if detail.possible_copies.length}
-          <p class="small muted">Files with the same size that may be copies (confirmed once they're fingerprinted):</p>
-          {#each detail.possible_copies as c}
-            <p class="small"><strong>{c.label}</strong> · <span class="wrap">{c.path}</span></p>
-          {/each}
-        {/if}
-        <p><a href="/browse?volume={detail.volume_id}&dir={detail.dir_id}">Open its folder</a></p>
-      </div>
-    </div>
+    <FileSheet fileId={detail} onclose={() => (detail = null)} />
   {/if}
 </main>
 
@@ -162,29 +145,9 @@
     text-align: left;
     min-height: 32px;
   }
-  .sheet {
-    position: fixed;
-    inset: 0;
-    background: rgb(0 0 0 / 0.35);
+  .fileline {
     display: flex;
-    align-items: flex-end;
-    justify-content: center;
-    z-index: 40;
-    padding: 16px;
-  }
-  .sheet-body {
-    width: 100%;
-    max-width: 720px;
-    max-height: 80vh;
-    overflow: auto;
-    margin-bottom: 64px;
-  }
-  @media (min-width: 761px) {
-    .sheet {
-      align-items: center;
-    }
-    .sheet-body {
-      margin-bottom: 0;
-    }
+    gap: 10px;
+    align-items: flex-start;
   }
 </style>

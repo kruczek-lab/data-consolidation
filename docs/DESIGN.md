@@ -319,6 +319,49 @@ visual anomaly alone, with no decoder error (a night sky, a gray wall), means at
 most **Suspect**. False-positive traps for exactly these cases are in the test
 set (§9).
 
+**As built (Phase 2).** Measured on real photos while building it, three things
+changed from the plan above:
+
+- *A sector of zeros can decode without any warning.* JPEG's Huffman codes often
+  resynchronise, so a blanked 4 KB cluster in the middle of a photo can decode with
+  no complaint from either decoder, and the rest of the picture is shifted in color.
+  Two signals catch it: a sector-sized run of `0x00` or `0xFF` inside the compressed
+  data (impossible with the standard tables; allowed only when every table gives its
+  all-zero code to "nothing here", which the checker reads from the file), and the
+  EXIF thumbnail comparison, which is now general: the decoded picture is scaled to
+  the thumbnail's size, and rows where most of the width no longer matches, below
+  rows that do, mean damage. A thumbnail that doesn't match at the top (an edited
+  photo) is ignored.
+- *"N extraneous bytes before marker 0xd9" is harmless only when N is small.* Real
+  damage that desynchronises the decoder produces this same warning with hundreds of
+  bytes; up to 16 is treated as an encoder quirk.
+- *Videos up to a minute are decoded in full*, longer ones at the start, middle and
+  end (plus the full demux). AVI headers state their frame count, so a cut-off AVI is
+  caught; WAV/AIFF headers state their size, likewise.
+
+Measured on twelve real photographs with each kind of damage at four positions
+(with and without a camera thumbnail): truncation with or without an end marker,
+zeroed 512 B and 4 KB sectors, and 4 KB of random data are all graded Corrupt
+(100%). 4 KB of another photo's data (a FAT cross-link) is Corrupt in 96% of cases
+when the photo has a camera thumbnail and 85% when it doesn't, and Suspect in the
+rest. 4 KB of text is Corrupt in 92% / 50% and Suspect in the rest. None of 216 healthy
+variants (quality 60–95, progressive, optimised tables, grayscale, letterboxed
+thumbnails, 4× upscales) was flagged. A single flipped bit usually leaves no
+visible damage and is usually not detected; nothing short of a second copy can
+tell those apart, which is what Phase 3's similar-photo matching is for.
+
+The read-once pipeline: while a file is hashed, a picture's bytes stay in memory and
+a video's or song's are teed to a staging file in RAM (`/dev/shm`, or the SSD above
+512 MB); the bytes checked are exactly the bytes hashed. Pictures are decoded in a
+pool of processes (cores − 1), video and audio by ffmpeg from two threads. A memory
+budget (1.5 GB per scan) makes hashing wait when checks fall behind. Decoder
+processes drop the worker's `CAP_DAC_READ_SEARCH` when they start, and ffmpeg runs
+through `setpriv` without it: they only see bytes they were handed. A decoder that
+crashes takes down one process; its files are retried one at a time and the one that
+crashes again is graded Suspect. Files hashed before checks existed (Phase 1) are
+re-read once at the next scan of their drive, and their hash is verified on the way;
+a mismatch is reported as a sign of an unreliable drive.
+
 ### 4.3 Units, atomic items and classification
 
 **Photo units** keep things together throughout. A unit is a primary image plus
@@ -1495,5 +1538,8 @@ None. Phase 1 starts when you give the go-ahead.
 - Perceptual matching is tuned for safety, not maximum savings. Some real
   duplicates will be kept as "keep both". That costs disk space, never data.
 - A full video decode isn't feasible on an older CPU at scale. The default
-  video check (demux the whole file + decode start and end) catches truncation
-  and container damage, but not every corrupted frame in the middle.
+  video check (demux the whole file, decode start, middle and end; short clips in
+  full) catches truncation and container damage, but not every corrupted frame.
+- A flipped bit or a zeroed stretch in formats without checksums (MP3, WAV, most
+  documents) can go unnoticed if it doesn't break decoding. FLAC and PNG carry
+  checksums and are checked against them.

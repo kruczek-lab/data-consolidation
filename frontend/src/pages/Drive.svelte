@@ -88,6 +88,17 @@
         <p class="big num">{bytes(d.unique_bytes)}</p>
         <p class="small muted">Everything else here also exists on another drive.</p>
       </div>
+      {#if d.health_counts?.total}
+        {@const hc = d.health_counts.by_grade}
+        <a class="card plain-card" href="/health?volume={d.id}{hc.corrupt.files ? '' : hc.suspect.files ? '&grade=suspect' : '&grade=healthy'}">
+          <p class="small muted">File health</p>
+          <p class="big num" style="color:{hc.corrupt.files ? 'var(--bad)' : 'inherit'}">{hc.corrupt.files ? `${count(hc.corrupt.files)} damaged` : 'No damage'}</p>
+          <p class="small muted">
+            {[hc.suspect.files ? `${count(hc.suspect.files)} worth a look` : '', `${count(hc.healthy.files)} healthy`,
+              hc.pending.files ? `${count(hc.pending.files)} not checked yet` : ''].filter(Boolean).join(' · ')}
+          </p>
+        </a>
+      {/if}
       <div class="card">
         <p class="small muted">Set aside</p>
         <p class="big num">{bytes((d.set_aside.junk_bytes || 0) + (d.set_aside.system_bytes || 0))}</p>
@@ -119,8 +130,8 @@
           {/if}
         </div>
         <p class="tiny muted">
-          A full scan lists everything, then reads each file once to fingerprint it (BLAKE3). You can unplug at any
-          point; it continues where it left off.
+          A full scan lists everything, then reads each file once to fingerprint it (BLAKE3) and, from the same read,
+          checks every photo, video and song for damage. You can unplug at any point; it continues where it left off.
         </p>
       {:else}
         <p class="muted">Plug the drive in to scan it.</p>
@@ -130,7 +141,7 @@
 
     <div class="cols">
       <section class="card stack grow" aria-labelledby="health-h">
-        <h2 id="health-h">Health</h2>
+        <h2 id="health-h">Disk health</h2>
         <div><HealthBadge health={d.health} /></div>
         {#if d.smart_details.length}
           <div class="table-box">
@@ -241,6 +252,13 @@
 </main>
 
 <style>
+  .plain-card {
+    color: inherit;
+    text-decoration: none;
+  }
+  .plain-card:hover {
+    border-color: var(--border-strong);
+  }
   .cols {
     display: flex;
     flex-wrap: wrap;

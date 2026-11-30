@@ -14,10 +14,15 @@ dependencies = [
   "blake3>=0.4",
   "argon2-cffi>=23.1",
   "pyudev>=0.24",
+  # Phase 2: checking files for damage
+  "pillow>=11",
+  "pillow-heif>=0.18",
+  "rawpy>=0.21",
+  "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "hypothesis>=6", "httpx>=0.27"]
+dev = ["pytest>=8", "hypothesis>=6", "httpx>=0.27", "piexif>=1.1", "tifffile>=2024.1"]
 
 [project.scripts]
 archivist = "archivist.cli:main"

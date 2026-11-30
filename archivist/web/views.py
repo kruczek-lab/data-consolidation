@@ -11,6 +11,7 @@ from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
 from archivist.devices import linkspeed, smart
 from archivist.jobs.queue import KINDS
 from archivist.util import fs_name, human_bytes, parse_iso
+from archivist.web import health as health_views
 
 NC = int(NOT_CONTENT)
 NH = int(NOT_HASHED)
@@ -155,6 +156,9 @@ def drives(conn) -> list[dict]:
             active[j["volume_id"]] = j
     cards = [drive_card(v, health.get(v["id"]), conns.get(v["id"]), attached.get(v["id"]), active.get(v["id"]),
                         disks.get(v["disk_id"])) for v in db.fetch_all(conn, "SELECT * FROM volume ORDER BY id")]
+    checks = health_views.volume_counts(conn)
+    for c in cards:
+        c["checks"] = checks.get(c["id"], {"corrupt": 0, "suspect": 0, "healthy": 0, "unchecked": 0, "pending": 0})
     cards.sort(key=lambda c: (c["role"] != "source", c["risk"]))
     for c in cards:
         c.pop("risk")
@@ -213,6 +217,7 @@ def drive_detail(conn, vid: int) -> dict | None:
         },
         "hashing": {r[0]: r[1] for r in conn.execute(
             "SELECT hash_state, count(*) FROM file WHERE volume_id=? GROUP BY hash_state", (vid,))},
+        "health_counts": health_views.counts(conn, vid),
     }
 
 
@@ -291,7 +296,7 @@ def _alerts(conn, cards: list[dict], devs: list[dict], alive: bool) -> list[dict
     return out
 
 
-def next_step(cards: list[dict], devs: list[dict], active: list[dict]) -> dict | None:
+def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None) -> dict | None:
     sources = [c for c in cards if c["role"] == "source"]
     for d in devs:
         if d["state"] in ("new", "ambiguous"):
@@ -335,6 +340,12 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict]) -> dict |
     if not sources:
         return {"title": "Plug in your first drive", "text": "Any drive works. It's set read-only and opened read-only; "
                 "nothing on it is ever changed. It will appear here within a few seconds.", "href": "/drives", "action": "Go to Drives"}
+    damaged = health_views.counts(conn)["by_grade"]["corrupt"]["files"] if conn is not None else 0
+    if damaged:
+        return {"title": "Every registered drive is scanned",
+                "text": f"{damaged:,} damaged file{'s were' if damaged != 1 else ' was'} found. Have a look at what's "
+                        "affected; nothing is discarded, and healthy versions are looked for in the next phase.",
+                "href": "/health", "action": "See damaged files"}
     return {"title": "Every registered drive is scanned",
             "text": "Plug in any drive you haven't registered yet. Finding similar photos and folders comes in the next phases.",
             "href": "/search", "action": "Search the catalog"}
@@ -351,7 +362,8 @@ def status(conn, cfg) -> dict:
         "worker": {"alive": alive, "heartbeat": beat},
         "dev_mode": cfg.fake_devices is not None,
         "totals": totals(conn),
-        "next_step": next_step(cards, devs, active),
+        "health": health_views.counts(conn),
+        "next_step": next_step(cards, devs, active, conn),
         "alerts": _alerts(conn, cards, devs, alive),
         "active_jobs": active,
         "devices": [d for d in devs if d["state"] not in ("matched", "destination")],
@@ -360,6 +372,20 @@ def status(conn, cfg) -> dict:
 
 
 # ── search and browse ──────────────────────────────────────────────────────────
+_HEALTH_COLS = ("c.health AS c_health, c.checked_at AS c_checked, c.has_thumb AS c_thumb, lower(hex(c.blake3)) AS hex, "
+                "(SELECT json_extract(value, '$.text') FROM json_each(c.health_reasons) "
+                " WHERE json_extract(value, '$.grade') IN ('corrupt', 'suspect') LIMIT 1) AS c_why")
+
+
+def _health_fields(r: dict) -> None:
+    health, checked, thumb, why = r.pop("c_health"), r.pop("c_checked"), r.pop("c_thumb"), r.pop("c_why")
+    r["health"] = None if health is None else ("pending" if checked is None else health)
+    r["health_why"] = why
+    r["thumb"] = bool(thumb)
+    if not r["hex"]:
+        r.pop("hex")
+
+
 def _fts_phrase(q: str) -> str:
     return '"' + q.replace('"', '""') + '"'
 
@@ -385,12 +411,13 @@ def search(conn, q: str, kind: str = "files", volume_id: int | None = None, limi
             arg = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         rows = db.fetch_all(conn,
             f"SELECT f.id, f.name, f.size, f.mtime_ns, f.kind, f.flags, f.hash_state, f.content_id, d.path AS dir_path, "
-            f"d.id AS dir_id, v.id AS volume_id, v.label, {_copies_expr()} AS other_drives "
-            f"FROM file f JOIN dir d ON d.id=f.dir_id JOIN volume v ON v.id=f.volume_id "
+            f"d.id AS dir_id, v.id AS volume_id, v.label, {_copies_expr()} AS other_drives, {_HEALTH_COLS} "
+            f"FROM file f JOIN dir d ON d.id=f.dir_id JOIN volume v ON v.id=f.volume_id LEFT JOIN content c ON c.id=f.content_id "
             f"WHERE f.id IN ({ids}){vol_clause} ORDER BY f.name, v.label LIMIT ?", (arg, *vargs, limit))
         for r in rows:
             r["flag_labels"] = flag_labels(r.pop("flags"))
             r["path"] = f"{r['dir_path']}/{r['name']}" if r["dir_path"] else r["name"]
+            _health_fields(r)
         out["files"] = rows
     if kind in ("folders", "all"):
         if len(q) >= 3:
@@ -438,6 +465,7 @@ def file_detail(conn, fid: int) -> dict | None:
         "read_error": f["read_error"], "flag_labels": flag_labels(f["flags"]), "symlink_target": f["symlink_target"],
         "raw_name_differs": f["name_raw"] != f["name"].encode(),
         "copies": copies, "possible_copies": possible,
+        "health": health_views.content_health(conn, f["content_id"]) if f["content_id"] else None,
     }
 
 
@@ -458,10 +486,12 @@ def browse(conn, volume_id: int, dir_id: int | None, offset: int = 0, limit: int
     for s in subdirs:
         s["flag_labels"] = flag_labels(s.pop("flags"))
     files = db.fetch_all(conn,
-        f"SELECT f.id, f.name, f.size, f.mtime_ns, f.kind, f.flags, f.hash_state, f.read_error, {_copies_expr()} AS other_drives "
-        "FROM file f WHERE f.dir_id=? ORDER BY f.name LIMIT ? OFFSET ?", (d["id"], limit, offset))
+        f"SELECT f.id, f.name, f.size, f.mtime_ns, f.kind, f.flags, f.hash_state, f.read_error, {_copies_expr()} AS other_drives, "
+        f"{_HEALTH_COLS} FROM file f LEFT JOIN content c ON c.id=f.content_id WHERE f.dir_id=? ORDER BY f.name LIMIT ? OFFSET ?",
+        (d["id"], limit, offset))
     for f in files:
         f["flag_labels"] = flag_labels(f.pop("flags"))
+        _health_fields(f)
     total_files = conn.execute("SELECT count(*) FROM file WHERE dir_id=?", (d["id"],)).fetchone()[0]
     vol = db.fetch_one(conn, "SELECT id, label FROM volume WHERE id=?", (volume_id,))
     return {"volume": vol, "dir": {"id": d["id"], "name": d["name"] or "/", "path": d["path"], "n_files": d["n_files"],

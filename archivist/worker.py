@@ -26,6 +26,7 @@ from archivist.devices.manager import DeviceManager
 from archivist.jobs.context import JobContext, JobStopped
 from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
+from archivist.integrity.runner import POOLS, clear_staging
 from archivist.scan.hashing import run_hash
 from archivist.scan.inventory import run_inventory
 from archivist.util import now_iso, parse_iso
@@ -69,6 +70,10 @@ class Worker:
     # ── lifecycle ───────────────────────────────────────────────────────────────
     def recover(self) -> int:
         """Requeue jobs that were running when the worker stopped (reboot, power cut, crash)."""
+        try:
+            clear_staging(self.cfg)            # copies of files from checks that were cut short
+        except OSError as e:
+            log.warning("couldn't clear the staging folder: %s", e)
         rows = db.fetch_all(self.conn, "SELECT id, volume_id FROM job WHERE state='running'")
         for r in rows:
             self.conn.execute("UPDATE job SET state='queued', pause_reason='restart', requested=NULL WHERE id=?", (r["id"],))
@@ -112,6 +117,8 @@ class Worker:
             t.join(max(0.1, deadline - time.monotonic()))
         # Paused by shutdown, not by you: make them resume on the next start.
         self.conn.execute("UPDATE job SET state='queued', pause_reason='restart' WHERE state='paused' AND pause_reason='shutdown'")
+        if not self.threads:
+            POOLS.shutdown()
 
     def tick(self) -> None:
         self.devices.refresh()

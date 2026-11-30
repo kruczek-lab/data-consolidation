@@ -12,6 +12,12 @@ Two modes (a setting):
 
 Files are read in inode order, which on most filesystems roughly follows their
 position on the disk, so a spinning drive seeks less.
+
+The same read feeds the integrity checks (:mod:`archivist.integrity`): a photo's bytes
+go from the hashing loop straight to a decoder, so nothing is read twice. Each distinct
+content is checked once, however many copies exist. Files hashed before checks existed,
+or by an older checker version, are re-read and checked at the end; their hash is
+verified on the way.
 """
 
 from __future__ import annotations
@@ -22,8 +28,12 @@ import time
 from blake3 import blake3
 
 from archivist import db, settings
-from archivist.catalog import NOT_HASHED, Flags
-from archivist.jobs.context import JobContext
+from archivist.catalog import NOT_HASHED, Flags, log_event
+from archivist.integrity.generic import DECODED_FAMILIES, check_basic, family_for
+from archivist.integrity.grades import CHECKER_VERSION, CORRUPT, UNCHECKED, Result
+from archivist.integrity.runner import BUFFER_LIMIT, CheckRunner, Item, busy
+from archivist.integrity.store import store_result
+from archivist.jobs.context import JobContext, JobStopped
 from archivist.safety.io import NotRegularFileError, SourceReader
 from archivist.scan import stats
 from archivist.util import CHUNK, PARTIAL_SPAN, human_bytes, now_iso, partial_hash
@@ -54,16 +64,36 @@ class Meter:
             self._bytes = 0
 
 
-def full_hash(reader: SourceReader, path: bytes, size: int, meter: Meter) -> tuple[bytes, bytes, int]:
-    """(blake3 digest, partial hash, bytes read), reading the file exactly once."""
+_ZERO = bytes(CHUNK)
+
+
+class Read:
+    """What one full read of a file produced."""
+    __slots__ = ("digest", "partial", "size", "head", "tail", "all_zero", "data")
+
+    def __init__(self, digest, partial, size, head, tail, all_zero, data):
+        self.digest, self.partial, self.size = digest, partial, size
+        self.head, self.tail, self.all_zero, self.data = head, tail, all_zero, data
+
+
+def full_read(reader: SourceReader, path: bytes, size: int, meter: Meter, keep: bool = False, tee=None) -> Read:
+    """Hash a file, reading it exactly once. ``keep`` returns its bytes; ``tee`` gets a copy."""
     h = blake3()
     head = bytearray()
     tail = bytearray()
+    data = bytearray() if keep else None
     total = 0
+    zero = True
     t0 = time.monotonic()
     for chunk in reader.read_chunks(path, CHUNK, on_read=meter.add):
         h.update(chunk)
         total += len(chunk)
+        if zero:
+            zero = chunk == (_ZERO if len(chunk) == CHUNK else bytes(len(chunk)))
+        if data is not None:
+            data += chunk
+        if tee is not None:
+            tee.write(chunk)
         if len(head) < PARTIAL_SPAN:
             need = PARTIAL_SPAN - len(head)
             head += chunk[:need]
@@ -74,7 +104,14 @@ def full_hash(reader: SourceReader, path: bytes, size: int, meter: Meter) -> tup
                 del tail[:len(tail) - PARTIAL_SPAN]
     meter.read_seconds += time.monotonic() - t0
     meter.read_bytes += total
-    return h.digest(), partial_hash(total, bytes(head), bytes(tail)), total
+    return Read(h.digest(), partial_hash(total, bytes(head), bytes(tail)), total, bytes(head), bytes(tail),
+                zero and total > 0, data)
+
+
+def full_hash(reader: SourceReader, path: bytes, size: int, meter: Meter) -> tuple[bytes, bytes, int]:
+    """(blake3 digest, partial hash, bytes read), reading the file exactly once."""
+    r = full_read(reader, path, size, meter)
+    return r.digest, r.partial, r.size
 
 
 def _content_id(conn, digest: bytes, size: int) -> int:
@@ -88,7 +125,7 @@ def _targets(conn, volume_id: int, mode: str, retry_errors: bool) -> list[dict]:
     states = ["none", "partial", "pending_reconnect"] + (["error"] if retry_errors else [])
     marks = ",".join("?" * len(states))
     rows = db.fetch_all(conn,
-        f"SELECT f.id, f.size, f.kind, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, d.path_raw, d.path "
+        f"SELECT f.id, f.size, f.kind, f.ext, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, d.path_raw, d.path "
         f"FROM file f JOIN dir d ON d.id=f.dir_id WHERE f.volume_id=? AND (f.flags & ?)=0 AND f.hash_state IN ({marks}) "
         f"ORDER BY f.inode, f.id", (volume_id, int(NOT_HASHED), *states))
     if mode == "full":
@@ -105,7 +142,7 @@ def _targets(conn, volume_id: int, mode: str, retry_errors: bool) -> list[dict]:
 def _collisions(conn, volume_id: int) -> list[dict]:
     """Smart mode: this volume's partially hashed files that may have a twin elsewhere."""
     return db.fetch_all(conn,
-        "SELECT DISTINCT f.id, f.size, f.kind, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, d.path_raw, d.path "
+        "SELECT DISTINCT f.id, f.size, f.kind, f.ext, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, d.path_raw, d.path "
         "FROM file f JOIN dir d ON d.id=f.dir_id JOIN file o ON o.size=f.size AND o.partial_hash=f.partial_hash AND o.id<>f.id "
         "WHERE f.volume_id=? AND f.hash_state='partial' AND (o.flags & ?)=0 ORDER BY f.inode",
         (volume_id, int(NOT_HASHED)))
@@ -119,6 +156,24 @@ def _mark_pending_elsewhere(conn, volume_id: int) -> int:
         "  WHERE f.volume_id=? AND f.partial_hash IS NOT NULL)", (volume_id, volume_id)).rowcount
 
 
+def _check_opts(conn) -> dict | None:
+    if not settings.get(conn, "health_checks"):
+        return None
+    return {"video_full_decode": bool(settings.get(conn, "video_full_decode")),
+            "audio_clips": bool(settings.get(conn, "audio_clips")), "previews": True,
+            "check_workers": int(settings.get(conn, "check_workers") or 0)}
+
+
+def _check_targets(conn, volume_id: int) -> list[dict]:
+    """One file on this volume for each content that hasn't been checked by this checker version."""
+    return db.fetch_all(conn,
+        "SELECT min(f.id) AS id, f.size, f.kind, f.ext, f.inode, f.name_raw, d.path_raw, d.path, c.blake3 AS digest "
+        "FROM file f JOIN dir d ON d.id=f.dir_id JOIN content c ON c.id=f.content_id "
+        "WHERE f.volume_id=? AND f.hash_state='full' AND (f.flags & ?)=0 "
+        "AND (c.checker_version IS NULL OR c.checker_version < ?) GROUP BY c.id ORDER BY f.inode",
+        (volume_id, int(NOT_HASHED), CHECKER_VERSION))
+
+
 def run_hash(ctx: JobContext) -> str:
     conn = ctx.conn
     vol = ctx.volume()
@@ -127,6 +182,8 @@ def run_hash(ctx: JobContext) -> str:
     reader = SourceReader([m["mount_path"]])
     mode = ctx.params.get("mode") or settings.get(conn, "hash_mode")
     retry = bool(ctx.params.get("retry_errors"))
+    opts = _check_opts(conn)
+    runner = CheckRunner(ctx.cfg, ctx.job_id, opts) if opts else None
     conn.execute("UPDATE volume SET scan_state='hashing' WHERE id=?", (vol["id"],))
 
     targets = _targets(conn, vol["id"], mode, retry)
@@ -134,83 +191,218 @@ def run_hash(ctx: JobContext) -> str:
     done_bytes = 0
     done_files = 0
     meter = Meter()
+    found = {"corrupt": 0, "suspect": 0, "checked": 0}
+    checked_now: set[bytes] = set()          # digests whose result is saved or pending in this job
+    pending_writes: list[tuple] = []
+    last_commit = time.monotonic()
     ctx.report(force=True, phase="Hashing", files_total=len(targets), bytes_total=total_bytes,
-               files_done=0, bytes_done=0, mode=mode)
+               files_done=0, bytes_done=0, mode=mode, checks=opts is not None, checks_done=0, checks_waiting=0,
+               found_corrupt=0, found_suspect=0)
+
+    def flush():
+        nonlocal pending_writes, last_commit
+        if not pending_writes:
+            return
+        with db.tx(conn):
+            # Hashes first (they create the content rows), then the check results for them.
+            for kind, *args in sorted(pending_writes, key=lambda w: w[0] == "check"):
+                if kind == "full":
+                    fid, digest, ph, size, inode, nlink = args
+                    cid = _content_id(conn, digest, size)
+                    conn.execute("UPDATE file SET content_id=?, partial_hash=?, hash_state='full', read_error=NULL "
+                                 "WHERE id=?", (cid, ph, fid))
+                    if nlink and nlink > 1:
+                        conn.execute("UPDATE file SET content_id=?, partial_hash=? WHERE volume_id=? AND inode=? "
+                                     "AND (flags & ?)<>0", (cid, ph, vol["id"], inode, int(Flags.HARDLINK_DUP)))
+                elif kind == "partial":
+                    fid, ph = args
+                    conn.execute("UPDATE file SET partial_hash=?, hash_state='partial' WHERE id=?", (ph, fid))
+                elif kind == "error":
+                    fid, msg = args
+                    conn.execute("UPDATE file SET hash_state='error', read_error=? WHERE id=?", (msg, fid))
+                elif kind == "check":
+                    digest, result, flags = args
+                    store_result(conn, digest, result, flags)
+        pending_writes = []
+        last_commit = time.monotonic()
+
+    def record(digest: bytes, result: Result, flags: dict | None = None) -> None:
+        checked_now.add(digest)
+        pending_writes.append(("check", digest, result, flags or {}))
+        found["checked"] += 1
+        if result.grade in found:
+            found[result.grade] += 1
+
+    def drain(timeout: float = 0.0) -> None:
+        if runner:
+            for digest, result, flags in runner.collect(timeout):
+                record(digest, result, flags)
+        ctx.report(checks_done=found["checked"], checks_waiting=len(runner.pending) if runner else 0,
+                   found_corrupt=found["corrupt"], found_suspect=found["suspect"])
+
+    def waiting() -> None:
+        ctx.check_stop()
+        drain()
+        ctx.report(limited_by="checking")
+        if time.monotonic() - last_commit > COMMIT_SECONDS:
+            flush()
+
+    def needs_check(digest: bytes) -> bool:
+        if digest in checked_now or busy(digest):
+            return False
+        row = conn.execute("SELECT checker_version FROM content WHERE blake3=?", (digest,)).fetchone()
+        return not row or row[0] is None or row[0] < CHECKER_VERSION
+
+    def read_and_check(t: dict, path: bytes, expect: bytes | None = None) -> Read:
+        """Hash the file, handing its bytes to the checks as they're read."""
+        fam = family_for(t["kind"], t["ext"])
+        reserved, stage = 0, None
+        if runner and fam in DECODED_FAMILIES:
+            if t["size"] <= BUFFER_LIMIT:
+                reserved = runner.reserve(t["size"], on_wait=waiting)
+            stage = runner.stage_for(fam, t["size"], on_wait=waiting)
+        try:
+            rd = full_read(reader, path, t["size"], meter, keep=runner is not None and runner.wants_bytes(fam, t["size"]),
+                           tee=stage)
+        except BaseException:
+            if runner:
+                runner.release(reserved)
+            if stage:
+                stage.abort()
+            raise
+        if not runner:
+            return rd
+        item = Item(rd.digest, fam, t["ext"], rd.size, data=rd.data, reserved=reserved)
+        if stage:
+            item.path, item.writer = stage.finish(), stage.writer
+        submitted = False
+        try:
+            if expect is not None and rd.digest != expect:
+                log_event(conn, "warn", "read_mismatch",
+                          f"{t['path']}/{os.fsdecode(t['name_raw'])} read differently from when it was hashed. "
+                          "The drive may be unreliable: consider copying it soon.", job_id=ctx.job_id,
+                          volume_id=vol["id"], dedup_key=f"mismatch:{ctx.job_id}")
+            elif needs_check(rd.digest):
+                basic = check_basic(fam, rd.size, rd.head, rd.tail, rd.all_zero)
+                if fam not in DECODED_FAMILIES or basic.grade in (CORRUPT, UNCHECKED):
+                    record(rd.digest, basic)
+                elif fam in ("jpeg", "image", "raw") and rd.data is None:
+                    record(rd.digest, Result(fam, level="basic").add(
+                        "TOO_BIG", "Over 512 MB, so only basic checks were done.", UNCHECKED))
+                elif fam in ("video", "audio") and item.path is None:
+                    pass        # no room to stage it now: it stays unchecked and is tried next time
+                elif runner.claim(rd.digest):
+                    runner.submit(item)
+                    submitted = True
+        finally:
+            if not submitted:
+                runner._cleanup(item)
+        rd.data = None
+        return rd
+
+    def path_of(t: dict) -> tuple[bytes, str]:
+        path = mount_b + b"/" + t["path_raw"] + b"/" + t["name_raw"] if t["path_raw"] else mount_b + b"/" + t["name_raw"]
+        shown = f"{t['path']}/{os.fsdecode(t['name_raw'])}" if t["path"] else os.fsdecode(t["name_raw"])
+        return path, shown
 
     def process(batch: list[dict]) -> None:
         nonlocal done_bytes, done_files
-        pending_writes: list[tuple] = []
-        last_commit = time.monotonic()
+        for t in batch:
+            ctx.check_stop()
+            path, shown = path_of(t)
+            try:
+                if t["want"] == "full":
+                    rd = read_and_check(t, path)
+                    pending_writes.append(("full", t["id"], rd.digest, rd.partial, rd.size, t["inode"], t["nlink"]))
+                    done_bytes += t["size"]
+                else:
+                    head, tail = reader.read_head_tail(path, t["size"])
+                    meter.add(len(head) + len(tail))
+                    pending_writes.append(("partial", t["id"], partial_hash(t["size"], head, tail)))
+                    done_bytes += min(t["size"], 2 * PARTIAL_SPAN)
+            except NotRegularFileError:
+                pending_writes.append(("error", t["id"], "not a regular file any more"))
+            except OSError as e:
+                flush()
+                ctx.io_error(e, "read", path=shown, file_id=t["id"])   # raises if the drive is gone or failing
+                conn.execute("UPDATE file SET hash_state='error', read_error=? WHERE id=?",
+                             (e.strerror or str(e), t["id"]))
+            done_files += 1
+            drain()
+            rate = meter.rate
+            eta = int((total_bytes - done_bytes) / rate) if rate > 0 else None
+            ctx.report(files_done=done_files, bytes_done=done_bytes, rate_bps=int(rate), eta_seconds=eta,
+                       current=shown, limited_by="drive speed")
+            if time.monotonic() - last_commit > COMMIT_SECONDS or len(pending_writes) >= 500:
+                flush()
 
-        def flush():
-            nonlocal pending_writes, last_commit
-            if not pending_writes:
-                return
-            with db.tx(conn):
-                for kind, *args in pending_writes:
-                    if kind == "full":
-                        fid, digest, ph, size, inode, nlink = args
-                        cid = _content_id(conn, digest, size)
-                        conn.execute("UPDATE file SET content_id=?, partial_hash=?, hash_state='full', read_error=NULL "
-                                     "WHERE id=?", (cid, ph, fid))
-                        if nlink and nlink > 1:
-                            conn.execute("UPDATE file SET content_id=?, partial_hash=? WHERE volume_id=? AND inode=? "
-                                         "AND (flags & ?)<>0", (cid, ph, vol["id"], inode, int(Flags.HARDLINK_DUP)))
-                    elif kind == "partial":
-                        fid, ph = args
-                        conn.execute("UPDATE file SET partial_hash=?, hash_state='partial' WHERE id=?", (ph, fid))
-                    elif kind == "error":
-                        fid, msg = args
-                        conn.execute("UPDATE file SET hash_state='error', read_error=? WHERE id=?", (msg, fid))
-            pending_writes = []
-            last_commit = time.monotonic()
+    def check_earlier(batch: list[dict]) -> None:
+        """Files hashed before (by Phase 1, or an older checker): read again, verify, check."""
+        nonlocal total_bytes, done_bytes
+        batch = [t for t in batch if t["digest"] not in checked_now and not busy(t["digest"])]
+        decode = [t for t in batch if family_for(t["kind"], t["ext"]) in DECODED_FAMILIES]
+        total_bytes += sum(t["size"] for t in decode)
+        ctx.report(force=True, phase="Checking files hashed earlier", bytes_total=total_bytes)
+        for t in batch:
+            ctx.check_stop()
+            path, shown = path_of(t)
+            fam = family_for(t["kind"], t["ext"])
+            try:
+                if fam in DECODED_FAMILIES:
+                    read_and_check(t, path, expect=t["digest"])
+                    done_bytes += t["size"]
+                elif needs_check(t["digest"]):
+                    head, tail = reader.read_head_tail(path, t["size"])
+                    meter.add(len(head) + len(tail))
+                    record(t["digest"], check_basic(fam, t["size"], head, tail, None))
+            except NotRegularFileError:
+                pass
+            except OSError as e:
+                flush()
+                ctx.io_error(e, "read", path=shown, file_id=t["id"])
+            drain()
+            ctx.report(bytes_done=done_bytes, rate_bps=int(meter.rate), current=shown, limited_by="drive speed")
+            if time.monotonic() - last_commit > COMMIT_SECONDS or len(pending_writes) >= 500:
+                flush()
 
-        try:
-            for t in batch:
-                ctx.check_stop()
-                path = mount_b + b"/" + t["path_raw"] + b"/" + t["name_raw"] if t["path_raw"] else mount_b + b"/" + t["name_raw"]
-                shown = f"{t['path']}/{os.fsdecode(t['name_raw'])}" if t["path"] else os.fsdecode(t["name_raw"])
-                try:
-                    if t["want"] == "full":
-                        digest, ph, n = full_hash(reader, path, t["size"], meter)
-                        pending_writes.append(("full", t["id"], digest, ph, n, t["inode"], t["nlink"]))
-                        done_bytes += t["size"]
-                    else:
-                        head, tail = reader.read_head_tail(path, t["size"])
-                        meter.add(len(head) + len(tail))
-                        pending_writes.append(("partial", t["id"], partial_hash(t["size"], head, tail)))
-                        done_bytes += min(t["size"], 2 * PARTIAL_SPAN)
-                except NotRegularFileError:
-                    pending_writes.append(("error", t["id"], "not a regular file any more"))
-                except OSError as e:
-                    flush()
-                    ctx.io_error(e, "read", path=shown, file_id=t["id"])   # raises if the drive is gone or failing
-                    conn.execute("UPDATE file SET hash_state='error', read_error=? WHERE id=?",
-                                 (e.strerror or str(e), t["id"]))
-                done_files += 1
-                rate = meter.rate
-                eta = int((total_bytes - done_bytes) / rate) if rate > 0 else None
-                ctx.report(files_done=done_files, bytes_done=done_bytes, rate_bps=int(rate), eta_seconds=eta,
-                           current=shown, limited_by="drive speed")
-                if time.monotonic() - last_commit > COMMIT_SECONDS or len(pending_writes) >= 500:
-                    flush()
-        finally:
+    try:
+        process(targets)
+        flush()
+        if mode == "smart":
+            second = _collisions(conn, vol["id"])
+            for t in second:
+                t["want"] = "full"
+            if second:
+                total_bytes += sum(t["size"] for t in second)
+                ctx.report(force=True, phase="Confirming possible duplicates", bytes_total=total_bytes,
+                           files_total=len(targets) + len(second))
+                process(second)
             flush()
-
-    process(targets)
-    if mode == "smart":
-        second = _collisions(conn, vol["id"])
-        for t in second:
-            t["want"] = "full"
-        if second:
-            total_bytes += sum(t["size"] for t in second)
-            ctx.report(force=True, phase="Confirming possible duplicates", bytes_total=total_bytes,
-                       files_total=len(targets) + len(second))
-            process(second)
-        with db.tx(conn):
-            pending = _mark_pending_elsewhere(conn, vol["id"])
-    else:
-        pending = 0
+            with db.tx(conn):
+                pending = _mark_pending_elsewhere(conn, vol["id"])
+        else:
+            pending = 0
+        if runner:
+            flush()
+            earlier = _check_targets(conn, vol["id"])
+            if earlier:
+                check_earlier(earlier)
+            ctx.report(force=True, phase="Finishing checks", current="")
+            for digest, result, flags in runner.finish(on_wait=waiting):
+                record(digest, result, flags)
+            drain()
+    except JobStopped:
+        if runner:
+            # Checks of files already read don't need the drive: give them a moment to finish.
+            for digest, result, flags in runner.finish(deadline=time.monotonic() + 20):
+                record(digest, result, flags)
+        raise
+    finally:
+        try:
+            flush()
+        finally:
+            if runner:
+                runner.close()
 
     ctx.report(force=True, phase="Totting up")
     with db.tx(conn):
@@ -223,8 +415,23 @@ def run_hash(ctx: JobContext) -> str:
                          (round(meter.read_bytes / meter.read_seconds / 1e6, 1), m["connection_id"]))
         stats.refresh_volumes(conn, [vol["id"], *stats.volumes_sharing_content(conn, vol["id"])])
         db.bump_catalog_rev(conn)
+    if runner:
+        try:
+            with db.tx(conn):
+                runner.cache.enforce_cap(conn, int(float(settings.get(conn, "preview_cache_gb")) * 1e9))
+        except OSError as e:
+            log_event(conn, "warn", "cache", f"Couldn't tidy the preview cache: {e}")
     errors = conn.execute("SELECT count(*) FROM file WHERE volume_id=? AND hash_state='error'", (vol["id"],)).fetchone()[0]
     parts = [f"Hashed {done_files:,} files ({human_bytes(done_bytes)})"]
+    if runner:
+        health = dict(conn.execute(
+            "SELECT c.health, count(DISTINCT c.id) FROM file f JOIN content c ON c.id=f.content_id "
+            "WHERE f.volume_id=? AND (f.flags & ?)=0 AND c.health IN ('corrupt','suspect') GROUP BY c.health",
+            (vol["id"], int(NOT_HASHED))).fetchall())
+        if health.get("corrupt"):
+            parts.append(f"{health['corrupt']:,} damaged")
+        if health.get("suspect"):
+            parts.append(f"{health['suspect']:,} worth a look")
     if errors:
         parts.append(f"{errors} couldn't be read")
     if pending:

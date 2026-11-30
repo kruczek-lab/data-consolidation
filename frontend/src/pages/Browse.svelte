@@ -1,6 +1,11 @@
 <script>
   import { api, route } from '../lib/state.svelte.js';
   import { bytes, count, mtime } from '../lib/format.js';
+  import FileSheet from '../lib/components/FileSheet.svelte';
+  import Thumb from '../lib/components/Thumb.svelte';
+  import GradeBadge from '../lib/components/GradeBadge.svelte';
+
+  let detail = $state(null);
 
   let b = $state(null);
   let err = $state('');
@@ -87,9 +92,16 @@
             <tbody>
               {#each files as f (f.id)}
                 <tr>
-                  <td class="wrap">{f.name}
-                    {#if f.flag_labels.length}<br /><span class="tiny muted">{f.flag_labels.join(', ')}</span>{/if}
-                    {#if f.hash_state === 'error'}<br /><span class="tiny" style="color:var(--bad)">Couldn't be read: {f.read_error}</span>{/if}
+                  <td class="wrap">
+                    <div class="fileline">
+                      <Thumb hex={f.hex} has={f.thumb} kind={f.kind} grade={f.health} size={40} />
+                      <div>
+                        <button class="linklike" onclick={() => (detail = f.id)}>{f.name}</button>
+                        {#if f.flag_labels.length}<br /><span class="tiny muted">{f.flag_labels.join(', ')}</span>{/if}
+                        {#if f.hash_state === 'error'}<br /><span class="tiny" style="color:var(--bad)">Couldn't be read: {f.read_error}</span>{/if}
+                        {#if f.health === 'corrupt' || f.health === 'suspect'}<br /><GradeBadge grade={f.health} title={f.health_why || ''} />{/if}
+                      </div>
+                    </div>
                   </td>
                   <td class="nowrap">
                     {#if f.other_drives > 0}<span class="badge info">{f.other_drives} other drive{f.other_drives > 1 ? 's' : ''}</span>
@@ -110,6 +122,9 @@
     {/if}
     {#if !b.folders.length && !files.length}<p class="muted">This folder is empty.</p>{/if}
   {/if}
+  {#if detail}
+    <FileSheet fileId={detail} onclose={() => (detail = null)} />
+  {/if}
 </main>
 
 <style>
@@ -117,5 +132,20 @@
     display: flex;
     flex-wrap: wrap;
     gap: 2px;
+  }
+  .fileline {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+  }
+  .linklike {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
+    text-align: left;
+    min-height: 32px;
   }
 </style>

@@ -164,18 +164,23 @@ class ConfinedWriter:
         fd, tmp = tempfile.mkstemp(prefix=".archivist-partial-", dir=target.parent)
         return os.fdopen(fd, "wb"), Path(tmp)
 
-    def commit(self, fh: BinaryIO, tmp: Path, final: str | os.PathLike) -> Path:
-        """fsync the data, rename into place, fsync the directory."""
+    def commit(self, fh: BinaryIO, tmp: Path, final: str | os.PathLike, sync: bool = True) -> Path:
+        """fsync the data, rename into place, fsync the directory.
+
+        ``sync=False`` skips the fsyncs, for files that can be recreated (previews, staging).
+        """
         target = self.resolve(final)
         fh.flush()
-        os.fsync(fh.fileno())
+        if sync:
+            os.fsync(fh.fileno())
         fh.close()
         os.replace(tmp, target)
-        dfd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        if sync:
+            dfd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
         return target
 
     def write_with(self, final: str | os.PathLike, fill: Callable[[BinaryIO], None]) -> Path:
@@ -189,11 +194,11 @@ class ConfinedWriter:
             tmp.unlink(missing_ok=True)
             raise
 
-    def write_atomic(self, final: str | os.PathLike, data: bytes) -> Path:
+    def write_atomic(self, final: str | os.PathLike, data: bytes, sync: bool = True) -> Path:
         fh, tmp = self.open_temp(final)
         try:
             fh.write(data)
-            return self.commit(fh, tmp, final)
+            return self.commit(fh, tmp, final, sync=sync)
         except BaseException:
             fh.close()
             tmp.unlink(missing_ok=True)
@@ -215,6 +220,30 @@ class ConfinedWriter:
 
     def remove(self, path: str | os.PathLike) -> None:
         self.resolve(path).unlink(missing_ok=True)
+
+    def clear(self, sub: str = "", remove_root: bool = False) -> int:
+        """Delete every file under ``sub`` (the app's own scratch folders only).
+
+        ``remove_root`` also removes the writer's own (now empty) root folder.
+        """
+        top = Path(self.makedirs(sub)) if sub else Path(self.root)
+        n = 0
+        for dirpath, dirnames, filenames in os.walk(top, topdown=False):
+            for name in filenames:
+                self.remove(Path(dirpath) / name)
+                n += 1
+            for name in dirnames:
+                full = self.resolve(Path(dirpath) / name)
+                try:
+                    full.rmdir()
+                except OSError:
+                    pass
+        if remove_root and not sub:
+            try:
+                os.rmdir(self.root)
+            except OSError:
+                pass
+        return n
 
     def list(self, sub: str = "") -> list[Path]:
         d = self.makedirs(sub) if sub else Path(self.root)

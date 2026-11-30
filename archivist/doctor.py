@@ -44,7 +44,8 @@ class Doctor:
     def run(self) -> list[dict]:
         checks = [self.udev_rule(), self.allowlist(), self.source_devices_ro(), self.source_mounts_ro(),
                   self.automount(), self.raid(), self.indexers(), self.updatedb(), self.usb_power(),
-                  self.shares(), self.helper_running(), self.worker_running(), self.destination(), self.backups()]
+                  self.shares(), self.helper_running(), self.worker_running(), self.checkers(), self.preview_space(),
+                  self.destination(), self.backups()]
         return [asdict(c) for c in checks if c is not None]
 
     # ── checks ──────────────────────────────────────────────────────────────────
@@ -224,6 +225,35 @@ class Doctor:
             return Check("worker", "ok", "Background worker running", "Scans continue even with the browser closed.")
         return Check("worker", "fail", "Background worker not running", "Scans won't start or continue.",
                      "sudo systemctl restart archivist-worker, then check: journalctl -u archivist-worker")
+
+    def checkers(self) -> Check:
+        """The tools and libraries that check files for damage."""
+        missing = [t for t in ("ffmpeg", "ffprobe", "flac", "djpeg") if not shutil.which(t)]
+        for mod, what in (("PIL", "Pillow"), ("pillow_heif", "pillow-heif (iPhone HEIC photos)"), ("rawpy", "rawpy (camera RAW)")):
+            try:
+                __import__(mod)
+            except ImportError:
+                missing.append(what)
+        if not missing:
+            return Check("checkers", "ok", "File checks ready", "Photos, RAW, HEIC, video and music can all be decoded and checked.")
+        return Check("checkers", "warn", "Some file checks can't run", "Missing: " + ", ".join(missing) + ". Those files are "
+                     "hashed and kept, but marked “couldn't check”.",
+                     "sudo apt install ffmpeg flac libjpeg-turbo-progs, and run the setup script again for the Python parts.")
+
+    def preview_space(self) -> Check | None:
+        try:
+            free = shutil.disk_usage(self.cfg.data_dir).free
+        except OSError:
+            return None
+        cap = 60
+        if self.conn:
+            from archivist import settings
+            cap = float(settings.get(self.conn, "preview_cache_gb"))
+        if free < 10e9:
+            return Check("ssd_space", "warn", "The SSD is nearly full", f"{free / 1e9:.0f} GB free where the catalog and previews live.",
+                         "Free some space, or lower the preview space in Settings.")
+        return Check("ssd_space", "ok", "Space for the catalog and previews",
+                     f"{free / 1e9:.0f} GB free; previews may use up to {cap:.0f} GB.")
 
     def destination(self) -> Check | None:
         if not self.conn:

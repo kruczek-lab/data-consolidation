@@ -243,11 +243,55 @@ sudo -u archivist sh -c 'gunzip -c backups/catalog-YYYYMMDD-HHMMSS.db.gz > catal
 sudo systemctl start archivist-worker archivist-web
 ```
 
-## 12. Running the tests on the box
+## 12. Checking files for damage (Phase 2)
+
+During a deep scan every file is read once. The same read fingerprints the file and
+checks it: photos (JPEG, HEIC, PNG, TIFF, camera RAW), videos and music are fully
+decoded, and documents get quick structure checks. Each distinct file is checked once,
+however many copies exist. Results are on the **Health** page, on each drive's page,
+and next to files in Search and Browse.
+
+| Grade | Means |
+|---|---|
+| **Damaged** | It can't be opened, or part of it is missing. The reason says what, e.g. *"The file ends early: the bottom 43% of the picture is missing (shown as gray)."* |
+| **Worth a look** | It opens, but something suggests damage: a perfectly flat gray band at the bottom of a photo, a PDF without its end marker, a decoder warning with no visible damage. |
+| **Couldn't check** | Empty files, copy-protected iTunes purchases, RAW formats LibRaw doesn't know. Kept exactly as they are. |
+| **Healthy** | Decoded completely (or, for documents, the structure is complete). |
+
+Nothing is ever deleted because of its grade. In later phases a damaged file is
+replaced by a healthy copy from another drive when one exists, and goes to a
+quarantine folder in the archive when none does.
+
+**Try it on a real drive.** Take a drive or card you know has a few broken photos (the
+ones that show a gray bottom half, or won't open). Scan it, then open **Health**:
+
+1. The broken photos are under *Damaged*, each with a reason and a preview that shows
+   the damage as it decodes.
+2. Open one and use ← → (or swipe on a phone) to step through them.
+3. Look at *Worth a look* too. If something there is actually fine (a scan with a
+   gray margin, say), tell me: it helps tune the thresholds.
+
+**Drives scanned during the Phase 1 trial** were fingerprinted before checks existed.
+Their files are checked during the drive's next scan (*Scan again* on its page): each
+photo, video and song is read once more, and its fingerprint is verified on the way.
+Files that haven't changed are not hashed again.
+
+**Settings → Checking files for damage**: switch checks off, decode every frame of
+long videos (slow on an older CPU; videos up to a minute always are), keep 30-second
+music clips for reviewing, and cap the space previews use on the SSD (60 GB by
+default; large previews of healthy files are removed first when it fills up).
+
+**Speed.** A 12-megapixel photo takes about a tenth of a second per CPU core to check
+(measured on a 2.1 GHz core), and checks run on all cores but one, so they keep up with
+a USB 2 drive. On USB 3 a scan can become limited by decoding; the job card then says
+*Limited by: checking*. Memory use is capped: hashing waits rather than piling files
+up in RAM.
+
+## 13. Running the tests on the box
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/python -m pytest -q                                # about 3 minutes
+.venv/bin/python -m pytest -q                                # about 2 minutes
 sudo .venv/bin/python -m pytest tests/test_real_filesystems.py -v
 ```
 
@@ -256,7 +300,7 @@ devices. It scans each one through the real read-only stack and checks that ever
 is byte-for-byte unchanged. It also includes a demonstration of an ordinary read-only
 mount writing to a dirty ext4.
 
-## 13. Trying it without real drives
+## 14. Trying it without real drives
 
 ```sh
 .venv/bin/archivist dev --password demo-password
@@ -267,7 +311,7 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
 
-## 14. Uninstalling
+## 15. Uninstalling
 
 ```sh
 sudo systemctl disable --now archivist-web archivist-worker archivist-helper
@@ -281,7 +325,7 @@ sudo rm -rf /opt/archivist
 Your catalog stays in `/var/lib/archivist` and your settings in `/etc/archivist` until
 you delete them. Drives that are plugged in stay read-only until they're unplugged.
 
-## 15. Troubleshooting
+## 16. Troubleshooting
 
 - **A drive doesn't appear.**
   - `journalctl -u archivist-worker -n 50` shows what the worker saw.

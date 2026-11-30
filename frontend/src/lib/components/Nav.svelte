@@ -1,13 +1,16 @@
 <script>
   import { route, live } from '../state.svelte.js';
 
+  const GEAR = 'M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2';
   const items = [
     { href: '/', label: 'Home', icon: 'M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z' },
     { href: '/drives', label: 'Drives', icon: 'M4 5h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 8h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z' },
-    { href: '/jobs', label: 'Jobs', icon: 'M4 6h16M4 12h10M4 18h6' },
+    { href: '/health', label: 'Health', icon: 'M3 12h4l3-7 4 14 3-7h4' },
     { href: '/search', label: 'Search', icon: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.5-4.5' },
-    { href: '/settings', label: 'Settings', icon: 'M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2' },
+    { href: '/jobs', label: 'Jobs', icon: 'M4 6h16M4 12h10M4 18h6' },
   ];
+  // On a phone, Settings moves to a gear in the top bar so the bottom bar keeps five tabs.
+  const desk = [...items, { href: '/settings', label: 'Settings', icon: GEAR }];
 
   function active(href) {
     if (href === '/') return route.path === '/';
@@ -27,18 +30,23 @@
     <span>Archivist</span>
   </a>
   <nav class="desk" aria-label="Main">
-    {#each items as it}
+    {#each desk as it}
       <a href={it.href} aria-current={active(it.href) ? 'page' : undefined}
         >{it.label}{#if it.href === '/jobs' && running}<span class="count">{running}</span>{/if}</a
       >
     {/each}
   </nav>
+  <a class="gear" href="/settings" aria-label="Settings" aria-current={active('/settings') ? 'page' : undefined}>
+    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round"><path d={GEAR} /></svg
+    >
+  </a>
   <div class="pills">
     {#if !live.workerAlive}
       <span class="badge bad">Worker stopped</span>
     {/if}
     <span class="badge warn" title="Nothing will be copied until you approve a plan (Phase 6).">
-      <span class="dot" aria-hidden="true"></span> Dry run: nothing is copied
+      <span class="dot" aria-hidden="true"></span> <span>Dry run<span class="long">: nothing is copied</span></span>
     </span>
   </div>
 </header>
@@ -124,8 +132,31 @@
   .tabs-bottom {
     display: none;
   }
+  .gear {
+    display: none;
+  }
   @media (max-width: 760px) {
     .desk {
+      display: none;
+    }
+    .gear {
+      display: flex;
+      order: 2;
+      align-items: center;
+      justify-content: center;
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      color: var(--ink-2);
+    }
+    .gear[aria-current='page'] {
+      background: var(--accent-bg);
+      color: var(--accent-ink);
+    }
+    .pills {
+      order: 1;
+    }
+    .long {
       display: none;
     }
     .pills .badge {

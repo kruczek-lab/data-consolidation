@@ -8,9 +8,11 @@ network. Plug in a few drives at a time: each one is set read-only in the kernel
 mounted read-only, health-checked, cataloged and fingerprinted. Then you search, compare
 and (in later phases) build one clean archive.
 
-**Status: Phase 1 of 6.** You can see what's on every drive: health, connection speed,
-what exists only on that drive, and where every copy of a file lives. Nothing is copied
-yet.
+**Status: Phase 2 of 6.** You can see what's on every drive: health, connection speed,
+what exists only on that drive, and where every copy of a file lives. Every photo,
+video and song is also decoded while it's hashed (from the same read), and graded
+Healthy, Worth a look or Damaged with a plain reason and a preview showing the damage.
+Nothing is copied yet.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)
@@ -41,9 +43,10 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | `archivist/helper/` | the small root helper: read-only mounts, SMART, destination allowlist |
 | `archivist/devices/` | probing drives, link speed, SMART verdicts, identity, attach/detach |
 | `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
+| `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |
 | `archivist/web/` | FastAPI app (LAN-only, login, CSRF header) and the prebuilt UI |
-| `archivist/testdata/` | generator for simulated drives with known contents |
+| `archivist/testdata/` | generator for simulated drives with known contents, real media and a damaged set |
 | `frontend/` | Svelte 5 UI source; `npm run build` writes `archivist/web/static` |
 | `deploy/` | setup script, udev rules, systemd units, config template |
 | `tests/` | unit, end-to-end, resilience and real-filesystem tests |
@@ -51,7 +54,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ## Development
 
 ```sh
-.venv/bin/python -m pytest -q                       # all tests (~3 min)
+.venv/bin/python -m pytest -q                       # all tests (~2 min; needs ffmpeg, flac, djpeg)
 sudo .venv/bin/python -m pytest tests/test_real_filesystems.py -v   # real images on loop devices
 cd frontend && npm install && npm run dev            # UI with hot reload, proxying /api to `archivist dev`
 cd frontend && npm run build                         # rebuild archivist/web/static before committing

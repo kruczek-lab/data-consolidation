@@ -41,6 +41,11 @@
     {#if p.bytes_total}<span class="num">{bytes(p.bytes_done)} of {bytes(p.bytes_total)}</span>{/if}
     {#if p.eta_seconds && job.state === 'running'}<span>{duration(p.eta_seconds)} left</span>{/if}
     {#if p.errors}<span class="badge warn">{p.errors} read errors</span>{/if}
+    {#if p.checks && (p.checks_done || p.found_corrupt || p.found_suspect)}
+      <span class="num">checked {count(p.checks_done)}{p.checks_waiting ? ` (${count(p.checks_waiting)} waiting)` : ''}</span>
+      {#if p.found_corrupt}<a class="badge bad" href="/health">{count(p.found_corrupt)} damaged</a>{/if}
+      {#if p.found_suspect}<a class="badge warn" href="/health?grade=suspect">{count(p.found_suspect)} worth a look</a>{/if}
+    {/if}
   </div>
   {#if !compact && p.current && job.state === 'running'}
     <p class="tiny muted wrap">Now: {p.current}</p>

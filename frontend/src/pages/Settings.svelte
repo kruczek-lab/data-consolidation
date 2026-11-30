@@ -131,6 +131,34 @@
       </details>
     </section>
 
+    <section class="card stack" aria-labelledby="chk-h">
+      <h2 id="chk-h">Checking files for damage</h2>
+      <label class="check">
+        <input type="checkbox" checked={s.health_checks} onchange={(e) => save({ health_checks: e.currentTarget.checked })} />
+        <span><strong>Check files while scanning</strong> (recommended). Photos, videos and music are decoded from the same read
+          that fingerprints them, so drives aren't read twice. Documents get quick structure checks.</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={s.video_full_decode} onchange={(e) => save({ video_full_decode: e.currentTarget.checked })} />
+        <span>Decode every frame of long videos<br /><span class="tiny muted">Videos up to a minute always are. Longer ones are read in full
+          and decoded at the start, middle and end; decoding all of them can take as long as watching them on an older PC.</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={s.audio_clips} onchange={(e) => save({ audio_clips: e.currentTarget.checked })} />
+        <span>Keep a 30-second clip of each song, to listen to while reviewing</span>
+      </label>
+      <div class="row">
+        <label class="small">Preview space on this PC's SSD
+          <input type="number" min="1" max="2000" value={s.preview_cache_gb} style="width:100px"
+            onchange={(e) => save({ preview_cache_gb: Number(e.currentTarget.value) })} /> GB</label>
+        <label class="small">Pictures decoded at once
+          <input type="number" min="0" max="64" value={s.check_workers} style="width:90px"
+            onchange={(e) => save({ check_workers: Number(e.currentTarget.value) })} /> (0 = automatic)</label>
+      </div>
+      <p class="tiny muted">When the preview space fills up, large previews of healthy files are removed first. Thumbnails, clips and
+        the previews of damaged files are kept.</p>
+    </section>
+
     <section class="card stack" aria-labelledby="ntfy-h">
       <h2 id="ntfy-h">Phone notifications</h2>
       <p class="small muted">

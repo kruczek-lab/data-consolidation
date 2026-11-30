@@ -49,7 +49,7 @@ def test_unplug_mid_scan_pauses_and_resumes(worker, dataset, monkeypatch):
     run_until(worker, lambda: jobs_idle(conn) and not worker.threads)
     jid = queue_job(conn, "hash", vid)
 
-    real = hashing.full_hash
+    real = hashing.full_read
     calls = {"n": 0}
 
     def flaky(*a, **kw):
@@ -58,7 +58,7 @@ def test_unplug_mid_scan_pauses_and_resumes(worker, dataset, monkeypatch):
             hw.unplug(hw.by_drive("wd2014"))   # yank the cable mid-scan
         return real(*a, **kw)
 
-    monkeypatch.setattr(hashing, "full_hash", flaky)
+    monkeypatch.setattr(hashing, "full_read", flaky)
     run_until(worker, lambda: job(conn, jid)["state"] == "waiting_for_drive")
     assert job(conn, jid)["pause_reason"] == "drive_disconnected"
     # One clean event, not an error per remaining file.
@@ -84,15 +84,15 @@ def test_a_few_bad_files_are_logged_and_skipped(worker, dataset, monkeypatch):
     only(hw, "wd2014")
     vid = register_attached(worker)["wd2014"]
     conn = worker.conn
-    real = hashing.full_hash
+    real = hashing.full_read
     bad = {b"IMG_0405.JPG", b"IMG_0406.JPG"}
 
-    def failing(reader, path, size, meter):
+    def failing(reader, path, size, meter, **kw):
         if os.path.basename(path) in bad:
             raise OSError(errno.EIO, "Input/output error")
-        return real(reader, path, size, meter)
+        return real(reader, path, size, meter, **kw)
 
-    monkeypatch.setattr(hashing, "full_hash", failing)
+    monkeypatch.setattr(hashing, "full_read", failing)
     queue_job(conn, "inventory", vid, then_kind="hash")
     run_until(worker, lambda: jobs_idle(conn) and not worker.threads and
               conn.execute("SELECT count(*) FROM job WHERE kind='hash' AND state='done'").fetchone()[0] == 1)
@@ -111,10 +111,10 @@ def test_many_errors_pause_the_job(worker, dataset, monkeypatch):
     queue_job(conn, "inventory", vid)
     run_until(worker, lambda: jobs_idle(conn) and not worker.threads)
 
-    def dying(reader, path, size, meter):
+    def dying(reader, path, size, meter, **kw):
         raise OSError(errno.EIO, "Input/output error")
 
-    monkeypatch.setattr(hashing, "full_hash", dying)
+    monkeypatch.setattr(hashing, "full_read", dying)
     jid = queue_job(conn, "hash", vid)
     run_until(worker, lambda: job(conn, jid)["state"] == "paused")
     j = job(conn, jid)
@@ -130,7 +130,7 @@ def test_pause_resume_and_cancel(worker, dataset, monkeypatch):
     conn = worker.conn
     queue_job(conn, "inventory", vid)
     run_until(worker, lambda: jobs_idle(conn) and not worker.threads)
-    real = hashing.full_hash
+    real = hashing.full_read
     calls = {"n": 0}
     jid = queue_job(conn, "hash", vid)
 
@@ -142,7 +142,7 @@ def test_pause_resume_and_cancel(worker, dataset, monkeypatch):
             time.sleep(0.1)          # the job checks for a pause twice a second
         return real(*a, **kw)
 
-    monkeypatch.setattr(hashing, "full_hash", pausing)
+    monkeypatch.setattr(hashing, "full_read", pausing)
     run_until(worker, lambda: job(conn, jid)["state"] == "paused")
     assert job(conn, jid)["pause_reason"] == "user"
     partial = conn.execute("SELECT count(*) FROM file WHERE volume_id=? AND hash_state='full'", (vid,)).fetchone()[0]

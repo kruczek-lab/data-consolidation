@@ -10,6 +10,7 @@
   import Search from './pages/Search.svelte';
   import Browse from './pages/Browse.svelte';
   import Settings from './pages/Settings.svelte';
+  import Health from './pages/Health.svelte';
 
   onMount(checkSession);
 
@@ -25,6 +26,7 @@
     const m = p.match(/^\/drives\/(\d+)$/);
     if (m) return { component: Drive, title: 'Drive', props: { id: Number(m[1]) } };
     if (p === '/jobs') return { component: Jobs, title: 'Jobs' };
+    if (p === '/health') return { component: Health, title: 'Health' };
     if (p === '/search') return { component: Search, title: 'Search' };
     if (p === '/browse') return { component: Browse, title: 'Browse' };
     if (p === '/settings') return { component: Settings, title: 'Settings' };

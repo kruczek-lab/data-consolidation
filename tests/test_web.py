@@ -191,3 +191,33 @@ def test_dev_plug_endpoints(app, cfg, dataset):
     k = drives[0]["kname"]
     assert c.post(f"/api/dev/drives/{k}/unplug", headers=H).status_code == 200
     assert not next(d for d in c.get("/api/dev/drives").json()["drives"] if d["kname"] == k)["attached"]
+
+
+def test_health_page_previews_and_file_health(app, cfg, worker, dataset):
+    from tests.test_integrity import scan
+    scan(worker, dataset, ("ext4usb",))
+    c = logged_in(app, cfg)
+    h = c.get("/api/health").json()
+    assert h["grade"] == "corrupt" and h["counts"]["by_grade"]["corrupt"]["files"] >= 13
+    assert h["counts"]["by_group"]["photos"]["corrupt"] >= 7
+    item = next(i for i in h["items"] if i["name"] == "IMG_0405.JPG")
+    assert item["word"] == "Damaged" and "missing" in item["summary"] and item["copies"][0]["label"] == "ext4usb"
+    # Its preview shows the damage; previews are addressed by content hash only.
+    r = c.get(f"/api/preview/{item['hex']}/preview")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and "immutable" in r.headers["cache-control"]
+    assert c.get(f"/api/preview/{item['hex']}/clip").status_code == 404
+    for bad in ("%2e%2e%2f%2e%2e%2fcatalog.db", "ABCDEF" * 10 + "abcd", item["hex"][:-1]):
+        assert c.get(f"/api/preview/{bad}/thumb").status_code == 404
+    assert c.get(f"/api/preview/{item['hex']}/%2e%2e").status_code == 404
+    suspect = c.get("/api/health", params={"grade": "suspect", "group": "documents"}).json()
+    assert {i["name"] for i in suspect["items"]} == {"cut off.pdf"}
+    # The file sheet carries the grade, reasons and photo details.
+    d = c.get(f"/api/files/{item['file_id']}").json()
+    assert d["health"]["grade"] == "corrupt" and d["health"]["reasons"][0]["code"] == "TRUNCATED"
+    assert d["health"]["meta"]["make"] == "Canon"
+    # Search, browse and drive cards show health too.
+    f = c.get("/api/search", params={"q": "IMG_0405", "type": "files"}).json()["files"][0]
+    assert f["health"] == "corrupt" and f["thumb"] and f["health_why"]
+    card = next(x for x in c.get("/api/drives").json()["drives"] if x["label"] == "ext4usb")
+    assert card["checks"]["corrupt"] >= 13
+    assert c.get("/api/status").json()["health"]["by_grade"]["corrupt"]["files"] >= 13

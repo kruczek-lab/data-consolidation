@@ -97,6 +97,25 @@
             <p class="muted small">All clear.</p>
           {/if}
         </section>
+        {#if s.health?.total}
+          {@const hg = s.health.by_grade}
+          <section class="card stack" aria-labelledby="hl-h">
+            <div class="row between">
+              <h2 id="hl-h">File health</h2>
+              <a class="small" href="/health">Open</a>
+            </div>
+            <div class="hrow">
+              <a href="/health" class="hcell"><span class="num big-ish" class:bad-text={hg.corrupt.files}>{count(hg.corrupt.files)}</span><span class="tiny muted">damaged</span></a>
+              <a href="/health?grade=suspect" class="hcell"><span class="num big-ish" class:warn-text={hg.suspect.files}>{count(hg.suspect.files)}</span><span class="tiny muted">worth a look</span></a>
+              <a href="/health?grade=healthy" class="hcell"><span class="num big-ish">{count(hg.healthy.files)}</span><span class="tiny muted">healthy</span></a>
+            </div>
+            {#if hg.pending.files}
+              <p class="tiny muted">{count(hg.pending.files)} not checked yet: they're checked at their drive's next deep scan.</p>
+            {:else if hg.corrupt.files}
+              <p class="tiny muted">Nothing is discarded. Phase 3 looks for healthy versions of damaged photos on your other drives.</p>
+            {/if}
+          </section>
+        {/if}
         <section class="card stack" aria-labelledby="act-h">
           <h2 id="act-h">Recent activity</h2>
           {#each s.activity as e (e.id)}
@@ -178,5 +197,30 @@
   .side-col {
     flex: 1 1 320px;
     min-width: 0;
+  }
+  .hrow {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .hcell {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    color: var(--ink);
+    text-decoration: none;
+    min-height: 44px;
+  }
+  .big-ish {
+    font-size: 22px;
+    font-weight: 650;
+  }
+  .bad-text {
+    color: var(--bad);
+  }
+  .warn-text {
+    color: var(--warn);
   }
 </style>

@@ -33,6 +33,11 @@ DEFAULTS: dict[str, Any] = {
     "home_tz": "",                  # time zone your old PCs used ('' = this computer's)
     "backup_hour": 2,               # nightly catalog backup, local time
     "backup_keep": 14,
+    "health_checks": True,          # decode photos, videos and music while hashing
+    "video_full_decode": False,     # decode every frame of long videos (slow); short ones always are
+    "audio_clips": True,            # 30-second clips to listen to while reviewing
+    "preview_cache_gb": 60,         # cap for the large previews on the SSD
+    "check_workers": 0,             # processes decoding pictures (0 = one fewer than the CPU cores)
     "ntfy_url": "",                 # e.g. https://ntfy.sh/your-random-topic
     "ntfy_token": "",
     "notify": {
@@ -81,16 +86,18 @@ def validate_update(key: str, value: Any) -> Any:
         if value not in ("full", "smart"):
             raise ValueError("hash_mode must be 'full' or 'smart'")
         return value
-    if key in ("include_trash", "auto_resume"):
+    if key in ("include_trash", "auto_resume", "health_checks", "video_full_decode", "audio_clips"):
         return bool(value)
     if key in ("junk_files", "junk_dirs", "trash_dirs"):
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             raise ValueError(f"{key} must be a list of patterns")
         return value
-    if key in ("io_error_pause_threshold", "stall_seconds", "backup_hour", "backup_keep"):
+    if key in ("io_error_pause_threshold", "stall_seconds", "backup_hour", "backup_keep", "preview_cache_gb",
+               "check_workers"):
         value = int(value)
         limits = {"io_error_pause_threshold": (1, 1000), "stall_seconds": (10, 3600),
-                  "backup_hour": (0, 23), "backup_keep": (1, 365)}[key]
+                  "backup_hour": (0, 23), "backup_keep": (1, 365), "preview_cache_gb": (1, 2000),
+                  "check_workers": (0, 64)}[key]
         if not limits[0] <= value <= limits[1]:
             raise ValueError(f"{key} must be between {limits[0]} and {limits[1]}")
         return value
