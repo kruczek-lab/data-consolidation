@@ -34,6 +34,23 @@ The script is safe to run again, for example after `git pull` to update. At the 
 it asks for a web password, runs the safety check, and prints the address to open:
 `http://<this-pc>:8470` from a laptop or phone on the same network.
 
+**From a USB stick or Zip disk instead of GitHub.** Copy the folder to the PC first and
+run it from there (the PC still needs internet for Ubuntu's packages and Python's):
+
+```sh
+lsblk -o NAME,SIZE,FSTYPE,LABEL          # find the stick's partition, e.g. sdb1 (Zip disks often use sdb4)
+sudo mount -o ro /dev/sdb1 /mnt
+cp -r /mnt/data-consolidation ~/          # or, for a .zip file: sudo apt install unzip && unzip /mnt/*.zip -d ~/
+sudo umount /mnt                          # then unplug it
+cd ~/data-consolidation*                  # check it has deploy/setup.sh and archivist/integrity/
+sudo bash deploy/setup.sh
+```
+
+`sudo bash deploy/setup.sh` works even if copying lost the files' "executable" mark. If
+the copy passed through Windows and got Windows line endings, the script says so and
+gives the one-line fix. Once Archivist is installed, every USB stick you plug in is made
+read-only and shows up as a new drive; unplug it if it's not one to scan.
+
 ## 3. What the setup script does, and how to undo it
 
 | Step | What | Why | Undo |

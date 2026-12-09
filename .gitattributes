@@ -1,0 +1,3 @@
+# Archivist runs on Linux: keep Unix line endings in every checkout, Windows included,
+# so a copy cloned on Windows and carried over on a USB stick still runs.
+* text=auto eol=lf

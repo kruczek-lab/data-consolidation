@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
+# A copy unzipped or edited on Windows can have Windows line endings, which Linux can't run.
+# The next line catches that before anything else runs (its trailing comment absorbs the
+# stray carriage return, so the line still works in such a copy).
+grep -q $'\r' "$0" && echo "This copy of Archivist has Windows line endings (it was probably copied or unzipped on Windows). Fix it from the Archivist folder with:  sudo apt install dos2unix && find . -type f -not -path './.git/*' -exec dos2unix -q {} +   and then run this again." >&2 && exit 1 # keep this comment
 # Archivist setup for Ubuntu Server 26.04 LTS (recommended) or 24.04 LTS. Debian 12/13 should work but are untested.
 # Safe to run again (after a `git pull`, for example). Every step is explained in docs/SETUP.md.
 #
-#   sudo ./deploy/setup.sh
+#   sudo bash deploy/setup.sh
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
