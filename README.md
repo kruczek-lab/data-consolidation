@@ -19,7 +19,7 @@ Nothing is copied yet.
 
 ## Quick start
 
-On the Archivist PC (Ubuntu Server / Debian):
+On the Archivist PC (Ubuntu Server 26.04 LTS recommended; 24.04 LTS also works):
 
 ```sh
 git clone https://github.com/kruczek-lab/data-consolidation.git && cd data-consolidation

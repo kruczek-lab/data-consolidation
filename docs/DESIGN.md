@@ -161,7 +161,7 @@ Why three processes:
 
 | Layer | Choice | Why |
 |---|---|---|
-| Backend | Python 3.11+ | Your requirement. Best ecosystem for image, audio and metadata work. Debian 12 and Ubuntu 24.04 ship 3.11/3.12. |
+| Backend | Python 3.11+ | Your requirement. Best ecosystem for image, audio and metadata work. Ubuntu 26.04 and 24.04 ship 3.14 and 3.12 (Debian 12 ships 3.11); the tests pass on 3.11 to 3.14. |
 | Web | FastAPI + Uvicorn | Typed request/response models, which also generate TypeScript types for the frontend. Built-in async SSE. Small footprint. |
 | Catalog | SQLite in WAL mode, stdlib `sqlite3`, hand-written SQL, numbered migrations | One file on the SSD, crash-safe, handles millions of rows easily. Explicit SQL and transactions instead of an ORM, which matters for batch performance and for reasoning about crash safety. |
 | Jobs | Own durable job table plus the worker process | Resumes after reboots and power loss. No Redis/Celery to install or babysit. |
@@ -1255,7 +1255,7 @@ in near-duplicate candidate sets, at the cost of a second read during review.
 
 ## 8. Deployment
 
-### 8.1 Setup script (`deploy/setup.sh`, idempotent, Debian 12 / Ubuntu 22.04+)
+### 8.1 Setup script (`deploy/setup.sh`, idempotent, Ubuntu 26.04 / 24.04 LTS)
 
 1. Install packages:
    - imaging, audio and metadata: python3-venv, ffmpeg, flac,

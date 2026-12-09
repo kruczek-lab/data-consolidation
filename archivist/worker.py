@@ -130,7 +130,9 @@ class Worker:
 
     # ── jobs ────────────────────────────────────────────────────────────────────
     def dispatch(self) -> None:
-        busy_volumes = {self._job_volume(j) for j in self.threads}
+        # Job threads remove themselves from self.threads when they finish, so work on a copy.
+        running = list(self.threads)
+        busy_volumes = {self._job_volume(j) for j in running}
         auto = settings.get(self.conn, "auto_resume")
         for job in db.fetch_all(self.conn, "SELECT * FROM job WHERE state IN ('queued', 'waiting_for_drive') ORDER BY id"):
             if job["id"] in self.threads:
@@ -146,7 +148,7 @@ class Worker:
                 if job["state"] == "waiting_for_drive" and not auto and job.get("pause_reason") == "drive_disconnected":
                     continue
                 busy_volumes.add(vid)
-            elif any(self._job_kind(j) == job["kind"] for j in self.threads):
+            elif any(self._job_kind(j) == job["kind"] for j in running):
                 continue
             self._start(job)
 

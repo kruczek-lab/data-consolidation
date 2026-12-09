@@ -12,8 +12,13 @@ copied yet; dry run is locked on.
 
 ## 1. What you need
 
-- A PC running **Ubuntu Server 24.04** (or 22.04) or **Debian 12**, wired to your home
-  network. 8–16 GB of RAM, with the catalog on an internal SSD.
+- A PC running **Ubuntu Server 26.04 LTS** (recommended) or **24.04 LTS**, wired to your
+  home network. 8–16 GB of RAM, with the catalog on an internal SSD. Debian 12 or 13
+  should work too but hasn't been tested. Archivist needs Python 3.11 or newer, so
+  Ubuntu 22.04 (Python 3.10) won't work.
+- On 26.04, the standard server install is all you need. It replaces `sudo` and the
+  basic command-line tools with Rust versions (sudo-rs, uutils); the setup script and
+  the read-only udev rule were tested with them.
 - USB 3 ports if possible. A powered USB 3 dock for bare SATA/IDE drives helps a lot.
 - `git` to fetch the code.
 
@@ -33,7 +38,7 @@ it asks for a web password, runs the safety check, and prints the address to ope
 
 | Step | What | Why | Undo |
 |---|---|---|---|
-| 1 | Installs packages: python3, smartmontools, ntfs-3g, dosfstools, exfatprogs, hfsprogs, cryptsetup, gddrescue, and libfvde-utils/apfs-fuse where packaged | Reading every filesystem read-only, health data, imaging | `apt remove` them |
+| 1 | Installs packages: python3, smartmontools, ntfs-3g, dosfstools, exfatprogs, cryptsetup, gddrescue, ffmpeg, flac, libjpeg-turbo-progs, and hfsprogs/libfvde-utils/apfs-fuse where packaged | Reading every filesystem read-only, health data, imaging, checking files for damage | `apt remove` them |
 | 2 | Creates the `archivist` system user, `/var/lib/archivist` (catalog), `/srv/archivist/src` and `/srv/archivist/dest` | The services run unprivileged | `userdel archivist` |
 | 3 | Installs the app into `/opt/archivist` and links `/usr/local/bin/archivist`; writes `/etc/archivist/config.toml` (kept if it exists) | | `rm -rf /opt/archivist /usr/local/bin/archivist` |
 | 4 | Records the **system disk** in `/etc/archivist/writable-disks` (by its partition-table ID and size) | So the next step can never make it read-only | Edit the file |
@@ -117,7 +122,7 @@ appears in the UI.
   Apple-silicon chip can't be decrypted on another computer at all;
 - Fusion drives aren't supported.
 
-If apfs-fuse isn't packaged for your system, build it from
+If apfs-fuse isn't packaged for your system (it isn't for Ubuntu 26.04), build it from
 github.com/sgan81/apfs-fuse. For an important APFS drive, the safest route is a ddrescue
 image first (section 6), then attaching the image.
 
@@ -334,7 +339,8 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
     at …": unmount it there.
 - **"Couldn't open … read-only".** The message includes the mount error. Common causes:
   - the filesystem is damaged (image it first, section 6);
-  - for HFS+, the kernel module is missing (`sudo apt install linux-modules-extra-$(uname -r)`).
+  - for HFS+, the kernel module is missing. On Ubuntu 24.04: `sudo apt install linux-modules-extra-$(uname -r)`.
+    On 26.04 it's part of the standard kernel; after a kernel update, reboot.
 - **The web page won't load from the phone.** Check that both devices are on the same
   network. Run `sudo systemctl status archivist-web`, and `sudo ufw status` if you use
   ufw.

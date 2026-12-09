@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Archivist setup for Ubuntu Server 22.04+/24.04 or Debian 12+.
+# Archivist setup for Ubuntu Server 26.04 LTS (recommended) or 24.04 LTS. Debian 12/13 should work but are untested.
 # Safe to run again (after a `git pull`, for example). Every step is explained in docs/SETUP.md.
 #
 #   sudo ./deploy/setup.sh
@@ -31,23 +31,31 @@ bold "1/9 Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  python3 python3-venv python3-pip util-linux udev smartmontools ntfs-3g dosfstools exfatprogs hfsprogs \
+  python3 python3-venv python3-pip util-linux udev smartmontools ntfs-3g dosfstools exfatprogs \
   cryptsetup gddrescue ca-certificates \
   ffmpeg flac libjpeg-turbo-progs >/dev/null   # file checks: video/audio decoding, FLAC checksums, djpeg
-for optional in libfvde-utils apfs-fuse; do
+# Optional: FileVault and APFS tools (see docs/SETUP.md), and hfsprogs, which only the
+# real-filesystem tests use (reading HFS+ needs just the kernel module).
+for optional in libfvde-utils apfs-fuse hfsprogs; do
   if apt-cache show "$optional" >/dev/null 2>&1; then
     apt-get install -y -qq --no-install-recommends "$optional" >/dev/null && note "installed $optional"
-  else
+  elif [[ "$optional" != hfsprogs ]]; then
     warn "$optional isn't packaged for this system. See docs/SETUP.md (APFS / FileVault) if you need it."
   fi
 done
 if ! modprobe -n hfsplus >/dev/null 2>&1; then
-  if [[ "${ID:-}" == ubuntu ]]; then
-    apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || warn "couldn't install the HFS+ kernel module"
+  # Ubuntu 24.04 keeps it in linux-modules-extra; from 26.04 it's part of the standard kernel package.
+  extra="linux-modules-extra-$(uname -r)"
+  if apt-cache show "$extra" >/dev/null 2>&1; then
+    apt-get install -y -qq "$extra" >/dev/null || warn "couldn't install $extra (the HFS+ kernel module)"
   else
-    warn "The hfsplus kernel module isn't available: Mac HFS+ drives can't be read."
+    warn "The hfsplus kernel module isn't available for the running kernel ($(uname -r)): Mac HFS+ drives can't be read. If you've just updated the kernel, reboot and run this again."
   fi
 fi
+
+# Archivist needs Python 3.11 or newer (Ubuntu 22.04 ships 3.10).
+python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' ||
+  die "$(python3 --version) is too old: Archivist needs Python 3.11 or newer. Use Ubuntu Server 26.04 or 24.04 LTS."
 
 # ── 2. User and folders ──────────────────────────────────────────────────────────
 bold "2/9 Creating the '$SVC_USER' service user and folders"
