@@ -35,7 +35,7 @@ bold "1/9 Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  python3 python3-venv python3-pip util-linux udev smartmontools ntfs-3g dosfstools exfatprogs \
+  python3 python3-venv python3-pip util-linux udev iproute2 smartmontools ntfs-3g dosfstools exfatprogs \
   cryptsetup gddrescue ca-certificates \
   ffmpeg flac libjpeg-turbo-progs >/dev/null   # file checks: video/audio decoding, FLAC checksums, djpeg
 # Optional: FileVault and APFS tools (see docs/SETUP.md), and hfsprogs, which only the
@@ -220,8 +220,15 @@ fi
 sleep 3
 archivist doctor || true
 
-ip_addr=$(hostname -I 2>/dev/null | awk '{ print $1 }')
+# The address to open: this PC's IPv4 address on the home network. Archivist listens on
+# IPv4 only, so an IPv6 address (which `hostname -I` may list first) wouldn't work.
+ip_addr=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')
+[[ -n "$ip_addr" ]] || ip_addr=$(ip -4 -o addr show scope global 2>/dev/null | awk '{ split($4, a, "/"); print a[1]; exit }')
 bold "Done"
-note "Open http://${ip_addr:-<this-pc>}:$PORT from a laptop or phone on your home network."
+if [[ -n "$ip_addr" ]]; then
+  note "Open http://$ip_addr:$PORT from a laptop or phone on your home network."
+else
+  warn "This PC has no IPv4 address on your network, and Archivist needs one. Check the network cable, then: ip -4 -br addr"
+fi
 note "Plug in a drive: within a few seconds it's set read-only and shows up under Drives."
 note "Logs: journalctl -u archivist-worker -f    Safety check any time: archivist doctor"
