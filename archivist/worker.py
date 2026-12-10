@@ -26,6 +26,7 @@ from archivist.devices.manager import DeviceManager
 from archivist.jobs.context import JobContext, JobStopped
 from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
+from archivist.analysis.run import analyzed_rev, catalog_rev, run_analyze
 from archivist.integrity.runner import POOLS, clear_staging
 from archivist.scan.hashing import run_hash
 from archivist.scan.inventory import run_inventory
@@ -38,7 +39,7 @@ def run_backup(ctx: JobContext) -> str:
     return backup_catalog(ctx.cfg, ctx.conn)
 
 
-JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup}
+JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze}
 
 
 class Worker:
@@ -242,6 +243,14 @@ class Worker:
             due = True
         if due:
             queue_job(self.conn, "backup")
+        # Look for duplicates whenever the catalog has changed (after a scan, or after an update).
+        if settings.get(self.conn, "auto_analyze") and analyzed_rev(self.conn) != catalog_rev(self.conn):
+            busy = self.conn.execute("SELECT 1 FROM job WHERE kind='analyze' AND state IN "
+                                     "('queued','running','paused','failed') LIMIT 1").fetchone()
+            scanned = self.conn.execute("SELECT 1 FROM volume WHERE role='source' AND scan_state IN "
+                                        "('scanned','hashing','inventoried') LIMIT 1").fetchone()
+            if not busy and scanned:
+                queue_job(self.conn, "analyze")
 
     def watch_stalls(self) -> None:
         limit = int(settings.get(self.conn, "stall_seconds"))

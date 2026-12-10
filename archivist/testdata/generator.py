@@ -87,6 +87,7 @@ class Dataset:
     scale: int
     entries: list[Entry] = field(default_factory=list)
     devices: list[Device] = field(default_factory=list)
+    duplicates: dict = field(default_factory=dict)   # Phase 3 ground truth: relations, folders, units, libraries
 
     @property
     def drives_dir(self) -> Path:
@@ -380,6 +381,8 @@ def generate(root: str | os.PathLike, *, seed: int = 1, scale: int = 1, clean: b
     b.file(d, "big/Holiday video.mov", video)
     if media.available():
         _health_set(b, d, seed)
+    if media.available():
+        ds.duplicates = _duplicates_set(b, seed)
 
     ds.devices = [
         Device("wd2014", "sdb1", "sdb", "ntfs", "4A3C2B1D9E8F7A6B", "6f1e2d3c-01", "WD Passport", 2_000_398_934_016,
@@ -416,7 +419,8 @@ def generate(root: str | os.PathLike, *, seed: int = 1, scale: int = 1, clean: b
 
     (root / "devices.json").write_text(json.dumps([asdict(x) for x in ds.devices], indent=2))
     (root / "manifest.json").write_text(json.dumps(
-        {"seed": seed, "scale": scale, "entries": [asdict(e) for e in ds.entries]}, indent=1, ensure_ascii=False))
+        {"seed": seed, "scale": scale, "entries": [asdict(e) for e in ds.entries], "duplicates": ds.duplicates},
+        indent=1, ensure_ascii=False))
     return ds
 
 
@@ -472,11 +476,111 @@ def _health_set(b: _Builder, d: str, seed: int) -> None:
     b.file(d, f"{t}/budget.xlsx", M.office_zip(b.blob("xlsxok", 20_000), "xl/workbook.xml"))
 
 
+def _duplicates_set(b: _Builder, seed: int) -> dict:
+    """Versions of the same photo, bursts, edits, photo units, libraries and folders that
+    exist in several places, with what Phase 3 should find (paths are drive, path)."""
+    M = media
+    xmas = lambda n: M.photo(seed, f"xmas:IMG_{n:04d}.JPG")  # noqa: E731
+    lake = lambda n: M.photo(seed, f"lake:DSCN{n:04d}.JPG")  # noqa: E731
+    wd_xmas = ["wd2014", "My Pictures/2009/Christmas 2009/IMG_{:04d}.JPG"]
+    wd_lake = ["wd2014", "My Pictures/Lake 2011/DSCN{:04d}.JPG"]
+    rel, never, folders, units, libraries = [], [], [], [], []
+
+    def same(a, b, kinds, better=None, confidence=None):
+        rel.append({"a": a, "b": b, "kinds": kinds, "better": better, "confidence": confidence})
+
+    # Versions of the same photo.
+    b.file("seagate2012", "Backup old/web/IMG_0415.jpg", M.resaved(seed, "xmas:IMG_0415.JPG", 60),
+           note="saved again for the web: lower quality, no camera details")
+    same([wd_xmas[0], wd_xmas[1].format(415)], ["seagate2012", "Backup old/web/IMG_0415.jpg"], ["resave"], "a", "high")
+    b.file("kingston", "misc/holiday.jpg", M.scaled(seed, "lake:DSCN0878.JPG", 320), note="smaller copy, new name")
+    same([wd_lake[0], wd_lake[1].format(878)], ["kingston", "misc/holiday.jpg"], ["downscaled"], "a", "medium")
+    same([wd_xmas[0], wd_xmas[1].format(412)],
+         ["oldlaptop", "Documents and Settings/Owner/Desktop/for email/IMG_0412.jpg"], ["downscaled"], "a", "high")
+    for n in (405, 406, 407, 408, 409):
+        same([wd_xmas[0], wd_xmas[1].format(n)], ["ext4usb", f"recovered/Christmas 2009/IMG_{n:04d}.JPG"],
+             ["damaged_copy"], "a")
+    same(["lacie", "Pictures/Lake 2011/DSCN0871.JPG"], ["ext4usb", "recovered/Lake 2011/DSCN0871.JPG"],
+         ["damaged_copy", "resave"], "a")
+    # Pixel-identical copies with different bytes (made by the health set's traps).
+    same([wd_lake[0], wd_lake[1].format(874)], ["ext4usb", "recovered/traps/stray bytes.jpg"], ["resave"])
+    same([wd_lake[0], wd_lake[1].format(873)], ["ext4usb", "recovered/traps/phone photo with second image.jpg"],
+         ["resave"])
+    # Edits and bursts: always kept, never "a worse copy".
+    edits = "Pictures/Edited"
+    b.file("lacie", f"{edits}/DSCN0880 warm.jpg", M.toned(seed, "lake:DSCN0880.JPG", "warm"))
+    b.file("lacie", f"{edits}/DSCN0881 bright.jpg", M.toned(seed, "lake:DSCN0881.JPG", "bright"))
+    b.file("lacie", f"{edits}/DSCN0882 square.jpg", M.cropped_square(seed, "lake:DSCN0882.JPG"))
+    b.file("lacie", f"{edits}/DSCN0883 rotated.jpg", M.rotated(seed, "lake:DSCN0883.JPG"))
+    same([wd_lake[0], wd_lake[1].format(880)], ["lacie", f"{edits}/DSCN0880 warm.jpg"], ["edit"])
+    same([wd_lake[0], wd_lake[1].format(881)], ["lacie", f"{edits}/DSCN0881 bright.jpg"], ["edit"])
+    for n, name in ((882, "square"), (883, "rotated")):
+        never.append([[wd_lake[0], wd_lake[1].format(n)], ["lacie", f"{edits}/DSCN0{n} {name}.jpg"]])
+    shots = [f"My Pictures/Soccer 2012/IMG_{2001 + i}.JPG" for i in range(4)]
+    for i, rel_path in enumerate(shots):
+        b.file("wd2014", rel_path, M.burst_shot(seed, "soccer", i))
+    for x, y in zip(shots, shots[1:]):
+        same(["wd2014", x], ["wd2014", y], ["burst"])
+    # Same name, different picture; and look-alike flat pictures.
+    never.append([[wd_lake[0], wd_lake[1].format(877)], ["kingston", "photos for printing/DSCN0877.jpg"]])
+    never.append([["ext4usb", "recovered/traps/night sky.jpg"], ["ext4usb", "recovered/traps/mostly black.jpg"]])
+
+    # Photo units.
+    raw_dir = "My Pictures/RAW 2013"
+    b.file("wd2014", f"{raw_dir}/IMG_3001.DNG", M.dng(seed, "IMG_3001"))
+    b.file("wd2014", f"{raw_dir}/IMG_3001.JPG", M.photo(seed, "raw:IMG_3001"))
+    b.file("wd2014", f"{raw_dir}/IMG_3001.xmp", M.xmp("IMG_3001"))
+    b.file("seagate2012", "Backup/Pics/RAW 2013/IMG_3001.JPG", M.photo(seed, "raw:IMG_3001"), note="only the JPEG")
+    units.append({"drive": "wd2014", "dir": raw_dir, "kind": "raw_jpeg",
+                  "roles": {"IMG_3001.DNG": "raw", "IMG_3001.JPG": "jpeg", "IMG_3001.xmp": "sidecar"}})
+    live = "Users/me/Pictures/Live"
+    b.file("macbook", f"{live}/IMG_5001.JPG", M.photo(seed, "live:IMG_5001"))
+    b.file("macbook", f"{live}/IMG_5001.MOV", M.video(seed, "live5001", 2.0))
+    b.file("macbook", f"{live}/IMG_E5001.JPG", M.toned(seed, "live:IMG_5001", "warm"), note="iPhone edit")
+    units.append({"drive": "macbook", "dir": live, "kind": "live_photo",
+                  "roles": {"IMG_5001.JPG": "primary", "IMG_5001.MOV": "live_video", "IMG_E5001.JPG": "edited"}})
+
+    # Libraries kept whole: a second, identical Photos library, and a Lightroom catalog.
+    lib = "Pictures/iPhoto Library.photolibrary"
+    for name in [f"DSCN{i:04d}.JPG" for i in range(870, 875)]:
+        b.file("macbook", f"Users/me/{lib}/Masters/2011/08/14/{name}", M.photo(seed, "lake:" + name))
+    b.file("macbook", f"Users/me/{lib}/AlbumData.xml", b"<plist/>\n")
+    libraries.append([["lacie", lib], ["macbook", f"Users/me/{lib}"]])
+    b.file("wd2014", "Lightroom/Lightroom Catalog.lrcat", b.blob("lrcat", 200_000))
+    b.file("wd2014", "Lightroom/Lightroom Catalog Previews.lrdata/0/A1B2.lrprev", b.blob("lrprev", 30_000))
+
+    # Folders in several places.
+    flat = "Work backup 2012"
+    for rel_path in [e.path for e in b.ds.entries if e.drive == "wd2014" and e.path.startswith("Work/")]:
+        new_name = " ".join(rel_path.split("/")[1:])
+        b.file("seagate2012", f"{flat}/{new_name}", b.doc(rel_path), note="the same files, renamed and flattened")
+    holiday = [f"P{1000 + i}.JPG" for i in range(12)]
+    for name in holiday:
+        b.file("wd2014", f"My Pictures/Holiday 2010/{name}", M.photo(seed, "hol:" + name))
+    for name in holiday[:10] + ["P1012.JPG"]:
+        b.file("kingston", f"Holiday 2010/{name}", M.photo(seed, "hol:" + name))
+    folders += [
+        {"members": [["wd2014", "Work"], ["seagate2012", "Work"], ["seagate2012", flat]], "label": "renamed"},
+        {"members": [["wd2014", "My Pictures/2009/Christmas 2009"], ["seagate2012", "Backup/Pics/Christmas 2009"]],
+         "label": "identical"},
+        {"members": [["wd2014", "My Pictures/Lake 2011"], ["lacie", "Pictures/Lake 2011"]], "label": "near"},
+        {"members": [["wd2014", "My Pictures/Holiday 2010"], ["kingston", "Holiday 2010"]], "label": "near"},
+    ]
+
+    # A video shrunk for sharing.
+    b.file("oldlaptop", "Documents and Settings/Owner/My Documents/Holiday video small.mov",
+           M.video(seed, "holiday", 8.0, "160x120"))
+    same(["wd2014", "Videos/Holiday video.mov"],
+         ["oldlaptop", "Documents and Settings/Owner/My Documents/Holiday video small.mov"], ["reencode"], "a")
+    return {"relations": rel, "never_same": never, "folders": folders, "units": units, "libraries": libraries}
+
+
 def load(root: str | os.PathLike) -> Dataset:
     root = Path(root)
     raw = json.loads((root / "manifest.json").read_text())
     ds = Dataset(root=root, seed=raw["seed"], scale=raw["scale"])
     ds.entries = [Entry(**e) for e in raw["entries"]]
+    ds.duplicates = raw.get("duplicates") or {}
     ds.devices = [Device(**d) for d in json.loads((root / "devices.json").read_text())]
     return ds
 

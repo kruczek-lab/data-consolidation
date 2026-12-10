@@ -143,7 +143,7 @@ def test_previews_are_cached_by_content(worker, dataset):
         assert max(th.size) == 256
     video = db.fetch_one(conn, "SELECT c.*, v.duration_s, v.width FROM content c JOIN video_meta v ON v.content_id=c.id")
     assert video["has_thumb"] and abs(video["duration_s"] - 8) < 0.5 and video["width"] == 320
-    meta = db.fetch_one(conn, "SELECT * FROM image_meta WHERE make='Canon'")
+    meta = db.fetch_one(conn, "SELECT * FROM image_meta WHERE model='Canon PowerShot A520' AND taken_at LIKE '2009-12-25%'")
     assert meta["model"] == "Canon PowerShot A520" and meta["taken_at"].startswith("2009-12-25")
 
 

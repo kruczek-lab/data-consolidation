@@ -37,6 +37,10 @@ CAMERAS = {
     "lake": ("NIKON", "COOLPIX P5000", "2011:08:14 {h:02d}:{m:02d}:{s:02d}"),
     "dcim": ("SONY", "DSC-W55", "2008:06:{d:02d} {h:02d}:{m:02d}:{s:02d}"),
     "print": ("NIKON", "COOLPIX P5000", "2011:08:15 10:00:00"),
+    "hol": ("Canon", "Canon PowerShot A520", "2010:07:{d:02d} {h:02d}:{m:02d}:{s:02d}"),
+    "raw": ("Canon", "Canon EOS 450D", "2013:04:{d:02d} {h:02d}:{m:02d}:{s:02d}"),
+    "live": ("Apple", "iPhone 6", "2015:06:{d:02d} {h:02d}:{m:02d}:{s:02d}"),
+    "burst": ("Canon", "Canon PowerShot A520", "2012:05:12 14:03:10"),
 }
 
 
@@ -62,13 +66,13 @@ def scene(seed: int, key: str, w: int = 640, h: int = 480) -> np.ndarray:
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
-def _exif(seed: int, key: str, thumb: bytes | None) -> bytes:
+def _exif(seed: int, key: str, thumb: bytes | None, taken: str | None = None) -> bytes:
     if piexif is None:
         return b""
     album = key.split(":", 1)[0]
     make, model, when = CAMERAS.get(album, ("Canon", "Canon PowerShot A520", "2010:05:01 12:00:00"))
     r = random.Random(f"{seed}:exif:{key}")
-    taken = when.format(d=r.randint(1, 28), h=r.randint(9, 20), m=r.randint(0, 59), s=r.randint(0, 59))
+    taken = taken or when.format(d=r.randint(1, 28), h=r.randint(9, 20), m=r.randint(0, 59), s=r.randint(0, 59))
     data = {"0th": {piexif.ImageIFD.Make: make.encode(), piexif.ImageIFD.Model: model.encode(),
                     piexif.ImageIFD.Orientation: 1, piexif.ImageIFD.DateTime: taken.encode()},
             "Exif": {piexif.ExifIFD.DateTimeOriginal: taken.encode(), piexif.ExifIFD.DateTimeDigitized: taken.encode()},
@@ -222,14 +226,78 @@ def track(seed: int, key: str, ext: str = "m4a", artist: str = "", album: str = 
 
 
 @lru_cache(maxsize=32)
-def video(seed: int, key: str, seconds: float = 8.0) -> bytes:
+def video(seed: int, key: str, seconds: float = 8.0, size: str = "320x240") -> bytes:
     r = random.Random(f"{seed}:video:{key}")
     pattern = r.choice(["testsrc2", "smptebars", "mandelbrot"])
     src = f"{pattern}=size=320x240:rate=25" + ("" if pattern == "mandelbrot" else f":duration={seconds}")
+    if size != "320x240":
+        src += f",scale={size.replace('x', ':')}"
     return _ffmpeg(["-f", "lavfi", "-i", src, "-f", "lavfi", "-i", f"sine=frequency={r.randint(200, 600)}:duration={seconds}",
                     "-t", str(seconds), "-c:v", "libx264", "-preset", "veryfast", "-x264-params", "threads=1",
                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k", "-map_metadata", "-1",
                     "-metadata", "creation_time=2011-08-14T15:20:00Z", "-f", "mov"], "mov")
+
+
+# ── versions of the same photo (Phase 3) ───────────────────────────────────────
+def resaved(seed: int, key: str, quality: int = 60) -> bytes:
+    """Saved again at lower quality, without the camera's details (as many programs do)."""
+    return encode(scene(seed, key), quality=quality)
+
+
+def scaled(seed: int, key: str, width: int, quality: int = 80) -> bytes:
+    from PIL import Image
+    im = Image.fromarray(scene(seed, key))
+    im = im.resize((width, round(width * im.height / im.width)), Image.Resampling.BICUBIC)
+    return encode(np.asarray(im), quality=quality)
+
+
+def toned(seed: int, key: str, how: str) -> bytes:
+    """An edit: warmer colours, or brighter."""
+    pix = scene(seed, key).astype(np.float32)
+    if how == "warm":
+        pix *= np.array([1.15, 1.0, 0.82], dtype=np.float32)
+    else:
+        pix = pix * 1.25 + 12
+    return encode(np.clip(pix, 0, 255).astype(np.uint8), quality=88)
+
+
+def cropped_square(seed: int, key: str) -> bytes:
+    pix = scene(seed, key)
+    h, w = pix.shape[:2]
+    return encode(pix[:, (w - h) // 2:(w - h) // 2 + h], quality=88)
+
+
+def rotated(seed: int, key: str) -> bytes:
+    return encode(np.ascontiguousarray(np.rot90(scene(seed, key))), quality=88)
+
+
+def burst_shot(seed: int, key: str, i: int, start: str = "2012:05:12 14:03:10") -> bytes:
+    """Shot ``i`` of a burst: the camera pans a little, half a second later each time."""
+    from datetime import datetime, timedelta
+    wide = scene(seed, key, 640 + 60, 480)
+    pix = np.ascontiguousarray(wide[:, i * 15:i * 15 + 640])
+    t = datetime.strptime(start, "%Y:%m:%d %H:%M:%S") + timedelta(seconds=i)
+    return encode(pix, exif=_exif(seed, "burst:" + key, thumbnail(pix), taken=t.strftime("%Y:%m:%d %H:%M:%S")))
+
+
+def dng(seed: int, key: str) -> bytes:
+    """A small but real camera RAW file (DNG)."""
+    import tifffile
+    rng = np.random.default_rng(list(f"{seed}:dng:{key}".encode()))
+    y, x = np.mgrid[0:200, 0:300]
+    raw = ((np.sin(x / 20) + np.cos(y / 15) + 2) * 900 + rng.integers(0, 200, (200, 300))).astype(np.uint16)
+    b = io.BytesIO()
+    tifffile.imwrite(b, raw, photometric="cfa", compression=None, subfiletype=0,
+                     extratags=[(33421, "H", 2, (2, 2)), (33422, "B", 4, (0, 1, 1, 2)), (50706, "B", 4, (1, 4, 0, 0)),
+                                (50708, "s", 0, "Canon EOS 450D"), (50721, "f", 9, (1, 0, 0, 0, 1, 0, 0, 0, 1)),
+                                (50717, "H", 1, 4095)])
+    return b.getvalue()
+
+
+def xmp(stem: str) -> bytes:
+    return (f'<?xpacket begin=""?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description '
+            f'xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4" xmp:Label="{stem}"/></rdf:RDF></x:xmpmeta>'
+            '<?xpacket end="w"?>').encode()
 
 
 def available() -> bool:

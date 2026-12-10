@@ -129,8 +129,10 @@ def test_system_drive_profiles(worker, dataset):
 def test_unique_bytes(worker, dataset):
     scan_everything(worker, dataset)
     vols = {v["label"]: v for v in db.fetch_all(worker.conn, "SELECT * FROM volume")}
-    # Everything on the backup drive also exists elsewhere, except its trap and same-size files.
-    seagate_unique = sum(e.size for e in dataset.entries_for("seagate2012") if e.path.startswith("traps/"))
+    # Everything on the backup drive also exists elsewhere, except its trap and same-size files
+    # (and the photo re-saved for the web, whose bytes are its own).
+    seagate_unique = sum(e.size for e in dataset.entries_for("seagate2012")
+                         if e.path.startswith(("traps/", "Backup old/web/")))
     assert vols["seagate2012"]["unique_bytes"] == seagate_unique
     assert vols["seagate2012"]["unique_estimate"] == 0
     assert vols["wd2014"]["unique_bytes"] > 0
