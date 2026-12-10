@@ -66,6 +66,14 @@ bold "2/9 Creating the '$SVC_USER' service user and folders"
 if ! id -u "$SVC_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin --user-group "$SVC_USER"
   note "created user $SVC_USER"
+else
+  # A person's account with this name (often the one made while installing Ubuntu) would
+  # give the services that person's rights. Stop until it's a service-only account.
+  svc_shell=$(getent passwd "$SVC_USER" | cut -d: -f7)
+  if (( $(id -u "$SVC_USER") >= 1000 )) &&
+     { id -nG "$SVC_USER" | grep -qwE 'sudo|admin|wheel' || [[ "$svc_shell" != */nologin && "$svc_shell" != */false ]]; }; then
+    die "'$SVC_USER' is a login account here (probably the one you made while installing Ubuntu). Archivist's services run under that name, so they would share its rights. Make yourself a separate admin account, turn '$SVC_USER' into a service-only account, then run this again. The steps are in docs/SETUP.md, under \"An account called archivist\"."
+  fi
 fi
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA"
 install -d -o root -g root -m 0755 "$SRV" "$SRV/src" "$SRV/dest" "$ETC" /usr/local/lib/archivist

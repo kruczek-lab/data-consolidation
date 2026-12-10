@@ -362,4 +362,15 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
   network. Run `sudo systemctl status archivist-web`, and `sudo ufw status` if you use
   ufw.
 - **Forgot the password.** Run `sudo archivist set-password`. Everyone is logged out.
+- **An account called archivist.** Archivist's services run as a user named
+  `archivist`. If that's also the account you log in with (the name chosen while
+  installing Ubuntu), the setup script stops, because the services would share your
+  account's rights, sudo included. Fix it like this:
+  1. While still logged in as `archivist`, make your own admin account and log in with it:
+     `sudo adduser yourname`, then `sudo usermod -aG sudo yourname`. Log out, log in as
+     `yourname`, and check that `sudo -v` accepts your password.
+  2. Turn `archivist` into a service-only account (no login, no sudo, its data folder as
+     home): `sudo usermod -L -s /usr/sbin/nologin -G "" -d /var/lib/archivist archivist`
+  3. Run the setup script again: `sudo bash /home/archivist/data-consolidation/deploy/setup.sh`
+     (or wherever you copied the folder).
 - **Everything at once.** Run `archivist doctor`.
