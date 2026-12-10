@@ -83,7 +83,7 @@ class FakeProbe:
             out.append(VolumeInfo(
                 kname=kname, dev_path=f"/dev/{kname}", disk_kname=d["disk_kname"], fstype=d["fstype"],
                 uuid=d["uuid"], partuuid=d["partuuid"], label=d["label"], size=d["size"],
-                part_number=1, part_offset=d.get("part_offset"), parttype="", ptuuid=d["ptuuid"],
+                part_number=1, part_offset=d.get("part_offset"), parttype=d.get("parttype", ""), ptuuid=d["ptuuid"],
                 disk_size=d["size"] + 2 * 1048576, serial=d["serial"], model=d["model"], vendor=d["vendor"],
                 tran=d["tran"], rota=d["rota"], link=dict(d["link"]),
             ))

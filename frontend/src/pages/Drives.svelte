@@ -3,6 +3,7 @@
   import { startScan } from '../lib/actions.js';
   import DriveCard from '../lib/components/DriveCard.svelte';
   import DeviceCard from '../lib/components/DeviceCard.svelte';
+  import { bytes } from '../lib/format.js';
 
   let data = $state(null);
   let err = $state('');
@@ -30,7 +31,9 @@
 
   const sources = $derived((data?.drives || []).filter((d) => d.role === 'source'));
   const dests = $derived((data?.drives || []).filter((d) => d.role === 'destination'));
-  const pending = $derived((data?.devices || []).filter((d) => !['matched', 'destination'].includes(d.state)));
+  const pending = $derived((data?.devices || []).filter((d) => !['matched', 'destination', 'ignored'].includes(d.state)));
+  // Partitions that hold nothing of yours (EFI, recovery): one quiet line, not a card each.
+  const setAside = $derived((data?.devices || []).filter((d) => d.state === 'ignored'));
   const shown = $derived(
     sources.filter((d) => filter === 'all' || (filter === 'connected' ? d.connected : d.attention.length > 0)),
   );
@@ -77,6 +80,13 @@
         {/each}
       </div>
     </section>
+  {/if}
+
+  {#if setAside.length}
+    <p class="tiny muted">
+      Also connected, with nothing to scan:
+      {setAside.map((d) => `${(d.explanation || 'a system partition').split(':')[0]} on ${d.kname}, ${bytes(d.size)}`).join('; ')}.
+    </p>
   {/if}
 
   {#if data}

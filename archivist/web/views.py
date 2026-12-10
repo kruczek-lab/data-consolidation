@@ -366,7 +366,7 @@ def status(conn, cfg) -> dict:
         "next_step": next_step(cards, devs, active, conn),
         "alerts": _alerts(conn, cards, devs, alive),
         "active_jobs": active,
-        "devices": [d for d in devs if d["state"] not in ("matched", "destination")],
+        "devices": [d for d in devs if d["state"] not in ("matched", "destination", "ignored")],
         "activity": events,
     }
 

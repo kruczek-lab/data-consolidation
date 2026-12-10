@@ -69,6 +69,13 @@ class Probe:
             return {"blockdevices": []}
         return json.loads(res.stdout or '{"blockdevices": []}')
 
+    def _is_snap_image(self, kname: str) -> bool:
+        try:
+            backing = (Path(self.sysfs) / "class/block" / kname / "loop/backing_file").read_text().strip()
+        except OSError:
+            return False
+        return backing.startswith(("/var/lib/snapd/", "/snap/")) or backing.endswith(".snap")
+
     def _sys_int(self, kname: str, attr: str) -> int | None:
         try:
             return int((Path(self.sysfs) / "class/block" / kname / attr).read_text().strip())
@@ -83,7 +90,11 @@ class Probe:
                 continue
             if disk.get("type") == "loop":
                 # Only read-only loop devices: a ddrescue image attached with `losetup -r -P`.
+                # Not the system's own images: Ubuntu's snap packages are read-only squashfs
+                # images on loop devices too.
                 if not disk.get("ro") or not disk.get("size"):
+                    continue
+                if _s(disk.get("fstype")).lower() == "squashfs" or self._is_snap_image(kname):
                     continue
             elif disk.get("type") != "disk":
                 continue

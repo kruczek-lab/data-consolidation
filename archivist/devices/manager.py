@@ -63,6 +63,9 @@ class DeviceManager:
         for kname, info in current.items():
             row = rows.get(kname)
             if row and self._same_device(row, info):
+                # A system partition first seen before its type was known: set it aside now.
+                if row["match_state"] == "new" and self._ignore_reason(info, json.loads(row["info"])):
+                    self._ignore(info, json.loads(row["info"]))
                 continue
             if row:
                 self._detached(row)
@@ -75,6 +78,18 @@ class DeviceManager:
                 self._make_destination(row)
             changes["linked"].append(row["kname"])
         return changes
+
+    @staticmethod
+    def _ignore_reason(info: VolumeInfo, stored: dict | None = None) -> str:
+        """Why this partition holds nothing of yours (EFI, recovery, ...), or ''."""
+        parttype = (info.parttype or (stored or {}).get("parttype") or "").lower()
+        return IGNORED_PARTTYPES.get(parttype, "")
+
+    def _ignore(self, info: VolumeInfo, stored: dict | None = None) -> None:
+        if not info.parttype and stored:
+            info.parttype = stored.get("parttype") or ""
+        self._upsert_row(info, "ignored",
+                         extra={"explanation": self._ignore_reason(info) + ": nothing of yours is stored here."})
 
     @staticmethod
     def _same_device(row: dict, info: VolumeInfo) -> bool:
@@ -112,11 +127,12 @@ class DeviceManager:
                 self._mount_destination(info, dest)
                 return True
             return False  # the system disk or an allowlisted disk we don't manage
-        ignored = IGNORED_PARTTYPES.get((info.parttype or "").lower())
-        if ignored:
-            self._upsert_row(info, "ignored", extra={"explanation": ignored + ": nothing of yours is stored here."})
+        if self._ignore_reason(info):
+            self._ignore(info)
             return True
         foreign = [m for m in info.mountpoints if not m.startswith(str(self.cfg.source_root))]
+        if foreign and info.link.get("bus") == "loop":
+            return False  # a disk image the system itself is using, not one attached for Archivist
         if foreign:
             self._upsert_row(info, "error", mount_error=f"Already mounted at {foreign[0]} by something else. "
                              "Unmount it there, then unplug and replug the drive.")
@@ -143,6 +159,9 @@ class DeviceManager:
                             return True
             except HelperError as e:
                 log.info("signature read failed for %s: %s", info.kname, e)
+            if self._ignore_reason(info):      # the partition type is known only now
+                self._ignore(info)
+                return True
         cls = signatures.classify(info.fstype, info.parttype)
         if cls["encryption"]:
             self._upsert_row(info, "encrypted", encryption=cls["encryption"], extra={"explanation": cls["explanation"]})

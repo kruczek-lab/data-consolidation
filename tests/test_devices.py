@@ -212,3 +212,106 @@ def test_allowlist(tmp_path):
     assert disk_allowlisted(v, allow)
     v.disk_size = 1000 * 512
     assert not disk_allowlisted(v, allow)
+
+
+# ── what isn't a drive: the system's own disk images, and system partitions ────
+SNAP_LSBLK = {"blockdevices": [
+    {"name": "loop0", "kname": "loop0", "type": "loop", "size": 1638400, "ro": True, "fstype": "squashfs",
+     "mountpoints": ["/snap/hwctl/123"]},
+    {"name": "loop1", "kname": "loop1", "type": "loop", "size": 73400320, "ro": True,
+     "mountpoints": ["/snap/core24/1643"]},                      # no fstype yet: udev hasn't probed it
+    {"name": "loop2", "kname": "loop2", "type": "loop", "size": 160041885696, "ro": True,
+     "children": [{"name": "loop2p1", "kname": "loop2p1", "type": "part", "fstype": "ntfs", "uuid": "8C7E",
+                   "size": 160000000000}]},                        # a ddrescue image: kept
+]}
+
+
+def test_probe_skips_snap_images(tmp_path):
+    loop1 = tmp_path / "class/block/loop1/loop"
+    loop1.mkdir(parents=True)
+    (loop1 / "backing_file").write_text("/var/lib/snapd/snaps/core24_1643.snap\n")
+    vols = Probe(sysfs=str(tmp_path), lsblk_json=json.dumps(SNAP_LSBLK)).list_volumes()
+    assert [v.kname for v in vols] == ["loop2p1"]
+
+
+class _StubProbe:
+    def __init__(self, vols):
+        self.vols = vols
+
+    def list_volumes(self):
+        return list(self.vols)
+
+    def present(self, kname):
+        return True
+
+
+class _StubHelper:
+    def __init__(self, blkid=None):
+        self.blkid = blkid or {}
+        self.calls = []
+
+    def read_signature(self, dev):
+        self.calls.append(("read_signature", dev))
+        return {"blkid": self.blkid.get(dev, {}), "entropy": 4.0}
+
+    def mount_source(self, dev, fstype, codepage=None):
+        self.calls.append(("mount_source", dev))
+        from archivist.helper.service import HelperError
+        raise HelperError("not in this test")
+
+    def unmount(self, path, lazy=False):
+        self.calls.append(("unmount", path))
+
+
+def _manager(tmp_path, vols, helper):
+    from archivist.config import Config
+    from archivist.db import open_catalog
+    from archivist.devices.manager import DeviceManager
+    cfg = Config(data_dir=tmp_path / "data", etc_dir=tmp_path / "etc", source_root=tmp_path / "src")
+    cfg.ensure_dirs()
+    conn = open_catalog(cfg.db_path)
+    return DeviceManager(cfg, conn, _StubProbe(vols), helper), conn
+
+
+ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+
+
+def _mac_esp(**kw):
+    """The 200 MB EFI partition every Mac-formatted disk has, as lsblk sees it before udev has probed it."""
+    base = dict(kname="sdb1", dev_path="/dev/sdb1", disk_kname="sdb", size=209715200, serial="00000000NAB5WTYN",
+                tran="usb", link={"bus": "usb", "mbps": 5000})
+    base.update(kw)
+    return VolumeInfo(**base)
+
+
+def _states(conn):
+    return {r[0]: r[1] for r in conn.execute("SELECT kname, match_state FROM attached_device")}
+
+
+def test_efi_partition_is_set_aside_when_its_type_is_only_known_later(tmp_path):
+    helper = _StubHelper({"/dev/sdb1": {"TYPE": "vfat", "UUID": "67E3-17ED", "LABEL": "EFI", "PART_ENTRY_TYPE": ESP}})
+    mgr, conn = _manager(tmp_path, [_mac_esp()], helper)
+    mgr.refresh()
+    assert _states(conn) == {"sdb1": "ignored"}
+    assert not [c for c in helper.calls if c[0] == "mount_source"]
+
+
+def test_an_efi_partition_already_offered_as_new_is_set_aside(tmp_path):
+    helper = _StubHelper()
+    mgr, conn = _manager(tmp_path, [], helper)
+    mgr._upsert_row(_mac_esp(fstype="vfat", uuid="67E3-17ED", label="EFI"), "new")   # as an earlier version left it
+    mgr.probe = _StubProbe([_mac_esp(fstype="vfat", uuid="67E3-17ED", label="EFI", parttype=ESP)])
+    mgr.refresh()
+    assert _states(conn) == {"sdb1": "ignored"}
+
+
+def test_disk_images_the_system_uses_are_not_offered(tmp_path):
+    snap = VolumeInfo(kname="loop5", dev_path="/dev/loop5", disk_kname="loop5", fstype="ext4", uuid="u1", size=10 ** 8,
+                      read_only=True, mountpoints=["/mnt/something"], link={"bus": "loop"})
+    usb = _mac_esp(kname="sdc1", dev_path="/dev/sdc1", disk_kname="sdc", fstype="exfat", uuid="u2",
+                   parttype="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", mountpoints=["/media/stick"])
+    helper = _StubHelper()
+    mgr, conn = _manager(tmp_path, [snap, usb], helper)
+    mgr.refresh()
+    # A real drive mounted elsewhere still says so; a system disk image doesn't appear at all.
+    assert _states(conn) == {"sdc1": "error"}
