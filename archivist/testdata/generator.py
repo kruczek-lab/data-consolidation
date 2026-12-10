@@ -563,7 +563,7 @@ def _duplicates_set(b: _Builder, seed: int) -> dict:
         {"members": [["wd2014", "Work"], ["seagate2012", "Work"], ["seagate2012", flat]], "label": "renamed"},
         {"members": [["wd2014", "My Pictures/2009/Christmas 2009"], ["seagate2012", "Backup/Pics/Christmas 2009"]],
          "label": "identical"},
-        {"members": [["wd2014", "My Pictures/Lake 2011"], ["lacie", "Pictures/Lake 2011"]], "label": "near"},
+        {"members": [["wd2014", "My Pictures/Lake 2011"], ["lacie", "Pictures/Lake 2011"]], "label": "contained"},
         {"members": [["wd2014", "My Pictures/Holiday 2010"], ["kingston", "Holiday 2010"]], "label": "near"},
     ]
 

@@ -60,6 +60,7 @@
     if (m.live_photo_id) out.push(['Live Photo', 'The moving part of an iPhone Live Photo']);
     return out;
   });
+  const SURE = { medium: ' (probably)', low: ' (maybe)' };
   const findings = $derived((h?.reasons || []).filter((r) => r.code !== 'OK'));
 </script>
 
@@ -123,7 +124,7 @@
       {#if d.blake3}<p class="tiny muted wrap">Fingerprint (BLAKE3): <span class="mono">{d.blake3}</span></p>{/if}
       <h3>{d.copies.length ? `${d.copies.length} other ${d.copies.length === 1 ? 'copy' : 'copies'}, byte for byte identical` : d.blake3 ? 'No other copies anywhere' : 'Not fingerprinted yet'}</h3>
       {#if d.copies.length && h && h.grade !== 'healthy'}
-        <p class="tiny muted">Identical copies are identical damage. A healthy version of this {h.group === 'photos' ? 'photo' : 'file'} would have different bytes; finding those is the next phase.</p>
+        <p class="tiny muted">Identical copies are identical damage. A healthy version of this {h.group === 'photos' ? 'photo' : 'file'} would have different bytes: any that turned up are listed below under other versions.</p>
       {/if}
       {#each d.copies as c}
         <p class="small"><strong>{c.label}</strong>{c.connected ? ' (connected)' : ''} · <a class="wrap" href="/browse?volume={c.volume_id}&dir={c.dir_id}">{c.path}</a></p>
@@ -133,6 +134,23 @@
         {#each d.possible_copies as c}
           <p class="small"><strong>{c.label}</strong> · <span class="wrap">{c.path}</span></p>
         {/each}
+      {/if}
+      {#if d.unit}
+        <h3>Part of a {d.unit.kind_text}</h3>
+        <p class="small">These files belong together and are always kept together:
+          {#each d.unit.members as u, i}{i ? ', ' : ' '}<span class={u.file_id === d.id ? 'strong' : ''}>{u.name}</span>{/each}.</p>
+      {/if}
+      {#if d.similar?.length}
+        <h3>Other versions of this {h?.group === 'videos' || d.similar[0].kind === 'reencode' ? 'video' : 'picture'}</h3>
+        {#each d.similar as s}
+          <p class="small">
+            {s.text[0].toUpperCase() + s.text.slice(1)}{s.better === 'this' ? '; this one is better' : s.better === 'other' ? '; the other one is better' : ''}{SURE[s.confidence] || ''}.
+            <br /><strong>{s.label}</strong> · <a class="wrap" href="/browse?volume={s.volume_id}&dir={s.dir_id}">{s.path}</a>
+          </p>
+        {/each}
+      {/if}
+      {#if d.library}
+        <p class="note neutral small">Inside a {d.library.kind_text.toLowerCase()}, “{d.library.name}”. It's archived whole, exactly as it is, never split up.</p>
       {/if}
       <p><a href="/browse?volume={d.volume_id}&dir={d.dir_id}">Open its folder</a></p>
     {/if}
@@ -187,6 +205,9 @@
   }
   .facts dd {
     margin: 0;
+  }
+  .strong {
+    font-weight: 700;
   }
   @media (min-width: 761px) {
     .sheet {

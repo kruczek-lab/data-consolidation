@@ -38,6 +38,8 @@
     load(0);
   });
   const files = $derived(b ? [...b.files, ...extra] : []);
+  const DUP = { identical: 'identical', renamed: 'same files, some renamed or moved', near: 'nearly identical',
+    contained: 'one copy has everything the others have' };
 </script>
 
 <main class="page">
@@ -58,6 +60,12 @@
       {count(b.dir.n_files)} files, {bytes(b.dir.n_bytes)} in this folder and below
       {#if b.dir.scan_state === 'trash' || b.dir.scan_state === 'junk'} · not opened: it's a {b.dir.scan_state} folder{/if}
     </p>
+    {#if b.dir.duplicate}
+      <p class="note info small">
+        This folder is also somewhere else ({DUP[b.dir.duplicate.label] || 'a copy'}, {b.dir.duplicate.others === 1 ? '1 other place' : `${b.dir.duplicate.others} other places`}).
+        <a href="/duplicates/folders/{b.dir.duplicate.group_id}">Compare the copies</a>
+      </p>
+    {/if}
 
     {#if b.folders.length}
       <section class="card stack">
@@ -72,6 +80,7 @@
                     {#if f.scan_state === 'trash'}<span class="badge neutral">trash, not opened</span>
                     {:else if f.scan_state === 'junk'}<span class="badge neutral">system clutter, not opened</span>
                     {:else if f.scan_state === 'error'}<span class="badge bad">couldn't be listed</span>{/if}
+                    {#if f.duplicate}<a class="badge info" href="/duplicates/folders/{f.duplicate.group_id}" title="Compare the copies">also elsewhere</a>{/if}
                     {#if f.flag_labels.length && f.scan_state === 'done'}<br /><span class="tiny muted">{f.flag_labels.join(', ')}</span>{/if}
                   </td>
                   <td class="num muted">{f.n_files !== null ? count(f.n_files) : ''}</td>

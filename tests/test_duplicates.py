@@ -45,6 +45,19 @@ def test_runs_by_itself_after_scans(analysed):
     assert "folder" in summary and "photo" in summary
 
 
+def test_waits_for_scans_to_finish(analysed, worker):
+    conn, _, _ = analysed
+    vid = conn.execute("SELECT id FROM volume WHERE role='source' LIMIT 1").fetchone()[0]
+    db.bump_catalog_rev(conn)
+    scan = queue_job(conn, "inventory", vid)
+    worker.schedule()
+    assert not conn.execute("SELECT 1 FROM job WHERE kind='analyze' AND state='queued'").fetchone()
+    # A scan that's paused (or waiting for its drive) doesn't hold it back.
+    conn.execute("UPDATE job SET state='paused' WHERE id=?", (scan,))
+    worker.schedule()
+    assert conn.execute("SELECT 1 FROM job WHERE kind='analyze' AND state='queued'").fetchone()
+
+
 def test_expected_photo_and_video_relations(analysed):
     conn, ds, idx = analysed
     wrong = []
@@ -220,3 +233,40 @@ def test_measures_tell_copies_from_edits_and_other_pictures():
     assert copy["corr"] >= photos.SAME_CORR and copy["edge"] >= photos.SAME_EDGE and copy["tone"] <= photos.TONE_EDIT
     assert warm["corr"] >= photos.SAME_CORR and warm["tone"] > photos.TONE_EDIT
     assert other["corr"] < photos.SAME_CORR or other["edge"] < photos.SAME_EDGE
+
+
+def test_folder_summary_with_any_fingerprint():
+    """A full fingerprint that happens to start with the byte 'p' (1 in 256) is still a full one."""
+    from archivist.analysis.folders import Catalog, Dir, _key
+
+    def tree(prefix: bytes) -> Catalog:
+        cat = Catalog.__new__(Catalog)
+        root = Dir(1, 1, None, "", "", 0, False, children=[2])
+        sub = Dir(2, 1, 1, "Photos", "Photos", 1, False)
+        for i in range(5):
+            key, exact = _key(prefix + bytes([i]) * 31, None)
+            sub.files.append((f"IMG_{i}.JPG", key, 1000, exact))
+        cat.dirs = {1: root, 2: sub}
+        cat.summarise()
+        return cat
+
+    for prefix in (b"p", b"q"):
+        cat = tree(prefix)
+        assert cat.dirs[2].tree is not None and cat.dirs[1].tree is not None, prefix
+    # A partial fingerprint alone never makes an exact summary.
+    cat = Catalog.__new__(Catalog)
+    d = Dir(1, 1, None, "", "", 0, False)
+    key, exact = _key(None, b"x" * 16)
+    d.files.append(("a.jpg", key, 10, exact))
+    cat.dirs = {1: d}
+    cat.summarise()
+    assert cat.dirs[1].tree is None
+
+
+def test_contained_folder_is_described(analysed):
+    conn, _, _ = analysed
+    g = db.fetch_one(conn, "SELECT * FROM dgroup WHERE kind='folder' AND label='contained'")
+    assert g, "the Lake 2011 copies should be a contained group"
+    assert g["explanation"].startswith("Everything in “Lake 2011” on “wd2014”"), g["explanation"]
+    assert "also in “Lake 2011” on “lacie”, which has 5 more files" in g["explanation"], g["explanation"]
+    assert g["confidence"] == "high"

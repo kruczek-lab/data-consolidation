@@ -11,6 +11,8 @@
   import Browse from './pages/Browse.svelte';
   import Settings from './pages/Settings.svelte';
   import Health from './pages/Health.svelte';
+  import Duplicates from './pages/Duplicates.svelte';
+  import FolderCompare from './pages/FolderCompare.svelte';
 
   onMount(checkSession);
 
@@ -27,6 +29,9 @@
     if (m) return { component: Drive, title: 'Drive', props: { id: Number(m[1]) } };
     if (p === '/jobs') return { component: Jobs, title: 'Jobs' };
     if (p === '/health') return { component: Health, title: 'Health' };
+    if (p === '/duplicates') return { component: Duplicates, title: 'Duplicates' };
+    const fc = p.match(/^\/duplicates\/folders\/(\d+)$/);
+    if (fc) return { component: FolderCompare, title: 'Folder copies', props: { id: Number(fc[1]) } };
     if (p === '/search') return { component: Search, title: 'Search' };
     if (p === '/browse') return { component: Browse, title: 'Browse' };
     if (p === '/settings') return { component: Settings, title: 'Settings' };

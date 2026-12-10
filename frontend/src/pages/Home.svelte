@@ -112,7 +112,28 @@
             {#if hg.pending.files}
               <p class="tiny muted">{count(hg.pending.files)} not checked yet: they're checked at their drive's next deep scan.</p>
             {:else if hg.corrupt.files}
-              <p class="tiny muted">Nothing is discarded. Phase 3 looks for healthy versions of damaged photos on your other drives.</p>
+              <p class="tiny muted">Nothing is discarded. Where a healthy version of a damaged photo turns up on another drive, Duplicates shows it.</p>
+            {/if}
+          </section>
+        {/if}
+        {#if s.duplicates && (s.duplicates.status.ever || s.duplicates.status.running)}
+          {@const dp = s.duplicates}
+          <section class="card stack" aria-labelledby="dup-h">
+            <div class="row between">
+              <h2 id="dup-h">Duplicates</h2>
+              <a class="small" href="/duplicates">Open</a>
+            </div>
+            <div class="hrow">
+              <a href="/duplicates" class="hcell"><span class="num big-ish">{count(dp.folders.groups)}</span><span class="tiny muted">{dp.folders.groups === 1 ? 'folder' : 'folders'} in several places</span></a>
+              <a href="/duplicates?tab=photos" class="hcell"><span class="num big-ish">{count(dp.photos.near_photo.groups)}</span><span class="tiny muted">{dp.photos.near_photo.groups === 1 ? 'photo' : 'photos'} in several versions</span></a>
+              <a href="/duplicates?tab=exact" class="hcell"><span class="num big-ish bytes-cell">{bytes(dp.exact.extra_bytes)}</span><span class="tiny muted">in exact copies</span></a>
+            </div>
+            {#if dp.status.running}
+              <p class="tiny muted">Looking for duplicates now…</p>
+            {:else if !dp.status.up_to_date}
+              <p class="tiny muted">Out of date. They're looked for again once the current scans finish.</p>
+            {:else}
+              <p class="tiny muted">Nothing is decided yet. The next phase plans what to keep.</p>
             {/if}
           </section>
         {/if}
@@ -216,6 +237,10 @@
   .big-ish {
     font-size: 22px;
     font-weight: 650;
+  }
+  .bytes-cell {
+    white-space: nowrap;
+    font-size: clamp(16px, 4.6vw, 22px);
   }
   .bad-text {
     color: var(--bad);

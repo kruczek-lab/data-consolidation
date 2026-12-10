@@ -427,6 +427,14 @@ graphics, scans, images inside projects, movies, audiobooks, podcasts and voice
 memos. The plan preview shows exactly which files fall into which category, and
 the rules are adjustable.
 
+**As built (Phase 3).** Units are found per folder: RAW+JPEG, sidecars, Live Photo
+pairs, and an `IMG_E1234` edit with its `IMG_1234` original. Atomic items are found
+by the signatures above and stored with their size and Merkle hash. Two copies with
+the same hash are grouped as an identical library; files inside a library are left
+out of the loose-file duplicate counts. Each file gets one category (photo, camera
+video, music or files). Nothing is reorganized yet. The category only decides how
+Phase 6 will lay the file out.
+
 ### 4.4 Similar photos (perceptual grouping)
 
 - For each Healthy or Suspect image: pHash and dHash (64-bit) computed *after*
@@ -477,6 +485,39 @@ relations.
 comparisons tolerate whole-hour offsets. Implausible camera dates (before 1995,
 or `2000-01-01`) are treated as unknown.
 
+**As built (Phase 3).** Everything works from the preview cache, so looking for
+duplicates never reads a drive. The 256 px thumbnail made while checking is the
+input. A photo without a thumbnail (checks were off, or it couldn't be decoded at
+all) isn't matched. Differences from the plan above:
+
+- *SSIM was replaced.* On real photographs and their variants, SSIM at thumbnail
+  size rated smooth, unrelated scenes as near-identical. Each pair is now compared at
+  64 px on three measures: correlation of the gray image, correlation of its edges
+  (Sobel), and a tone score.
+  - Same-picture variants (quality 40–95, downscales to 25%, small crops) scored a
+    gray correlation of at least 0.97 and an edge correlation of at least 0.89.
+  - Different photographs scored at most 0.62 and 0.30.
+  - Thresholds: "same picture" needs 0.97 and 0.85; "sure" needs 0.985 and 0.9.
+  - A tone score above 0.5 means a color or brightness edit. Copies measured 0.46 or
+    less.
+- *Candidates* come from multi-index hashing with 4 bands of 16 bits. Each band is
+  looked up along with its 16 one-bit neighbours. Two hashes within distance 7
+  differ in at most one bit in some band, so every such pair is found. Also added
+  as candidates: pairs with the same EXIF time, the same camera within 2 s, or the
+  same normalized name.
+- *Different camera times mean different shots*, a burst or merely similar, even
+  when the pixels match closely (a slow pan of a smooth scene).
+- *A damaged copy* is compared on the top quarter of the picture. JPEG damage runs
+  downward from where it starts.
+- *"Better"* is recorded only when it means something: larger dimensions, healthy
+  over damaged, a clearly higher JPEG quality, camera details present, or a file
+  more than 10% larger. Two re-saves differing by a few bytes have no better copy.
+- *Videos*: the same duration (±0.5 s) and poster frames within pHash distance 10
+  make a re-encode, at medium confidence. Comparing frames along the whole video is
+  left for Phase 4, when drops become possible.
+- Relations are stored as edges, and groups are their connected parts. Edit groups
+  rank the version with camera details as the original.
+
 ### 4.5 Duplicate folders
 
 - Every directory gets three summaries, computed bottom-up:
@@ -498,6 +539,46 @@ or `2000-01-01`) are treated as unknown.
   rule". A *keep folders intact* rule then makes later file-level choices
   prefer the copy whose folder is already being kept. That stops a project
   folder from being split across drives.
+
+**As built (Phase 3).**
+- `content_hash` is a 128-bit sum of the contents' fingerprints, plus a count. A
+  parent's sum is the sum of its children's, so nothing needs sorting.
+- MinHash uses 64 permutations, with LSH in 32 bands of 2.
+- *Nearly identical* means:
+  - at least half the files in common (by count);
+  - **and** either 70% of the bytes in common, or 95% of the smaller folder found
+    in the larger with at least 50% of the bytes in common.
+
+  The count condition stops one large file (a disk image) from making two
+  otherwise different folders look alike.
+- *Settling.* When 95% of what two folders share sits in one subfolder, the match
+  moves down to that subfolder. So a drive's root isn't matched to a folder on
+  another drive just because that folder holds a backup of it.
+- *Climbing.* A pair then climbs while the parents still match, and pairs inside a
+  matched pair are dropped. Copies connected through a third copy form one group.
+- *Titles.* A folder that only wraps one other folder is titled by the inner one.
+  Where two groups would get the same title, the parent's name is added
+  ("2009/Photos").
+- *Labels:*
+  - **Identical** (names and contents);
+  - **Renamed** (the same files, named or arranged differently);
+  - **One copy has it all** (one copy holds every file the others have, plus more);
+  - **Nearly identical**.
+- *Folder compare* lists the files that aren't in every copy. Where every file
+  under a folder is in the same copies, that folder shows as one row ("Top 6/, a
+  folder of 19,200 files, only in A").
+- *Bug found while building:* a partial fingerprint was marked by a leading `p`
+  byte. One full BLAKE3 hash in 256 also starts with that byte, which stopped about
+  18% of 50-file folders from being recognized as exact copies. The flag is now
+  explicit, and there is a test for it.
+
+**When it runs.** The duplicate search runs after scans finish, once nothing is
+queued or scanning; paused scans don't hold it back. It uses only the catalog and
+the preview cache, and rebuilds every group each time. On a synthetic catalog of
+307,000 files on four drives, the folder part took 6.6 s and 350 MB. Time and
+memory grow in proportion to the number of files, so about 3 million files should
+take about a minute and 3.5 GB. Comparing photos adds roughly 1 ms per photo for
+fingerprints, plus the candidate pairs.
 
 ### 4.6 Music
 
@@ -1115,8 +1196,8 @@ https://claude.ai/artifact/D5BW38ZgnB5xPYbtqjbB2H
 | 6 | **Jobs** | Queue and history: progress, speed, ETA, limiting factor, pause/resume/cancel, grouped log. |
 | 7 | **Browse and search** | Per-drive folder tree with duplicate shading. Search by name, path or hash. *Where are all copies of this file?* and *Which drives have this folder?* File drawer: all instances, health, metadata, decision. |
 | 8 | **Health** | Grade counts by type. Damaged files with a thumbnail of the damage and *"good copy exists: yes/no"*. |
-| 9 | **Duplicates overview** | The summary banner, then tabs: Exact · Similar photos · Folders · Libraries · Music. Each tab shows counts, space saved and a drill-down to any decision and its explanation, with an override. |
-| 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. |
+| 9 | **Duplicates overview** | The summary banner, then tabs: Exact · Similar photos · Folders · Libraries · Music. Each tab shows counts, space saved and a drill-down to any decision and its explanation, with an override. *As built in Phase 3 (read-only, nothing decided):* tiles for Folders, Similar photos (Same photo · Bursts · Edits · Videos), Exact copies and Libraries; a photo group opens a compare sheet, side by side or one at a time (tap or Space to flip, ← → between groups, swipe on a phone). |
+| 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. *As built in Phase 3:* each copy with what only it has and what it lacks; files not in every copy (whole folders rolled up into one row) with ✓/– per copy; the same files under other names. One-click resolve comes in Phase 4. |
 | 11 | **Review queue** | The fast review screen (wireframes below). |
 | 12 | **Spot-check** | Same UI as the review queue, showing auto-decisions with ✓ correct / ✗ wrong, and per-rule accuracy. |
 | 13 | **Music** | Browse by artist and album as it *will* be. Before→after folder and tag diff, unsorted list, playlists and unmatched entries, summary line. |

@@ -11,6 +11,7 @@ from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
 from archivist.devices import linkspeed, smart
 from archivist.jobs.queue import KINDS
 from archivist.util import fs_name, human_bytes, parse_iso
+from archivist.web import duplicates as dup_views
 from archivist.web import health as health_views
 
 NC = int(NOT_CONTENT)
@@ -55,6 +56,9 @@ def job_view(j: dict) -> dict:
     pct = None
     if total:
         pct = round(100 * (done or 0) / total, 1)
+    elif j["kind"] == "analyze" and prog.get("steps"):
+        part = (prog.get("items_done") or 0) / prog["items_total"] if prog.get("items_total") else 0
+        pct = round(100 * ((prog.get("step") or 1) - 1 + min(part, 1)) / prog["steps"], 1)
     elif j["kind"] == "inventory" and prog.get("dirs_done") is not None:
         d, p = prog.get("dirs_done") or 0, prog.get("dirs_pending") or 0
         pct = round(100 * d / (d + p), 1) if d + p else None
@@ -341,13 +345,26 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
         return {"title": "Plug in your first drive", "text": "Any drive works. It's set read-only and opened read-only; "
                 "nothing on it is ever changed. It will appear here within a few seconds.", "href": "/drives", "action": "Go to Drives"}
     damaged = health_views.counts(conn)["by_grade"]["corrupt"]["files"] if conn is not None else 0
+    rescued = conn.execute(
+        "SELECT count(DISTINCT c.id) FROM content c JOIN relation r ON r.kind='damaged_copy' AND (r.a=c.id OR r.b=c.id) "
+        "WHERE c.health='corrupt' AND c.checked_at IS NOT NULL").fetchone()[0] if conn is not None and damaged else 0
+    dup = dup_views.summary(conn) if conn is not None else None
+    found = dup and (dup["folders"]["groups"] or dup["photos"]["near_photo"]["groups"] or dup["exact"]["groups"])
+    text = ""
     if damaged:
+        text = f"{damaged:,} damaged file{'s were' if damaged != 1 else ' was'} found"
+        text += (f", and a healthy version of {rescued:,} of them turned up on another drive. " if rescued else ". ")
+        text += "Nothing is discarded. "
+    if found:
         return {"title": "Every registered drive is scanned",
-                "text": f"{damaged:,} damaged file{'s were' if damaged != 1 else ' was'} found. Have a look at what's "
-                        "affected; nothing is discarded, and healthy versions are looked for in the next phase.",
+                "text": text + "Have a look at what's stored more than once: folders on several drives and photos in "
+                               "several versions. Nothing is decided yet.",
+                "href": "/duplicates", "action": "See duplicates"}
+    if damaged:
+        return {"title": "Every registered drive is scanned", "text": text + "Have a look at what's affected.",
                 "href": "/health", "action": "See damaged files"}
     return {"title": "Every registered drive is scanned",
-            "text": "Plug in any drive you haven't registered yet. Finding similar photos and folders comes in the next phases.",
+            "text": "Plug in any drive you haven't registered yet. Duplicates are looked for once drives have been scanned.",
             "href": "/search", "action": "Search the catalog"}
 
 
@@ -363,6 +380,7 @@ def status(conn, cfg) -> dict:
         "dev_mode": cfg.fake_devices is not None,
         "totals": totals(conn),
         "health": health_views.counts(conn),
+        "duplicates": dup_views.summary(conn),
         "next_step": next_step(cards, devs, active, conn),
         "alerts": _alerts(conn, cards, devs, alive),
         "active_jobs": active,
@@ -466,6 +484,7 @@ def file_detail(conn, fid: int) -> dict | None:
         "raw_name_differs": f["name_raw"] != f["name"].encode(),
         "copies": copies, "possible_copies": possible,
         "health": health_views.content_health(conn, f["content_id"]) if f["content_id"] else None,
+        **dup_views.file_extras(conn, f["id"], f["content_id"]),
     }
 
 
@@ -483,8 +502,10 @@ def browse(conn, volume_id: int, dir_id: int | None, offset: int = 0, limit: int
         cur = db.fetch_one(conn, "SELECT id, name, parent_id FROM dir WHERE id=?", (cur["parent_id"],)) if cur["parent_id"] else None
     subdirs = db.fetch_all(conn, "SELECT id, name, n_files, n_bytes, flags, scan_state, error FROM dir WHERE parent_id=? ORDER BY name",
                            (d["id"],))
+    groups = dup_views.dir_groups(conn, [s["id"] for s in subdirs] + [d["id"]])
     for s in subdirs:
         s["flag_labels"] = flag_labels(s.pop("flags"))
+        s["duplicate"] = groups.get(s["id"])
     files = db.fetch_all(conn,
         f"SELECT f.id, f.name, f.size, f.mtime_ns, f.kind, f.flags, f.hash_state, f.read_error, {_copies_expr()} AS other_drives, "
         f"{_HEALTH_COLS} FROM file f LEFT JOIN content c ON c.id=f.content_id WHERE f.dir_id=? ORDER BY f.name LIMIT ? OFFSET ?",
@@ -495,6 +516,6 @@ def browse(conn, volume_id: int, dir_id: int | None, offset: int = 0, limit: int
     total_files = conn.execute("SELECT count(*) FROM file WHERE dir_id=?", (d["id"],)).fetchone()[0]
     vol = db.fetch_one(conn, "SELECT id, label FROM volume WHERE id=?", (volume_id,))
     return {"volume": vol, "dir": {"id": d["id"], "name": d["name"] or "/", "path": d["path"], "n_files": d["n_files"],
-                                   "n_bytes": d["n_bytes"], "scan_state": d["scan_state"]},
+                                   "n_bytes": d["n_bytes"], "scan_state": d["scan_state"], "duplicate": groups.get(d["id"])},
             "breadcrumbs": list(reversed(crumbs)), "folders": subdirs, "files": files, "total_files": total_files,
             "offset": offset, "limit": limit}

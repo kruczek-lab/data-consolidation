@@ -52,6 +52,14 @@
       toast(e.message, 'bad');
     }
   }
+  async function analyzeNow() {
+    try {
+      await api.post('/api/analyze');
+      toast('Looking for duplicates…');
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+  }
   async function logout() {
     await api.post('/api/auth/logout');
     await checkSession();
@@ -157,6 +165,21 @@
       </div>
       <p class="tiny muted">When the preview space fills up, large previews of healthy files are removed first. Thumbnails, clips and
         the previews of damaged files are kept.</p>
+    </section>
+
+    <section class="card stack" aria-labelledby="dup-h">
+      <h2 id="dup-h">Finding duplicates</h2>
+      <label class="check">
+        <input type="checkbox" checked={s.auto_analyze} onchange={(e) => save({ auto_analyze: e.currentTarget.checked })} />
+        <span><strong>Look for duplicates after every scan</strong> (recommended). It works from the catalog, so the drives don't
+          need to stay connected. Nothing is decided or copied.</span>
+      </label>
+      <div class="row">
+        <label class="small">Ignore duplicate folders with fewer than
+          <input type="number" min="1" max="100000" value={s.dup_folder_min_files} style="width:90px"
+            onchange={(e) => save({ dup_folder_min_files: Number(e.currentTarget.value) })} /> files</label>
+        <button class="btn small" onclick={analyzeNow}>Look now</button>
+      </div>
     </section>
 
     <section class="card stack" aria-labelledby="ntfy-h">

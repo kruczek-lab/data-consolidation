@@ -30,7 +30,7 @@ from archivist.jobs.queue import queue_job, request as job_request
 from archivist.notify import send_ntfy
 from archivist.util import now_iso
 from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
-from archivist.web import auth, health, views
+from archivist.web import auth, duplicates, health, views
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
@@ -302,6 +302,38 @@ def create_app(cfg: Config) -> FastAPI:
         if not b:
             error(404, "No such folder.")
         return b
+
+    # ── duplicates (Phase 3: what was found; nothing is decided here) ────────────
+    @app.get("/api/duplicates")
+    def dup_summary():
+        return duplicates.summary(conn())
+
+    @app.get("/api/duplicates/exact")
+    def dup_exact(volume_id: int | None = None, offset: int = 0, limit: int = 60):
+        return duplicates.exact(conn(), volume_id, max(0, offset), min(max(1, limit), 200))
+
+    @app.get("/api/duplicates/folders")
+    def dup_folders(volume_id: int | None = None, offset: int = 0, limit: int = 40):
+        return duplicates.folder_groups(conn(), max(0, offset), min(max(1, limit), 200), volume_id)
+
+    @app.get("/api/duplicates/folders/{gid}")
+    def dup_folder(gid: int):
+        g = duplicates.folder_compare(conn(), gid)
+        if not g:
+            error(404, "That folder group no longer exists. The duplicates may have been looked for again.")
+        return g
+
+    @app.get("/api/duplicates/photos")
+    def dup_photos(kind: str = "near_photo", offset: int = 0, limit: int = 30):
+        return duplicates.photo_groups(conn(), kind, max(0, offset), min(max(1, limit), 100))
+
+    @app.get("/api/duplicates/libraries")
+    def dup_libraries():
+        return duplicates.libraries(conn())
+
+    @app.post("/api/analyze")
+    def analyze_now():
+        return {"job_id": queue_job(conn(), "analyze")}
 
     # ── health ──────────────────────────────────────────────────────────────────
     @app.get("/api/health")

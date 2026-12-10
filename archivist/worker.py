@@ -249,7 +249,11 @@ class Worker:
                                      "('queued','running','paused','failed') LIMIT 1").fetchone()
             scanned = self.conn.execute("SELECT 1 FROM volume WHERE role='source' AND scan_state IN "
                                         "('scanned','hashing','inventoried') LIMIT 1").fetchone()
-            if not busy and scanned:
+            # Wait for scans to finish, so it runs once at the end rather than after every batch. Scans paused or
+            # waiting for an unplugged drive don't hold it back.
+            scanning = self.conn.execute("SELECT 1 FROM job WHERE kind IN ('inventory','hash') AND state IN "
+                                         "('queued','running') LIMIT 1").fetchone()
+            if not busy and scanned and not scanning:
                 queue_job(self.conn, "analyze")
 
     def watch_stalls(self) -> None:

@@ -8,11 +8,21 @@ network. Plug in a few drives at a time: each one is set read-only in the kernel
 mounted read-only, health-checked, cataloged and fingerprinted. Then you search, compare
 and (in later phases) build one clean archive.
 
-**Status: Phase 2 of 6.** You can see what's on every drive: health, connection speed,
+**Status: Phase 3 of 6.** You can see what's on every drive: health, connection speed,
 what exists only on that drive, and where every copy of a file lives. Every photo,
 video and song is also decoded while it's hashed (from the same read), and graded
 Healthy, Worth a look or Damaged with a plain reason and a preview showing the damage.
-Nothing is copied yet.
+The Duplicates screen shows:
+
+- folders that are in more than one place;
+- the same photo in several versions (smaller, re-saved, damaged), with the best one
+  marked;
+- bursts and edits, which are always kept;
+- re-encoded videos;
+- exact copies, by wasted space;
+- photo libraries, apps and repositories, which are kept whole.
+
+Nothing is decided or copied yet.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)
@@ -43,6 +53,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | `archivist/helper/` | the small root helper: read-only mounts, SMART, destination allowlist |
 | `archivist/devices/` | probing drives, link speed, SMART verdicts, identity, attach/detach |
 | `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
+| `archivist/analysis/` | duplicates: units and libraries, duplicate folders, similar photos and videos (catalog and preview cache only) |
 | `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |
 | `archivist/web/` | FastAPI app (LAN-only, login, CSRF header) and the prebuilt UI |

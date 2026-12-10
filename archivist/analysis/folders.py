@@ -57,7 +57,7 @@ class Dir:
     depth: int
     atomic: bool
     children: list[int] = field(default_factory=list)
-    files: list[tuple[str, bytes | None, int]] = field(default_factory=list)   # (name, key, size)
+    files: list[tuple[str, bytes | None, int, bool]] = field(default_factory=list)   # (name, key, size, exact)
     tree: bytes | None = None
     content: bytes | None = None
     sum_files: int = 0
@@ -103,14 +103,14 @@ class Catalog:
                 "WHERE v.role='source' AND (f.flags & ?)=0", (NC,)):
             d = self.dirs.get(dir_id)
             if d is not None:
-                key, _ = _key(blake, partial)
-                d.files.append((name, key, size or 0))
+                key, exact = _key(blake, partial)
+                d.files.append((name, key, size or 0, exact))
         self.volumes = {r[0]: r[1] for r in conn.execute("SELECT id, label FROM volume")}
 
     # ── summaries ──────────────────────────────────────────────────────────────
     def summarise(self, progress=None) -> None:
         order = sorted(self.dirs.values(), key=lambda d: -d.depth)
-        keys = [k for d in order for _, k, _ in d.files if k is not None]
+        keys = [k for d in order for _, k, _, _ in d.files if k is not None]
         mh = _minhashes(keys)
         pos = 0
         for n, d in enumerate(order):
@@ -120,9 +120,9 @@ class Catalog:
             dmin = EMPTY_MIN.copy()
             count = len(d.files)
             size = 0
-            for name, key, fsize in d.files:
+            for name, key, fsize, exact in d.files:
                 size += fsize
-                if key is None or key.startswith(b"p"):
+                if not exact:                   # not fully fingerprinted yet: no exact summary
                     complete = False
                 if key is None:
                     continue
@@ -174,7 +174,7 @@ class Catalog:
         stack = [dir_id]
         while stack:
             d = self.dirs[stack.pop()]
-            for _, key, size in d.files:
+            for _, key, size, _ in d.files:
                 if key is not None:
                     out[key] = size
             stack.extend(d.children)
@@ -360,8 +360,16 @@ def find_groups(conn: sqlite3.Connection, cat: Catalog, check=None) -> int:
     conn.execute("DELETE FROM dgroup WHERE kind='folder'")
     now = now_iso()
     made = 0
-    for members in groups.values():
-        dirs = sorted((cat.dirs[i] for i in members), key=lambda d: (-d.sum_bytes, cat.volumes.get(d.volume_id, ""), d.path))
+    ordered = [sorted((cat.dirs[i] for i in members), key=lambda d: (-d.sum_bytes, cat.volumes.get(d.volume_id, ""), d.path))
+               for members in groups.values()]
+    # Titles: the folder's name, or with its parent's when several groups would share it ("2009/Photos").
+    names = [cat.display_name(dirs[0]) for dirs in ordered]
+    clash = {n for n in names if names.count(n) > 1}
+    for i, dirs in enumerate(ordered):
+        lead = dirs[0]
+        if names[i] in clash and lead.path and lead.parent_id in cat.dirs and cat.dirs[lead.parent_id].path:
+            names[i] = f"{cat.dirs[lead.parent_id].name}/{names[i]}"
+    for dirs, name in zip(ordered, names):
         kinds = {tops.get((min(a.id, b.id), max(a.id, b.id))) for a in dirs for b in dirs if a.id < b.id} - {None}
         label = "near" if "near" in kinds else "renamed" if "renamed" in kinds else "identical"
         sets = {d.id: cat.subtree(d.id) for d in dirs}
@@ -383,17 +391,40 @@ def find_groups(conn: sqlite3.Connection, cat: Catalog, check=None) -> int:
                 "only_here": {"files": len(only), "bytes": sum(mine[k] for k in only)},
                 "missing": {"files": len(missing), "bytes": sum(union[k] for k in missing)},
             }
+        # One copy holds everything the others have, plus more: an older or partial copy.
+        holder = None
+        if label == "near":
+            full = [d for d in dirs if not details_by[d.id]["missing"]["files"]]
+            if len(full) == 1 and all(not details_by[d.id]["only_here"]["files"] for d in dirs if d is not full[0]):
+                holder = full[0]
+                label = "contained"
+                dirs = [holder] + [d for d in dirs if d is not holder]
         savings = sum(d.sum_bytes for d in dirs) - union_bytes
         lead = dirs[0]
-        name = cat.display_name(lead)
         drives = {d.volume_id for d in dirs}
         where = (f"on {len(drives)} drives" if len(drives) == len(dirs)
                  else f"in {len(dirs)} places" + (f" on {len(drives)} drives" if len(drives) > 1 else ""))
+
+        def place(d: Dir, title: str | None = None) -> tuple[str, str]:
+            label_ = cat.volumes.get(d.volume_id, "?")
+            return ("on", f"drive “{label_}”") if not d.path else ("in", f"“{title or cat.display_name(d)}” on “{label_}”")
+
         if label == "identical":
             text = f"“{name}” ({human_bytes(lead.sum_bytes)}, {lead.sum_files:,} files) is {where}, identical in every copy."
         elif label == "renamed":
             text = (f"“{name}” ({human_bytes(lead.sum_bytes)}) is {where}: the same files in every copy, "
                     "but some are named or arranged differently.")
+        elif label == "contained":
+            extra = details_by[lead.id]["only_here"]
+            rest = dirs[1:]
+            if len(rest) == 1:
+                prep, what = place(rest[0])
+                subject = f"Everything {prep} {what} ({human_bytes(rest[0].sum_bytes)})"
+            else:
+                subject = f"Everything in the other {len(rest)} copies"
+            prep, what = place(lead, name)
+            text = (f"{subject} is also {prep} {what}, which has {extra['files']:,} more "
+                    f"file{'s' if extra['files'] != 1 else ''} ({human_bytes(extra['bytes'])}).")
         else:
             notes = []
             for d in dirs:
@@ -408,8 +439,8 @@ def find_groups(conn: sqlite3.Connection, cat: Catalog, check=None) -> int:
         gid = conn.execute(
             "INSERT INTO dgroup (kind, key, label, n_members, size_bytes, savings_bytes, confidence, explanation, "
             "details, updated_at) VALUES ('folder',?,?,?,?,?,?,?,?,?)",
-            (key, label, len(dirs), lead.sum_bytes, savings, "high" if label != "near" else "medium", text,
-             json.dumps({"union_files": len(union), "union_bytes": union_bytes}), now)).lastrowid
+            (key, label, len(dirs), lead.sum_bytes, savings, "medium" if label == "near" else "high", text,
+             json.dumps({"name": name, "union_files": len(union), "union_bytes": union_bytes}), now)).lastrowid
         conn.executemany("INSERT INTO dgroup_member (group_id, ref_type, ref_id, role, details) VALUES (?, 'dir', ?, ?, ?)",
                          [(gid, d.id, "largest" if i == 0 else "copy", json.dumps(details_by[d.id]))
                           for i, d in enumerate(dirs)])

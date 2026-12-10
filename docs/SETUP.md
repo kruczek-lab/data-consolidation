@@ -309,7 +309,44 @@ a USB 2 drive. On USB 3 a scan can become limited by decoding; the job card then
 *Limited by: checking*. Memory use is capped: hashing waits rather than piling files
 up in RAM.
 
-## 13. Running the tests on the box
+## 13. Finding duplicates (Phase 3)
+
+After scans finish, Archivist looks for duplicates by itself. It works from the
+catalog and the previews made while checking, so the drives don't need to stay
+connected. Nothing is decided or copied: the **Duplicates** page shows what was found.
+
+| Tab | Shows |
+|---|---|
+| **Folders** | Folders that are in more than one place. A folder is *Identical*, *Same files, renamed or rearranged*, *Nearly identical*, or *One copy has it all* (an older or partial copy). **Compare the copies** lists what each copy has that the others lack; a whole folder that only one copy has shows as one row. |
+| **Similar photos** | *Same photo*: one picture in several files (smaller, saved again at lower quality, or damaged), with the best one marked. *Bursts* and *Edits* are always kept. *Videos*: the same video re-encoded or shrunk for sharing. Tap a group to compare: side by side, or one at a time (tap the picture, or press Space, to flip between versions). |
+| **Exact copies** | The same bytes in more than one place, largest waste first. |
+| **Libraries** | Photo libraries, Lightroom catalogs, apps, code repositories and virtual machines. They're archived whole, as they are. |
+
+**Browse** marks a folder that's also elsewhere (*also elsewhere*), and a file's sheet
+shows its other versions (*the same picture at another size; this one is better*), the
+RAW+JPEG or Live Photo pair it belongs to, and the library it's in.
+
+**Try it on real drives.** Scan two drives you know overlap, say a laptop drive and a
+backup of it:
+
+1. Open **Duplicates → Folders**. Check that "this folder is on both" matches what you
+   know, and open **Compare the copies** for one that is *Nearly identical* or *One
+   copy has it all*: the files listed are the ones that would otherwise be lost.
+2. Open **Similar photos**. Step through the *Same photo* groups with ← → and flip
+   between versions. A group where the photos are actually *different* pictures is
+   the most useful thing to tell me about; so is a resized copy that wasn't found.
+3. Look at **Bursts** and **Edits**: these are kept whatever happens.
+
+**Settings → Finding duplicates**: switch the automatic search off, ignore duplicate
+folders with fewer files, or **Look now**. The search also has a **Look again** button
+on the Duplicates page. On a catalog of 300,000 files the folder part takes seconds;
+photos add about a millisecond each.
+
+**Drives scanned before Phase 2** have no previews yet, so their photos can't be
+compared until the drive is scanned again (*Scan again* on its page). Their folders and
+exact copies are found anyway.
+
+## 14. Running the tests on the box
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -322,7 +359,7 @@ devices. It scans each one through the real read-only stack and checks that ever
 is byte-for-byte unchanged. It also includes a demonstration of an ordinary read-only
 mount writing to a dirty ext4.
 
-## 14. Trying it without real drives
+## 15. Trying it without real drives
 
 ```sh
 .venv/bin/archivist dev --password demo-password
@@ -333,7 +370,7 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
 
-## 15. Uninstalling
+## 16. Uninstalling
 
 ```sh
 sudo systemctl disable --now archivist-web archivist-worker archivist-helper
@@ -347,7 +384,7 @@ sudo rm -rf /opt/archivist
 Your catalog stays in `/var/lib/archivist` and your settings in `/etc/archivist` until
 you delete them. Drives that are plugged in stay read-only until they're unplugged.
 
-## 16. Troubleshooting
+## 17. Troubleshooting
 
 - **A drive doesn't appear.**
   - `journalctl -u archivist-worker -n 50` shows what the worker saw.

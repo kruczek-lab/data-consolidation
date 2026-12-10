@@ -221,3 +221,59 @@ def test_health_page_previews_and_file_health(app, cfg, worker, dataset):
     card = next(x for x in c.get("/api/drives").json()["drives"] if x["label"] == "ext4usb")
     assert card["checks"]["corrupt"] >= 13
     assert c.get("/api/status").json()["health"]["by_grade"]["corrupt"]["files"] >= 13
+
+
+def test_duplicates_api(app, cfg, worker, dataset):
+    from tests.test_scan_e2e import scan_everything
+    scan_everything(worker, dataset)
+    run_until(worker, lambda: jobs_idle(worker.conn) and not worker.threads, timeout=300)
+    c = logged_in(app, cfg)
+    s = c.get("/api/duplicates").json()
+    assert s["status"]["up_to_date"] and not s["status"]["running"]
+    assert s["exact"]["groups"] > 20 and s["folders"]["groups"] >= 4 and s["photos"]["near_photo"]["groups"] >= 8
+    ex = c.get("/api/duplicates/exact", params={"limit": 5}).json()
+    assert ex["items"][0]["copies"] >= 2 and ex["items"][0]["extra_bytes"] >= ex["items"][-1]["extra_bytes"]
+    folders = c.get("/api/duplicates/folders").json()["items"]
+    work = next(g for g in folders if g["label"] == "renamed")
+    assert {m["label"] for m in work["members"]} == {"wd2014", "seagate2012"} and len(work["members"]) == 3
+    cmp = c.get(f"/api/duplicates/folders/{work['id']}").json()
+    assert cmp["same"]["files"] == 24 and cmp["differences_total"] == 0 and cmp["renamed_total"] == 24
+    hol = next(g for g in folders if "Holiday 2010" in g["explanation"])
+    cmp = c.get(f"/api/duplicates/folders/{hol['id']}").json()
+    assert cmp["differences_total"] == 3 and all(None in d["in"] for d in cmp["differences"])
+    photos = c.get("/api/duplicates/photos", params={"kind": "near_photo"}).json()["items"]
+    email = next(g for g in photos if any("for email" in p["path"] for m in g["members"] for p in m["places"]))
+    assert email["confidence"] == "high" and {m["role"] for m in email["members"]} == {"best", "smaller"}
+    assert c.get("/api/duplicates/photos", params={"kind": "burst"}).json()["items"][0]["members"][0]["role"] == "burst"
+    libs = c.get("/api/duplicates/libraries").json()["items"]
+    photo_lib = next(i for i in libs if i["label"] == "lacie" and i["kind"] == "photos_library")
+    assert photo_lib["identical_copies"] and photo_lib["also_outside"]["files"] == 5
+    # The file sheet shows the unit and the other versions.
+    f = c.get("/api/search", params={"q": "IMG_3001.DNG", "type": "files"}).json()["files"][0]
+    d = c.get(f"/api/files/{f['id']}").json()
+    assert d["unit"]["kind"] == "raw_jpeg" and len(d["unit"]["members"]) == 3 and d["category"] == "photo"
+    f = c.get("/api/search", params={"q": "holiday.jpg", "type": "files"}).json()["files"][0]
+    d = c.get(f"/api/files/{f['id']}").json()
+    assert d["similar"][0]["kind"] == "downscaled" and d["similar"][0]["better"] == "other"
+    # Browse marks folders that exist elsewhere; the analyze button queues a run.
+    vid = next(x["id"] for x in c.get("/api/drives").json()["drives"] if x["label"] == "wd2014")
+    root = c.get("/api/browse", params={"volume_id": vid}).json()
+    assert next(x for x in root["folders"] if x["name"] == "Work")["duplicate"]["others"] == 2
+    assert c.post("/api/analyze", headers=H).json()["job_id"]
+    # Home's next step points at the duplicates and says how many damaged files have a healthy version.
+    nxt = c.get("/api/status").json()["next_step"]
+    assert nxt["href"] == "/duplicates" and "a healthy version of" in nxt["text"], nxt
+
+
+def test_folder_compare_rolls_up_whole_folders(app, cfg, worker, dataset):
+    """A folder only one copy has is one row, not a row per file."""
+    from archivist.web.duplicates import _roll_up
+    members = [{"path": "Pictures", "volume_id": 1}, {"path": "Backup/Pictures", "volume_id": 2}]
+    differ = [{"size": 10, "in": [f"Italy/IMG_{i}.JPG", None], "file_id": i, "hex": None, "thumb": False} for i in range(30)]
+    differ += [{"size": 5, "in": [None, "notes.txt"], "file_id": 99, "hex": None, "thumb": False},
+               {"size": 7, "in": ["Mixed/a.jpg", None], "file_id": 100, "hex": None, "thumb": False},
+               {"size": 7, "in": [None, "Mixed/b.jpg"], "file_id": 101, "hex": None, "thumb": False}]
+    rows = _roll_up(worker.conn, members, differ)
+    folder = next(r for r in rows if r.get("folder"))
+    assert folder["folder"] == "Italy" and folder["files"] == 30 and folder["size"] == 300 and folder["in"] == ["Italy", None]
+    assert [r.get("file_id") for r in rows if not r.get("folder")] == [99, 100, 101]
