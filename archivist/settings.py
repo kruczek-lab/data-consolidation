@@ -54,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
         "drive_disconnected": True,
         "drive_errors": True,
         "backup_failed": True,
+        "copying": True,
     },
 }
 
@@ -66,7 +67,10 @@ def get(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
         if key in DEFAULTS:
             return deepcopy(DEFAULTS[key])
         return default
-    return json.loads(row[0])
+    value = json.loads(row[0])
+    if isinstance(value, dict) and isinstance(DEFAULTS.get(key), dict):
+        value = {**deepcopy(DEFAULTS[key]), **value}     # keys added in a later version get their default
+    return value
 
 
 def put(conn: sqlite3.Connection, key: str, value: Any) -> None:
@@ -88,8 +92,9 @@ def all_settings(conn: sqlite3.Connection) -> dict[str, Any]:
 def validate_update(key: str, value: Any) -> Any:
     if key == "dry_run":
         if value is not True:
-            # Copying arrives in Phase 6's next part. Until then dry run cannot be switched off.
-            raise ValueError("Dry run stays on until copying arrives in the next update of Archivist.")
+            # The only way to switch it off is Start copying on the Plan page, which checks the plan is
+            # approved and current, and asks you to confirm.
+            raise ValueError("Dry run is switched off by Start copying on the Plan page, once you've approved a plan.")
         return True
     if key == "hash_mode":
         if value not in ("full", "smart"):

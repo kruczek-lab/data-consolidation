@@ -86,16 +86,28 @@
       <h2 id="safe-h">Safety</h2>
       {#if safety}<span class="badge {tone[safety.overall]}">{safety.overall === 'ok' ? 'All good' : word[safety.overall]}</span>{/if}
     </div>
-    <div class="row between note neutral">
-      <div>
-        <p><strong>Dry run is on.</strong> Nothing is copied anywhere.</p>
-        <p class="small">
-          You can make and approve the copy plan on the <a href="/plan">Plan</a> page now. Copying arrives with the next
-          update; dry run stays on until then, and switching it off will need an approved, up-to-date plan.
-        </p>
-      </div>
-      <span class="badge warn">Locked on</span>
-    </div>
+    {#if s}
+      {#if s.dry_run}
+        <div class="row between note neutral">
+          <div>
+            <p><strong>Dry run is on.</strong> Nothing is copied anywhere.</p>
+            <p class="small">
+              It's switched off in one place only: <strong>Start copying</strong> on the <a href="/plan">Plan</a> page,
+              once you've approved an up-to-date plan.
+            </p>
+          </div>
+          <span class="badge warn">On</span>
+        </div>
+      {:else}
+        <div class="row between note info">
+          <div>
+            <p><strong>Dry run is off.</strong> The approved plan is being copied (see the <a href="/plan">Plan</a> page).</p>
+            <p class="small">Turning it back on pauses copying after the file being copied; nothing half-written counts.</p>
+          </div>
+          <button class="btn" onclick={() => save({ dry_run: true }, 'Dry run is on. Copying is paused.')}>Turn dry run back on</button>
+        </div>
+      {/if}
+    {/if}
     {#if safety}
       {#each safety.checks as c (c.id)}
         <div class="check-row">
@@ -239,7 +251,7 @@
         <span>ntfy topic address</span>
         <input type="url" value={s.ntfy_url} placeholder="https://ntfy.sh/archivist-…" onchange={(e) => save({ ntfy_url: e.currentTarget.value })} />
       </label>
-      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed']] as [k, text]}
+      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed'], ['copying', 'Copying needs you (swap drives, destination full or unplugged), or has finished']] as [k, text]}
         <label class="check">
           <input type="checkbox" checked={s.notify[k]} onchange={(e) => save({ notify: { ...s.notify, [k]: e.currentTarget.checked } })} />
           <span>{text}</span>

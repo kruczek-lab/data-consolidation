@@ -34,8 +34,9 @@ class JobStopped(Exception):
 
 class JobContext:
     def __init__(self, conn: sqlite3.Connection, job: dict, cfg: Config, probe,
-                 notify: Callable[[str, str, str], None] | None = None):
+                 notify: Callable[[str, str, str], None] | None = None, helper=None):
         self.conn = conn
+        self.helper = helper
         self.job = job
         self.job_id = job["id"]
         self.volume_id = job.get("volume_id")

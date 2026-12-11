@@ -22,6 +22,9 @@ class FakeHardware:
     def __init__(self, dataset_root: str | os.PathLike):
         self.root = Path(dataset_root)
         self.devices = {d["kname"]: d for d in json.loads((self.root / "devices.json").read_text())}
+        extra = self.root / "extra_devices.json"
+        if extra.exists():
+            self.devices.update({d["kname"]: d for d in json.loads(extra.read_text())})
         self.state_file = self.root / "state.json"
         if not self.state_file.exists():
             self._save({k: bool(d.get("attached")) for k, d in self.devices.items()})
@@ -45,11 +48,38 @@ class FakeHardware:
     def drive_dir(self, kname: str) -> Path:
         return self.root / "drives" / self.devices[kname]["drive"]
 
+    def add_blank_disk(self, kname: str = "sdz1", label: str = "New archive disk", size: int = 8 * 10 ** 12,
+                       attached: bool = True) -> str:
+        """A new, empty NTFS disk (to become the destination). Kept in extra_devices.json."""
+        d = {"kname": kname, "drive": f"blank-{kname}", "disk_kname": kname.rstrip("0123456789"), "fstype": "ntfs",
+             "uuid": f"BLANK{kname.upper()}0000", "partuuid": f"blank-{kname}-part", "label": label, "size": size,
+             "ptuuid": f"blank-{kname}-pt", "serial": f"BLANK-{kname}", "model": "Blank Disk", "vendor": "Fake",
+             "tran": "usb", "rota": True, "link": {"bus": "usb", "mbps": 5000, "usb_driver": "uas"},
+             "description": "An empty disk: use it as the destination to try copying"}
+        extra = self.root / "extra_devices.json"
+        rows = json.loads(extra.read_text()) if extra.exists() else []
+        rows = [r for r in rows if r["kname"] != kname] + [d]
+        extra.write_text(json.dumps(rows))
+        self.devices[kname] = d
+        self.drive_dir(kname).mkdir(parents=True, exist_ok=True)
+        with _lock:
+            state = self._load()
+            state[kname] = attached
+            self._save(state)
+        return kname
+
+    def is_destination(self, kname: str) -> bool:
+        return self.devices.get(kname, {}).get("drive", "").startswith("blank-")
+
     def _hidden_dir(self, kname: str) -> Path:
         return self.root / "drives" / f".unplugged-{self.devices[kname]['drive']}"
 
     def plug(self, kname: str) -> None:
         with _lock:
+            if self.is_destination(kname):
+                hidden = self.root / ".unplugged-destination"
+                if hidden.exists() and not self.dest_dir.exists():
+                    os.rename(hidden, self.dest_dir)
             hidden = self._hidden_dir(kname)
             if hidden.exists() and not self.drive_dir(kname).exists():
                 os.rename(hidden, self.drive_dir(kname))
@@ -60,6 +90,8 @@ class FakeHardware:
     def unplug(self, kname: str) -> None:
         """Yank the cable: the drive's files disappear immediately."""
         with _lock:
+            if self.is_destination(kname) and self.dest_dir.exists():
+                os.rename(self.dest_dir, self.root / ".unplugged-destination")
             d = self.drive_dir(kname)
             if d.exists():
                 os.rename(d, self._hidden_dir(kname))
@@ -97,9 +129,10 @@ class FakeProbe:
 
 
 class FakeHelper:
-    def __init__(self, hw: FakeHardware):
+    def __init__(self, hw: FakeHardware, allowlist: str | os.PathLike | None = None):
         self.hw = hw
         self.calls: list[tuple] = []
+        self.allowlist = Path(allowlist) if allowlist else None
 
     def _kname(self, dev: str) -> str:
         k = os.path.basename(dev)
@@ -134,8 +167,20 @@ class FakeHelper:
         return {"exit_code": 0, "data": data}
 
     def register_destination(self, dev, label="") -> dict:
+        """Like the real helper: the disk goes on the writable-disks list, so it's known
+        as the destination when it's plugged in again."""
         self.calls.append(("register_destination", dev))
-        return {"registered": True}
+        d = self.hw.devices[self._kname(dev)]
+        if self.allowlist is not None:
+            self.allowlist.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.allowlist, "a") as fh:
+                fh.write(f"ptuuid={d['ptuuid']} size={(d['size'] + 2 * 1048576) // 512} # destination {label}\n")
+        return {"registered": True, "ptuuid": d["ptuuid"]}
+
+    def flush_destination(self, dev) -> None:
+        self.calls.append(("flush_destination", dev))
+        if getattr(self.hw, "dest_flush_error", None):
+            raise HelperError(self.hw.dest_flush_error)
 
     def mount_destination(self, dev, fstype) -> str:
         self.hw.dest_dir.mkdir(exist_ok=True)

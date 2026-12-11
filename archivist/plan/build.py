@@ -87,9 +87,23 @@ def basis(conn: sqlite3.Connection) -> dict:
     meta = dict(conn.execute("SELECT key, value FROM meta WHERE key IN "
                              "('catalog_rev', 'analyzed_rev', 'resolved_rev', 'decisions_rev')").fetchall())
     lab = json.dumps(labels(conn), sort_keys=True)
+    arch = conn.execute("SELECT count(*), coalesce(max(id), 0) FROM archive_file").fetchone()
     return {"rules": RULES, "catalog": str(meta.get("catalog_rev", "0")), "analyzed": meta.get("analyzed_rev"),
             "decisions": meta.get("decisions_rev"), "music": music_layout.state_key(conn),
-            "settings": plan_settings(conn), "labels": hashlib.sha1(lab.encode()).hexdigest()[:12]}
+            "settings": plan_settings(conn), "labels": hashlib.sha1(lab.encode()).hexdigest()[:12],
+            "archive": f"{arch[0]}:{arch[1]}"}
+
+
+def is_stale(stored: dict, current: dict, *, approved: bool = False) -> bool:
+    """Was the plan built from something that has changed since?
+
+    What's already in the archive counts only for a plan still to be approved (it decides
+    which files stay where they are): copying an approved plan doesn't make it stale.
+    """
+    if approved:
+        stored = {k: v for k, v in stored.items() if k != "archive"}
+        current = {k: v for k, v in current.items() if k != "archive"}
+    return stored != current
 
 
 def ready(conn: sqlite3.Connection) -> str | None:
@@ -367,14 +381,17 @@ class Builder:
     def _name(self, photo_entries: list[P.Entry]) -> None:
         dest = destination(self.conn)
         ledger: dict[int, list[str]] = defaultdict(list)
+        by_file: dict[int, str] = {}        # files copied before they were fully hashed: by the file they came from
         every: list[str] = []
         if dest:
-            for cid, path in self.conn.execute(
-                    "SELECT content_id, dest_path FROM archive_file WHERE volume_id=? AND state='ok' ORDER BY id",
-                    (dest["id"],)):
+            for cid, path, src, kind in self.conn.execute(
+                    "SELECT content_id, dest_path, source_file_id, kind FROM archive_file WHERE volume_id=? "
+                    "AND state='ok' ORDER BY id", (dest["id"],)):
                 every.append(path)
                 if cid is not None:
                     ledger[cid].append(path)
+                elif kind == "copy" and src is not None and not path.startswith("_Quarantine/"):
+                    by_file.setdefault(src, path)
         claimed: set[str] = set()
 
         def pin(c: Cand, path: str) -> None:
@@ -392,6 +409,9 @@ class Builder:
                 if hit:
                     pin(c, hit)
         # ...and anything archived once already stays where it is.
+        for c in self.cands:
+            if c.content_id is None and c.file_id in by_file and by_file[c.file_id] not in claimed:
+                pin(c, by_file[c.file_id])
         for c in self.cands:
             if c.single and not c.pinned and c.content_id is not None:
                 same = [p for p in free(c.content_id) if p.split("/", 1)[0] == TOP[c.section]]

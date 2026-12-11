@@ -2,7 +2,7 @@
 
 export const route = $state({ path: location.pathname, search: location.search });
 export const session = $state({ checked: false, loggedIn: false, passwordSet: true, version: '' });
-export const live = $state({ jobs: [], devicesRev: '', eventsRev: '', workerAlive: true, connected: false });
+export const live = $state({ jobs: [], devicesRev: '', eventsRev: '', workerAlive: true, dryRun: true, connected: false });
 export const toasts = $state({ items: [] });
 // Suggestions waiting on the Review page (shown as a count on its tab).
 export const reviewInfo = $state({ suggestions: 0 });
@@ -109,6 +109,7 @@ export function startLive() {
     live.devicesRev = JSON.stringify(d.devices);
     live.eventsRev = JSON.stringify(d.events);
     live.workerAlive = d.worker_alive;
+    live.dryRun = d.dry_run !== false;
     live.connected = true;
   };
   es.onerror = () => {

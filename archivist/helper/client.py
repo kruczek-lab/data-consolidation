@@ -17,6 +17,7 @@ class Helper(Protocol):
     def smart(self, dev: str, dtype: str | None = None) -> dict: ...
     def register_destination(self, dev: str, label: str = "") -> dict: ...
     def mount_destination(self, dev: str, fstype: str) -> str: ...
+    def flush_destination(self, dev: str) -> None: ...
 
 
 class HelperClient:
@@ -68,3 +69,6 @@ class HelperClient:
 
     def mount_destination(self, dev, fstype) -> str:
         return self.call("mount_destination", dev=dev, fstype=fstype)["mount_path"]
+
+    def flush_destination(self, dev) -> None:
+        self.call("flush_destination", dev=dev)

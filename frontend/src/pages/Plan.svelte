@@ -49,12 +49,17 @@
   let q = $state('');
   let found = $state(null);
   let searchTimer;
+  let problems = $state(null);
 
   const plan = $derived(o?.plan);
   const pid = $derived(plan?.id);
   const s = $derived(plan?.summary);
   const path = $derived(new URLSearchParams(route.search).get('path') || '');
   const compared = $derived(!!(plan?.changes && o?.approved));
+  const c = $derived(o?.copy);
+  // The running copy job's progress comes live; the rest is reloaded when a job starts or ends.
+  const running = $derived(live.jobs.find((j) => (j.kind === 'copy' || j.kind === 'finish') && j.state === 'running'));
+  const doneFiles = $derived(c ? c.done_files : 0);
 
   async function load() {
     try {
@@ -105,6 +110,19 @@
       if (now !== lastJobs) load();
       lastJobs = now;
     });
+  });
+  // While copying runs, the totals are fetched every few seconds.
+  $effect(() => {
+    if (!c?.running) return;
+    const t = setInterval(async () => {
+      try {
+        const st = await api.get('/api/copy');
+        if (o) o = { ...o, copy: st };
+      } catch {
+        /* the next tick tries again */
+      }
+    }, 4000);
+    return () => clearInterval(t);
   });
   $effect(() => {
     const id = pid;
@@ -159,7 +177,7 @@
     const text =
       `Approve this plan? ${count(s.files)} files (${bytes(s.bytes)}) in the archive, ` +
       `${count(s.new_files)} of them to copy (${bytes(s.new_bytes)}).\n\n` +
-      'Approving copies nothing by itself: copying also needs dry run switched off.';
+      'Approving copies nothing by itself: you start copying afterwards.';
     if (!confirm(text)) return;
     busy = true;
     try {
@@ -170,6 +188,37 @@
       load();
     } finally {
       busy = false;
+    }
+  }
+  async function startCopying() {
+    const dest = o.destination?.label || 'the destination';
+    const text =
+      `Start copying? This switches dry run off.\n\n` +
+      `${count(c.left_files)} files (${bytes(c.left_bytes)}) will be copied onto “${dest}”, drive by drive. ` +
+      'Each copy is read back from the destination and checked before it counts. ' +
+      'Your source drives are only read, never written to.\n\nYou can pause at any time.';
+    if (!confirm(text)) return;
+    await copyCall('start', 'Copying started. Dry run is off.');
+  }
+  async function copyCall(what, done) {
+    busy = true;
+    try {
+      const st = await api.post(`/api/copy/${what}`);
+      o = { ...o, copy: st, dry_run: st.dry_run };
+      toast(done, 'good');
+    } catch (e) {
+      toast(e.message, 'bad');
+    } finally {
+      busy = false;
+      load();
+    }
+  }
+  async function loadProblems(offset = 0) {
+    try {
+      const r = await api.get(`/api/copy/problems?offset=${offset}`);
+      problems = offset && problems ? { ...r, items: [...problems.items, ...r.items] } : r;
+    } catch (e) {
+      toast(e.message, 'bad');
     }
   }
   async function setLayout(v) {
@@ -201,7 +250,7 @@
     <h1>Plan</h1>
     <p class="muted small">
       Where every file goes in the archive, and what's left out and why. Nothing is copied until you approve a plan and
-      switch dry run off. The plan follows your decisions: it's made again by itself when scans or decisions change.
+      press Start copying. The plan follows your decisions: it's made again by itself when scans or decisions change.
     </p>
   </div>
   {#if err}<p class="note bad">{err}</p>{/if}
@@ -249,12 +298,6 @@
         <a class="small" href="/api/plan/{plan.id}/plan.csv" download>Download every file (CSV)</a>
       </div>
       {#if plan.state === 'ready' && plan.why_not}<p class="note warn small">{plan.why_not}</p>{/if}
-      {#if plan.state === 'approved'}
-        <p class="note info small">
-          {#if o.dry_run}Dry run is on: nothing has been copied. Copying arrives with the next update of Archivist; it will
-            copy exactly this plan, and only once you switch dry run off.{:else}Dry run is off.{/if}
-        </p>
-      {/if}
       {#if compared}
         <p class="small">
           Compared with the plan you approved {datetime(o.approved.approved_at)}:
@@ -276,7 +319,9 @@
       {/if}
     </section>
 
-    {#if tab === 'browse' && !path && plan.preflight.length}
+    {#if c && tab === 'browse' && !path}{@render copyCard()}{/if}
+
+    {#if tab === 'browse' && !path && plan.preflight.length && !c?.started}
       <section class="card stack" style="gap:10px">
         <h2>Before copying</h2>
         <ul class="checks">
@@ -466,6 +511,142 @@
   {/if}
 </main>
 
+{#snippet copyCard()}
+  {@const prog = running?.progress || {}}
+  {@const pct = c.files ? Math.min(100, (100 * doneFiles) / c.files) : 0}
+  <section class="card stack copy" class:attention={c.paused || c.waiting_for_destination}>
+    <div class="row between">
+      <h2>{c.finished ? 'The archive is complete' : c.started ? 'Copying' : 'Copy and check'}</h2>
+      {#if c.finished}<span class="badge good">Done {datetime(c.finished_at)}</span>
+      {:else if c.running}<span class="badge info">Running</span>
+      {:else if c.paused}<span class="badge warn">Paused</span>
+      {:else if c.started}<span class="badge neutral">Waiting</span>
+      {/if}
+    </div>
+    {#if o.approved}<p class="tiny muted">For the plan approved {datetime(o.approved.approved_at)}.</p>{/if}
+
+    {#if !c.started}
+      <p class="small">
+        Copies <strong class="num">{count(c.left_files)}</strong> files ({bytes(c.left_bytes)}) onto
+        <strong>{o.destination?.label || 'the destination'}</strong>, one drive at a time. Every copy is read back from the
+        destination and checked against its hash before it counts; your drives are only read. Dry run is
+        {o.dry_run ? 'on: starting switches it off.' : 'off.'}
+      </p>
+      {#if c.why_not}<p class="note warn small">{c.why_not}</p>{/if}
+      <div class="row">
+        <button class="btn primary" disabled={busy || !c.can_start} onclick={startCopying}>Start copying</button>
+      </div>
+    {:else}
+      <div class="stack" style="gap:4px">
+        <div class="bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
+          aria-label="Files copied"><span style="width:{pct}%"></span></div>
+        <p class="small num">
+          {count(doneFiles)} of {count(c.files)} files · {bytes(c.done_bytes)} of {bytes(c.bytes)}
+          {#if c.already}<span class="muted"> (including {count(c.already)} already in the archive)</span>{/if}
+        </p>
+        {#if c.failed_files || c.quarantined_files}
+          <p class="small">
+            {#if c.quarantined_files}<span class="badge bad">{plural(c.quarantined_files, 'file')} to quarantine</span>{/if}
+            {#if c.failed_files}<span class="badge warn">{plural(c.failed_files, 'file')} couldn't be copied</span>{/if}
+          </p>
+        {/if}
+      </div>
+
+      {#if running}
+        <p class="small">
+          {#if running.kind === 'finish'}
+            Writing the archive's README, manifest and report…
+          {:else}
+            From <strong>{running.label}</strong>: {count(prog.files_done || 0)} of {count(prog.files_total || 0)} files
+            {#if prog.mbps}<span class="muted num"> · {prog.mbps} MB/s</span>{/if}
+            {#if prog.current}<span class="tiny muted wrap block">{prog.current}</span>{/if}
+          {/if}
+        </p>
+      {/if}
+
+      {#if c.waiting_for_destination}
+        <p class="note warn small">
+          Plug the destination <strong>{o.destination?.label}</strong> back in. Copying goes on by itself; nothing
+          half-written counts as copied.
+        </p>
+      {:else if c.paused && o.dry_run}
+        <p class="note warn small">Dry run is back on, so copying is paused. Press Start copying to go on where it stopped.</p>
+      {:else if c.paused && c.paused_text}
+        <p class="note warn small">{c.paused_text}</p>
+      {:else if c.paused}
+        <p class="note info small">Paused. Resume whenever you like: copying goes on where it stopped.</p>
+      {/if}
+
+      {#if !c.finished && c.drives.length}
+        <div class="stack" style="gap:6px">
+          <h3 class="small">Drives still needed, in this order</h3>
+          <ol class="drives">
+            {#each c.drives as d, i (d.volume_id)}
+              <li class:next={i === 0 && !d.connected && !c.running}>
+                <span class="grow wrap"><strong>{d.label}</strong>
+                  <span class="tiny muted num">{plural(d.files, 'file')} · {bytes(d.bytes)}</span>
+                  {#if d.health === 'at_risk' || d.health === 'caution'}<span class="tiny muted">· left for last: its health is doubtful</span>{/if}
+                </span>
+                {#if d.connected}<span class="badge good">Connected</span>
+                {:else if i === 0 && !c.running}<span class="badge warn">Connect it now</span>
+                {:else}<span class="badge neutral">Not connected</span>{/if}
+              </li>
+            {/each}
+          </ol>
+          <p class="tiny muted">
+            You can plug drives in and out as you go: each drive's copying starts by itself when it's connected, and
+            you get a notification when it's time to swap.
+          </p>
+        </div>
+      {/if}
+
+      {#if c.finished}
+        <p class="small">
+          The archive's own files are on the destination: <code>README.txt</code>, and in <code>_Archivist</code> the
+          report, the manifest of every file with its BLAKE3 hash, and a list of every file on every drive and what became
+          of it. You can unplug every drive.
+        </p>
+      {/if}
+
+      <div class="row">
+        {#if c.running || (!c.paused && !c.finished && c.jobs)}
+          <button class="btn" disabled={busy} onclick={() => copyCall('pause', 'Pausing: the file being copied finishes first.')}>Pause</button>
+        {:else if c.paused && o.dry_run}
+          <button class="btn primary" disabled={busy || !c.can_start} onclick={startCopying}>Start copying</button>
+        {:else if c.paused}
+          <button class="btn primary" disabled={busy} onclick={() => copyCall('resume', 'Copying goes on.')}>Resume</button>
+        {/if}
+      </div>
+
+      {#if c.failed_files || c.quarantined_files}
+        <details ontoggle={(e) => e.currentTarget.open && !problems && loadProblems()}>
+          <summary class="small">Files that need a look ({count(c.failed_files + c.quarantined_files)})</summary>
+          {#if problems}
+            <ul class="files">
+              {#each problems.items as it (it.id)}
+                <li class="file">
+                  <span class="grow">
+                    <span class="line"><strong class="wrap">{it.path}</strong><span class="tiny muted num nowrap">{bytes(it.size)}</span></span>
+                    <span class="tiny muted wrap">From {it.from_drive} · {it.from_path}</span>
+                    <span class="tiny wrap">{it.error}</span>
+                    <span class="row" style="gap:4px">
+                      {#if it.state === 'quarantined'}<span class="badge bad">In _Quarantine</span>
+                      {:else}<span class="badge warn">Not copied</span>{/if}
+                    </span>
+                  </span>
+                </li>
+              {/each}
+            </ul>
+            {#if problems.items.length < problems.total}
+              <button class="btn small" onclick={() => loadProblems(problems.items.length)}>Show more</button>
+            {/if}
+          {:else}<p class="tiny muted">Loading…</p>{/if}
+        </details>
+      {/if}
+    {/if}
+  </section>
+{/snippet}
+
 {#snippet fileRow(it, showPath)}
   <li class="file">
     {#if it.thumb}<Thumb hex={it.hex} has={it.thumb} size={44} />{/if}
@@ -490,6 +671,49 @@
 {/snippet}
 
 <style>
+  .copy .bar {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+  .copy .bar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.4s;
+  }
+  .between {
+    justify-content: space-between;
+    align-items: center;
+  }
+  .block {
+    display: block;
+  }
+  .drives {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .drives li {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    padding: 8px 0;
+  }
+  .drives li + li {
+    border-top: 1px solid var(--border);
+  }
+  .drives li.next strong {
+    color: var(--warn);
+  }
+  .drives .grow {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
   .hero .big {
     font-size: 20px;
   }

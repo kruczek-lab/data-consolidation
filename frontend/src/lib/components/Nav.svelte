@@ -70,9 +70,15 @@
     {#if !live.workerAlive}
       <span class="badge bad">Worker stopped</span>
     {/if}
-    <span class="badge warn" title="Nothing is copied until you approve a plan and switch dry run off.">
-      <span class="dot" aria-hidden="true"></span> <span>Dry run<span class="long">: nothing is copied</span></span>
-    </span>
+    {#if live.dryRun}
+      <span class="badge warn" title="Nothing is copied until you approve a plan and press Start copying on the Plan page.">
+        <span class="dot" aria-hidden="true"></span> <span>Dry run<span class="long">: nothing is copied</span></span>
+      </span>
+    {:else}
+      <a class="badge info" href="/plan" title="Dry run is off: the approved plan is being copied. Turn dry run back on in Settings.">
+        <span class="dot" aria-hidden="true"></span> <span>Copying<span class="long">: dry run is off</span></span>
+      </a>
+    {/if}
   </div>
 </header>
 
@@ -134,6 +140,9 @@
     background: var(--accent-bg);
     color: var(--accent-ink);
     font-weight: 650;
+  }
+  .pills a.badge {
+    text-decoration: none;
   }
   .pills {
     display: flex;

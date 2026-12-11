@@ -35,6 +35,15 @@ PAUSE_LABELS = {
     "restart": "Resuming after a restart.",
     "shutdown": "Paused while the service was stopping. It resumes on its own.",
 }
+COPY_PAUSE_LABELS = {
+    "drive_disconnected": "The drive was unplugged. Plug it back in and copying goes on where it left off.",
+    "destination": "Waiting for the destination drive. Plug it in and copying goes on by itself.",
+    "destination_full": "The destination is full. Make room or use a larger disk, then press Resume on the Plan page.",
+    "destination_errors": "Copies didn't read back right, or the destination gave errors. Check the disk, then resume.",
+    "dry_run": "Dry run is on. Start copying again from the Plan page.",
+    "io_errors": "Paused because the drive returned several read errors in a row. Resuming takes what it can't read "
+                 "from another drive.",
+}
 SCAN_LABELS = {"never": "Not scanned yet", "inventory": "Inventory in progress", "inventoried": "Inventory only",
                "hashing": "Deep scan in progress", "scanned": "Deep-scanned"}
 
@@ -66,7 +75,8 @@ def job_view(j: dict) -> dict:
         pct = round(100 * d / (d + p), 1) if d + p else None
     explain = ""
     if j["state"] in ("paused", "waiting_for_drive"):
-        explain = PAUSE_LABELS.get(j.get("pause_reason") or "", "")
+        reason = j.get("pause_reason") or ""
+        explain = (COPY_PAUSE_LABELS.get(reason) if j["kind"] in ("copy", "finish") else None) or PAUSE_LABELS.get(reason, "")
         if j["state"] == "waiting_for_drive" and not explain:
             explain = "Plug the drive in to start."
     return {
@@ -345,11 +355,16 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
     for c in sources:
         j = c["job"]
         if j and j["state"] == "paused" and j["pause_reason"] == "io_errors":
+            if j["kind"] in ("copy", "finish"):
+                return {"title": f"“{c['label']}” is returning read errors",
+                        "text": "Copying from it is paused. Resuming tries file by file, and takes what it can't read "
+                                "from another drive that has it.", "href": "/plan", "action": "Open the plan"}
             return {"title": f"“{c['label']}” is returning read errors",
                     "text": "Its scan is paused. Imaging the drive with ddrescue first is the safest way to get everything off it.",
                     "href": f"/drives/{c['id']}", "action": "Open drive"}
     running = [j for j in active if j["state"] == "running"]
-    waiting = [c for c in sources if c["job"] and c["job"]["state"] == "waiting_for_drive"]
+    waiting = [c for c in sources if c["job"] and c["job"]["state"] == "waiting_for_drive"
+               and c["job"]["kind"] not in ("copy", "finish")]     # copying says which drive it wants next
     if waiting and not running:
         c = waiting[0]
         return {"title": f"Plug “{c['label']}” back in",
@@ -447,10 +462,42 @@ def _plan_step(conn, text: str) -> dict | None:
                 "text": text + f"It puts {size} in the archive. Browse it, check what's left out, then approve it. "
                                "Approving copies nothing by itself.",
                 "href": "/plan", "action": "Open the plan"}
-    return {"title": "The plan is approved",
-            "text": f"{size} in the archive. Dry run is on, so nothing has been copied. Copying arrives with the next "
-                    "update of Archivist.",
-            "href": "/plan", "action": "Open the plan"}
+    return _copy_step(conn, size)
+
+
+def _copy_step(conn, size: str) -> dict:
+    """Once a plan is approved: starting copying, and following it."""
+    from archivist.copy import control as copy_control
+    st = copy_control.status(conn)
+    go = {"href": "/plan", "action": "Open the plan"}
+    if not st["started"]:
+        if st["why_not"] and not st["running"]:
+            return {"title": "The plan is approved", "text": f"{size} in the archive. {st['why_not']}", **go}
+        return {"title": "Start copying",
+                "text": f"The plan is approved: {size} in the archive. Dry run is on, so nothing has been copied yet. "
+                        "Start copying on the Plan page: every file is read back from the destination and checked "
+                        "before it counts, and your drives are only read.", **go}
+    done = f"{st['done_files']:,} of {st['files']:,} files ({human_bytes(st['done_bytes'])} of {human_bytes(st['bytes'])})"
+    if st["finished"]:
+        text = f"All {st['done_files']:,} files ({human_bytes(st['done_bytes'])}) are in the archive, each read back and checked."
+        if st["quarantined_files"]:
+            text += f" {st['quarantined_files']:,} damaged on every drive went to _Quarantine."
+        if st["failed_files"]:
+            text += f" {st['failed_files']:,} couldn't be copied: the Plan page lists them."
+        return {"title": "The archive is complete", "text": text + " You can unplug every drive.", **go}
+    if st["waiting_for_destination"]:
+        return {"title": "Plug the destination back in",
+                "text": f"Copying is waiting for the destination drive; it goes on by itself once it's back. {done} so far.",
+                **go}
+    if st["paused"]:
+        why = st["paused_text"] or "Copying is paused."
+        return {"title": "Copying is paused", "text": f"{why} {done} so far.", **go}
+    drives = st["drives"]
+    if not st["running"] and drives and not drives[0]["connected"]:
+        more = f" {len(drives)} drives still needed." if len(drives) > 1 else ""
+        return {"title": f"Connect “{drives[0]['label']}”",
+                "text": f"Copying goes on by itself once it's plugged in.{more} {done} copied so far.", **go}
+    return {"title": "Copying", "text": f"{done} copied and checked.", **go}
 
 
 def status(conn, cfg) -> dict:

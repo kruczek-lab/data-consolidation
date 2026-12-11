@@ -92,6 +92,10 @@ def cmd_dev(args) -> int:
             generate_music(fake, seed=args.seed)
         else:
             generate(fake, seed=args.seed, scale=args.scale)
+    from archivist.devices.fake import FakeHardware
+    hw = FakeHardware(fake)
+    if not any(hw.is_destination(k) for k in hw.devices):
+        hw.add_blank_disk(attached=False)     # unplugged at first: plug it in on the Drives page to copy onto it
     cfg = load_config(getattr(args, "config", None))
     cfg.data_dir = data
     cfg.fake_devices = fake

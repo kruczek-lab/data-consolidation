@@ -68,7 +68,7 @@ class HelperService:
 
     # ── request dispatch ────────────────────────────────────────────────────────
     COMMANDS = ("status", "setro", "read_signature", "mount_source", "unmount", "smart",
-                "register_destination", "mount_destination", "allowlist")
+                "register_destination", "mount_destination", "flush_destination", "allowlist")
 
     def handle(self, request: dict) -> dict:
         cmd = request.get("cmd")
@@ -323,6 +323,18 @@ class HelperService:
         if fstype in ("ext4", "xfs", "btrfs"):
             os.chown(target, self.uid, self.gid)
         return {"mount_path": target, "already": False}
+
+    def cmd_flush_destination(self, dev: str) -> dict:
+        """Write out and forget the destination's cached blocks, so copies are read back from
+        the disk itself when they're verified (ntfs-3g reads through the device's cache)."""
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        if not self.allowlisted(self.disk_of(self.kname(dev))):
+            raise HelperError("this disk isn't registered as a destination")
+        res = self.run(["blockdev", "--flushbufs", dev])
+        if res.returncode != 0:
+            raise HelperError(f"flushing the destination's cache failed: {(res.stderr or res.stdout).strip()}")
+        return {"flushed": True}
 
     def cmd_allowlist(self) -> dict:
         return {"lines": [ln for ln in self._allowlist_lines() if ln.strip() and not ln.startswith("#")]}

@@ -32,6 +32,7 @@ from archivist.util import now_iso
 from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
 from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
 from archivist.web import auth, duplicates, health, music, plan as plan_views, review, views
+from archivist.copy import control as copy_control
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
@@ -430,6 +431,39 @@ def create_app(cfg: Config) -> FastAPI:
         page = _plan_call(plan_views.export_html, conn(), pid)
         return HTMLResponse(page, headers={"Content-Disposition": f'inline; filename="archivist-plan-{pid}.html"'})
 
+    # ── copying (Phase 6) ────────────────────────────────────────────────────────
+    def _copy_call(fn, *args, **kw):
+        try:
+            return fn(*args, **kw)
+        except copy_control.CopyError as e:
+            error(409, str(e))
+
+    @app.get("/api/copy")
+    def copy_status():
+        return copy_control.status(conn())
+
+    @app.post("/api/copy/start")
+    def copy_start():
+        _copy_call(copy_control.start, conn())
+        return copy_control.status(conn())
+
+    @app.post("/api/copy/pause")
+    def copy_pause():
+        copy_control.pause(conn())
+        return copy_control.status(conn())
+
+    @app.post("/api/copy/resume")
+    def copy_resume():
+        _copy_call(copy_control.resume, conn())
+        return copy_control.status(conn())
+
+    @app.get("/api/copy/problems")
+    def copy_problems(offset: int = 0):
+        st = copy_control.status(conn())
+        if not st.get("plan_id"):
+            return {"total": 0, "items": [], "offset": 0}
+        return copy_control.problems(conn(), st["plan_id"], max(0, offset))
+
     # ── review (Phase 4: decisions) ─────────────────────────────────────────────
     def _choice_error(e: Exception):
         error(409 if isinstance(e, choices.ChoiceError) else 400, str(e))
@@ -595,6 +629,8 @@ def create_app(cfg: Config) -> FastAPI:
         with db.tx(c):
             for key, value in clean.items():
                 settings.put(c, key, value)
+            if clean.get("dry_run") is True:
+                copy_control.pause(c)          # dry run back on: copying stops at the next file
         return get_settings()
 
     @app.get("/api/safety")
@@ -651,7 +687,8 @@ def create_app(cfg: Config) -> FastAPI:
                     dev_rev = c.execute("SELECT count(*), coalesce(max(updated_at), '') FROM attached_device").fetchone()
                     ev = c.execute("SELECT coalesce(max(id), 0), coalesce(max(last_ts), '') FROM event").fetchone()
                     alive, _ = views.worker_alive(c)
-                    payload = {"jobs": jobs_now, "devices": list(dev_rev), "events": list(ev), "worker_alive": alive}
+                    payload = {"jobs": jobs_now, "devices": list(dev_rev), "events": list(ev), "worker_alive": alive,
+                               "dry_run": bool(settings.get(c, "dry_run"))}
                     if payload != last:
                         yield f"data: {json.dumps(payload)}\n\n"
                         last = payload

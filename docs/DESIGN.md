@@ -975,6 +975,71 @@ Archive/
   filesystem's checksums and scrubs (btrfs/ZFS) cover the rest. The app
   re-verifies again later, after the NAS cache has turned over.
 
+**As built in Phase 6 (part 2): copying.** Code in `archivist/copy/`.
+
+- **Starting.** Dry run is switched off in one place only: *Start copying* on the
+  Plan page, which needs an approved, current plan and a registered destination.
+  Changing `dry_run` to false through Settings is refused. Switching it back on
+  pauses copying at the next file; so does every copy job, which checks it before each
+  batch. Approving a newer plan is refused while a copy job runs; otherwise it cancels
+  the queued jobs, and copying waits for *Start copying* again.
+- **Jobs.** One `copy` job per source drive, then one `finish` job. Only one of them
+  runs at a time, and only with the destination connected; while one is paused for the
+  destination (full, failing), for dry run or by you, the others wait too. A drive
+  that isn't plugged in leaves its job waiting, and the next connected drive's job
+  runs meanwhile. After each drive the remaining items are given out again
+  (`cover.py`, greedy set cover: the drive that can give the most bytes first, drives
+  of doubtful health last), so a drive that's no longer needed is dropped from the
+  list. Each job copies every remaining item its drive holds, not only those given to
+  it, in inode order so a spinning disk seeks little. If a drive's job ends with items
+  still given to it, they're marked as tried there and go to the next drive, so
+  copying can't stall.
+- **Each file:**
+  1. read once from the source and hashed while it's read; the hash (or for a file only
+     partly hashed, its size and partial hash) must match the catalog;
+  2. written to `.archivist-partial-<item>` in its folder, dated with the oldest
+     modification time among identical copies, `fsync`ed;
+  3. once a batch is written (400 files or 2 GB), every partial file has its cached
+     pages dropped (`POSIX_FADV_DONTNEED`), the root helper empties the destination
+     device's cache (`blockdev --flushbufs`, as ntfs-3g reads through it), and each is
+     read back and hashed;
+  4. only a copy that reads back right gets its real name (a hard link, or a rename
+     after checking the name is free: it never replaces anything), the folders are
+     `fsync`ed, and then it's recorded in `archive_file` and the plan item is done.
+
+  So a file under its real name in the archive was always read back first, and a job
+  cut short leaves only partial files, removed when that item is copied again and by
+  the finish job.
+- **Failures.** A read error is retried once, then the item goes to the next drive
+  with a copy (`plan_item.tried`). Bytes that differ from the scan go to the next
+  drive too; with no other drive left, what was read is written to
+  `_Quarantine/<drive>/<original path>` and recorded, never dropped. A copy that
+  doesn't read back right is removed and written again once; three such failures in a
+  job stop it (`destination_errors`), since the destination may be failing. No space
+  (`ENOSPC`, or less than the margin left) pauses copying (`destination_full`) until
+  you resume. An unplugged destination makes the jobs wait and go on by themselves
+  when it's back. The writer remembers the disk its folder was on, and won't write once
+  that folder isn't on it any more, so nothing lands on the system disk in an empty
+  mount folder.
+- **Names on the destination.** A file already at the planned name is kept: if its
+  bytes are the same it's taken as the copy (read back and recorded), otherwise ours
+  takes the next ` (2)` name. The same goes for a name differing only in capitals,
+  which Windows would treat as the same file. The final path is in
+  `plan_item.copied_path` and the manifest.
+- **The finish job** writes, each read back and recorded as `generated` in the
+  ledger: `README.txt` (CRLF, readable without the app), `_Archivist/manifest.csv.gz`
+  (every file: path, size, BLAKE3, source drive and path),
+  `_Archivist/every-file.csv.gz` (every file on every source drive and what became of
+  it: archived, identical copy archived, quarantined, left out and why, couldn't be
+  copied), `_Archivist/report.html` (per drive, plus what failed, what's quarantined,
+  flagged and left out), `_Quarantine/QUARANTINE.html`, and the playlists and
+  `library-history.csv` in `Music/_Playlists` pointing at where the songs ended up. It
+  never replaces a file it didn't write.
+- **Following it.** The Plan page shows progress, the drives still needed in order
+  (and which to connect now), pause and resume, and the files that need a look. Home's
+  next step follows it, and notifications say when to swap drives, when the
+  destination is full or unplugged, and when the archive is complete.
+
 ---
 
 ## 5. Automatic resolution (the most important feature)

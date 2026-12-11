@@ -14,6 +14,7 @@ import sqlite3
 
 from archivist import db, settings
 from archivist.catalog import log_event
+from archivist.copy import control as copy_control
 from archivist.plan import build, preflight
 from archivist.plan import diff
 from archivist.util import human_bytes, now_iso
@@ -45,15 +46,18 @@ class PlanError(Exception):
 def _card(conn, p: dict, cur_basis: dict, latest_id: int) -> dict:
     summary = json.loads(p["summary"] or "{}")
     pre = json.loads(p["preflight"] or "[]")
-    stale = json.loads(p["basis"]) != cur_basis
+    stale = build.is_stale(json.loads(p["basis"]), cur_basis, approved=p["state"] == "approved")
     why = None
-    if p["state"] == "ready":
-        # Free space is checked now, not when the plan was made: the destination may have been
-        # plugged in since, or the margin changed in Settings.
+    if p["state"] in ("ready", "approved"):
+        # The destination and its free space are checked now, not when the plan was made: the
+        # destination may have been registered or plugged in since, or the margin changed in Settings.
         live = preflight.space(conn, summary.get("new_bytes", 0), build.destination(conn))
         pre = sorted([live if c["key"] == "space" else c for c in pre], key=lambda c: preflight.LEVELS[c["level"]])
+    if p["state"] == "ready":
         if p["id"] != latest_id:
             why = "A newer plan has been made."
+        elif stale and conn.execute("SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='running'").fetchone():
+            why = "Files have been copied since this plan was made. It's made again once copying pauses or finishes."
         elif stale:
             why = "The scans or decisions changed since this plan was made. It's being made again."
         elif any(c["level"] == "error" for c in pre):
@@ -89,6 +93,7 @@ def overview(conn: sqlite3.Connection) -> dict:
         "plan": _card(conn, latest, cur, latest_id) if latest else None,
         "approved": _card(conn, approved, cur, latest_id) if approved and approved["id"] != latest_id else None,
         "dry_run": bool(settings.get(conn, "dry_run")),
+        "copy": copy_control.status(conn) if approved else None,
         "destination": dest_info,
         "photo_layout": settings.get(conn, "photo_layout"),
         "sections": SECTIONS,
@@ -204,6 +209,8 @@ def approve(conn: sqlite3.Connection, pid: int) -> dict:
             raise PlanError("That plan has been replaced by a newer one. Reload the page.")
         if p["state"] == "approved":
             raise PlanError("This plan is already approved.")
+        if conn.execute("SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='running'").fetchone():
+            raise PlanError("Copying is under way. Pause it first, then approve the new plan.")
         card = _card(conn, p, build.basis(conn), latest)
         if not card["can_approve"]:
             raise PlanError(card["why_not"] or "This plan can't be approved.")
@@ -217,6 +224,7 @@ def approve(conn: sqlite3.Connection, pid: int) -> dict:
             conn.execute("DELETE FROM plan_folder WHERE plan_id=?", (old,))
             conn.execute("UPDATE plan SET state='replaced' WHERE id=?", (old,))
         conn.execute("UPDATE plan SET state='approved', approved_at=? WHERE id=?", (now_iso(), pid))
+        copy_control.stop_for_new_plan(conn)       # copying goes on once you start it for this plan
         s = card["summary"]
         log_event(conn, "info", "plan_approved",
                   f"Plan approved: {s.get('files', 0):,} files ({human_bytes(s.get('bytes', 0))}) in the archive, "

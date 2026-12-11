@@ -45,7 +45,9 @@ def archive_target(conn, cid: int) -> tuple[str | None, str]:
     return "../../Files/" + "/".join(parts), "files"
 
 
-def playlist_m3u8(conn, pid: int) -> str | None:
+def playlist_m3u8(conn, pid: int, where=None) -> str | None:
+    """The rebuilt playlist. ``where(content_id)`` gives a song's place as archive_target()
+    does; by default it's worked out from the catalog, and Phase 6 passes the copied paths."""
     p = conn.execute(
         "SELECT p.name, p.format, p.smart, v.label, d.path, f.name FROM playlist p LEFT JOIN file f ON f.id=p.file_id "
         "LEFT JOIN dir d ON d.id=f.dir_id LEFT JOIN volume v ON v.id=f.volume_id WHERE p.id=? AND p.error IS NULL",
@@ -68,7 +70,7 @@ def playlist_m3u8(conn, pid: int) -> str | None:
             out.append(f"# Not found: {readable(raw)}" + (f" ({hint})" if hint else ""))
             continue
         kept = redirect.get(cid, cid)
-        target, kind = archive_target(conn, kept)
+        target, kind = where(kept) if where else archive_target(conn, kept)
         if target is None:
             why = {"quarantine": "damaged, in _Quarantine", "photos": "archived with the photos",
                    "missing": "not archived"}[kind]
@@ -125,7 +127,7 @@ HISTORY_COLUMNS = ["Artist", "Title", "Album", "Rating (stars)", "Plays", "Skips
                    "Archived as", "From library"]
 
 
-def history_rows(conn) -> list[dict]:
+def history_rows(conn, where=None) -> list[dict]:
     """Ratings and play counts from old iTunes libraries, one row per song: a song in two
     libraries (or an MP3 in one and its FLAC in another) counts once, with its highest
     numbers. Songs the libraries list but no drive has are kept, by name. Most played first."""
@@ -144,7 +146,7 @@ def history_rows(conn) -> list[dict]:
         r = rows.get(key)
         source = f"{label} · {'/'.join(x for x in (dpath, fname) if x)}" if label else ""
         if r is None:
-            target = archive_target(conn, kept)[0] if kept is not None else None
+            target = (where(kept) if where else archive_target(conn, kept))[0] if kept is not None else None
             rows[key] = r = {"key": "/".join(str(x) for x in key), "content_id": kept, "artist": artist or "",
                              "title": name or "", "album": album or "", "rating": 0, "plays": 0, "skips": 0,
                              "added": added, "last": last,
@@ -164,11 +166,11 @@ def history_rows(conn) -> list[dict]:
     return out
 
 
-def history_csv(conn) -> str:
+def history_csv(conn, where=None) -> str:
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
     w.writerow(HISTORY_COLUMNS)
-    for r in history_rows(conn):
+    for r in history_rows(conn, where):
         w.writerow([r["artist"], r["title"], r["album"], r["stars"] or "", r["plays"] or "", r["skips"] or "",
                     r["added"] or "", r["last"] or "", r["archived"] or "not found", "; ".join(r["libs"])])
     return "\ufeff" + buf.getvalue()      # the byte-order mark makes Excel read it as UTF-8

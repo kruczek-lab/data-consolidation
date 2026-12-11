@@ -33,13 +33,19 @@ left out only when that's certain, and remasters and live versions are always ke
 playlists rebuilt to point at the songs that are kept, with ratings and play counts
 from old iTunes libraries saved alongside.
 
-**The copy plan (Phase 6, first part).** The **Plan** screen shows where every file
+**The copy plan and copying (Phase 6).** The **Plan** screen shows where every file
 will go (photos by year and folder, music by artist and album, everything else in its
 own folders), what's left out and why, names changed for Windows, and whether the
 destination has room. A no-loss check confirms every file found is either in the plan
 or left out for a reason. You approve the plan; it's made again by itself when scans or
-decisions change. Archived files will be byte-for-byte the same as their sources (no
-tags are written). **Nothing is copied yet**: copying and verifying come next.
+decisions change. **Start copying** switches dry run off and copies the plan drive by
+drive, telling you which drive to plug in next. Every file is hashed as it's read,
+written, read back from the destination and checked before it counts; a file that
+reads differently from its scan is taken from another drive, or kept in quarantine if
+no drive has a good copy. Archived files are byte-for-byte the same as their sources
+(no tags are written), and the archive gets a README, a manifest with every file's
+BLAKE3 hash, and a report of what became of every file on every drive. Still to come: a
+scheduled re-check of the whole archive, and a second copy.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)

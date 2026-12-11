@@ -21,7 +21,7 @@ def run_plan(ctx: JobContext) -> str:
 
 def stale(conn) -> bool:
     """A plan has been made before, and the latest one no longer matches the catalog."""
-    row = conn.execute("SELECT basis FROM plan ORDER BY id DESC LIMIT 1").fetchone()
+    row = conn.execute("SELECT basis, state FROM plan ORDER BY id DESC LIMIT 1").fetchone()
     if not row:
         return False
-    return json.loads(row[0]) != build.basis(conn)
+    return build.is_stale(json.loads(row[0]), build.basis(conn), approved=row[1] == "approved")

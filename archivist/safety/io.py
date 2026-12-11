@@ -248,3 +248,196 @@ class ConfinedWriter:
     def list(self, sub: str = "") -> list[Path]:
         d = self.makedirs(sub) if sub else Path(self.root)
         return sorted(d.iterdir())
+
+
+PARTIAL_PREFIX = ".archivist-partial-"
+# Filesystems that can't make hard links; there a plain rename after an existence check
+# stands in for the atomic no-clobber link (Archivist is the only writer on the destination).
+_NO_LINK = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK, errno.EXDEV}
+
+
+class DestWriter(ConfinedWriter):
+    """Writes the archive.
+
+    Every file is written to a partial name in its folder first
+    (``.archivist-partial-<tag>``), given its date and synced to disk; the copy job reads it
+    back and only then gives it its real name. That never replaces anything: a file
+    already at that name is left alone and :class:`FileExistsError` is raised. Reading
+    back asks the kernel to drop its cached pages first, so the bytes come from the disk.
+    Nothing is written once the archive's folder is no longer on the disk it was on.
+    """
+
+    def __init__(self, root: str | os.PathLike, forbidden: list[str | os.PathLike] = ()):
+        super().__init__(root, forbidden)
+        self._made: set[str] = set()
+        self.dev = os.stat(self.root).st_dev
+
+    def check_mounted(self) -> None:
+        """The archive's folder is still on the disk it was on when the writer was made.
+
+        When a drive is unplugged its mount folder can be left behind as an ordinary empty
+        folder on the system disk; nothing is ever written there.
+        """
+        try:
+            dev = os.stat(self.root).st_dev
+        except OSError as e:
+            raise OSError(errno.ENODEV, f"the destination isn't there any more ({e.strerror})", self.root) from None
+        if dev != self.dev:
+            raise OSError(errno.ENODEV, "the destination isn't mounted any more", self.root)
+
+    def makedirs(self, path: str | os.PathLike) -> Path:
+        self.check_mounted()
+        return super().makedirs(path)
+
+    def partial_path(self, final: str | os.PathLike, tag: str | int) -> Path:
+        return self.resolve(final).parent / f"{PARTIAL_PREFIX}{tag}"
+
+    def open_partial(self, final: str | os.PathLike, tag: str | int) -> tuple[int, Path]:
+        self.check_mounted()
+        target = self.resolve(final)
+        parent = str(target.parent)
+        if parent not in self._made:
+            self.makedirs(target.parent)
+            self._made.add(parent)
+        tmp = target.parent / f"{PARTIAL_PREFIX}{tag}"
+        try:
+            os.unlink(tmp)                  # left over from a copy that was cut short
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o644)
+        return fd, tmp
+
+    @staticmethod
+    def write(fd: int, data: bytes | memoryview) -> None:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+
+    @staticmethod
+    def seal(fd: int, mtime_ns: int | None = None) -> None:
+        """Date the partial file, sync it to disk and close it."""
+        try:
+            if mtime_ns:
+                os.utime(fd, ns=(mtime_ns, mtime_ns))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def place(self, tmp: Path, final: str | os.PathLike) -> Path:
+        """Give a sealed partial file its name. Never replaces anything: if the name is taken,
+        :class:`FileExistsError` is raised and the partial file stays where it is."""
+        target = self.resolve(final)
+        src = self.resolve(tmp)
+        if not src.name.startswith(PARTIAL_PREFIX):
+            raise UnsafePathError(f"{tmp} isn't a partial file")
+        self.check_mounted()
+        if str(target.parent) not in self._made:        # a quarantined copy moves to another folder
+            self.makedirs(target.parent)
+            self._made.add(str(target.parent))
+        try:
+            os.link(src, target)
+        except FileExistsError:
+            raise
+        except OSError as e:
+            if e.errno not in _NO_LINK:
+                raise
+            if os.path.lexists(target):
+                raise FileExistsError(errno.EEXIST, "already exists", str(target)) from None
+            os.rename(src, target)
+            return target
+        os.unlink(src)
+        return target
+
+    def abort(self, fd: int | None, tmp: Path | None) -> None:
+        """Throw away a partial file (a copy that failed before it got its name)."""
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None and Path(tmp).name.startswith(PARTIAL_PREFIX):
+            try:
+                os.unlink(self.resolve(tmp))
+            except OSError:
+                pass
+
+    def sync_dirs(self, dirs) -> None:
+        for d in dirs:
+            real = os.path.realpath(d)
+            if not _is_within(real, self.root):
+                raise UnsafePathError(f"{d!r} is outside {self.root!r}")
+            dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+
+    def _open_read(self, path: str | os.PathLike) -> int:
+        fd = os.open(self.resolve(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise NotRegularFileError(str(path))
+            os.set_blocking(fd, True)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def evict(self, path: str | os.PathLike) -> None:
+        """Ask the kernel to forget its cached copy of the file, so the next read is from disk."""
+        if not _HAS_FADVISE:
+            return
+        fd = self._open_read(path)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+    def read_chunks(self, path: str | os.PathLike, chunk: int = CHUNK) -> Iterator[bytes]:
+        fd = self._open_read(path)
+        try:
+            if _HAS_FADVISE:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+            while True:
+                buf = os.read(fd, chunk)
+                if not buf:
+                    break
+                yield buf
+        finally:
+            if _HAS_FADVISE:
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+            os.close(fd)
+
+    def names_in(self, folder: str | os.PathLike) -> list[str]:
+        """The names in a folder of the archive ([] if it doesn't exist yet)."""
+        p = Path(folder) if Path(folder).is_absolute() else Path(self.root) / folder
+        real = os.path.realpath(p)
+        if not _is_within(real, self.root):
+            raise UnsafePathError(f"{str(folder)!r} is outside {self.root!r}")
+        try:
+            return os.listdir(real)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+
+    def free_space(self) -> tuple[int, int]:
+        """(bytes free, size) of the destination's filesystem."""
+        st = os.statvfs(self.root)
+        return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+
+    def sweep_partials(self) -> int:
+        """Remove partial files left by copies that were cut short (power cut, unplugged disk)."""
+        n = 0
+        for dirpath, _dirnames, filenames in os.walk(self.root):
+            for name in filenames:
+                if name.startswith(PARTIAL_PREFIX):
+                    try:
+                        os.unlink(self.resolve(os.path.join(dirpath, name)))
+                        n += 1
+                    except OSError:
+                        pass
+        return n

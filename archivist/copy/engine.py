@@ -1,0 +1,619 @@
+"""The 'copy' job: copies the approved plan's files from one source drive onto the
+destination, and checks every copy by reading it back.
+
+For each file:
+
+1. it's read from the source drive once, and hashed while it's read; the hash has to match
+   the catalog's (otherwise the source changed or rotted since it was scanned: another
+   copy is tried, and if none is left, what was read goes to quarantine, never silently
+   away);
+2. it's written to a partial file in its folder on the destination
+   (``.archivist-partial-<item>``), dated with the oldest modification time among identical
+   copies, and synced to disk;
+3. once a batch is written, the destination's caches are dropped and every partial file is
+   read back from the disk and hashed again. Only a match is given its real name (which
+   never replaces an existing file), the folders are synced, and it's recorded in
+   ``archive_file``: the plan item is done.
+
+So a file under its real name on the archive was always read back and checked first; a
+job that's cut short leaves only partial files, which are removed later.
+
+A read error gets one more try, then the next drive with a copy is used. A file that
+doesn't read back right is removed and copied again once; a second failure stops the job,
+since the destination itself may be failing. A full or unplugged destination pauses the
+job, and it carries on where it stopped.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from blake3 import blake3
+
+from archivist import db, settings
+from archivist.catalog import log_event
+from archivist.copy import cover
+from archivist.helper.service import HelperError
+from archivist.jobs.context import RECHECK_DELAY, JobContext, JobStopped
+from archivist.plan import preflight
+from archivist.plan.build import labels as drive_labels
+from archivist.plan.names import safe_name, with_number
+from archivist.safety.io import PARTIAL_PREFIX, DestWriter, NotRegularFileError, SourceReader
+from archivist.util import CHUNK, PARTIAL_SPAN, human_bytes, now_iso, partial_hash
+
+BATCH_FILES = 400
+BATCH_BYTES = 2 << 30          # read back at least every 2 GB, so little is ever unverified
+MAX_VERIFY_FAILURES = 3        # files that didn't read back right, in one job, before it stops
+SPACE_CHECK_BYTES = 256 << 20  # look at free space again after this much has been written
+DEST_GONE = {errno.ENOENT, errno.ENOTCONN, errno.ENODEV, errno.ENXIO, errno.ESHUTDOWN, errno.EIO}
+
+
+class SourceError(Exception):
+    def __init__(self, exc: OSError):
+        super().__init__(str(exc))
+        self.exc = exc
+
+
+class DestError(Exception):
+    def __init__(self, exc: OSError):
+        super().__init__(str(exc))
+        self.exc = exc
+
+
+class Changed(Exception):
+    """The source's bytes aren't what was scanned."""
+
+
+@dataclass
+class Work:
+    item: int
+    content_id: int | None
+    size: int
+    mtime_ns: int | None
+    target: str                 # where it goes (dest_path, or copied_path after a clash)
+    section: str
+    fid: int
+    path_raw: bytes
+    name_raw: bytes
+    shown: str
+    expect: bytes | None        # the catalog's BLAKE3 (None for a file only partly hashed)
+    partial: bytes | None
+    bad_readbacks: int = 0      # times this job's copy of it didn't read back right
+    written: int = 0            # bytes read from the source and written
+    adopt: bool = False         # a file is already at the target: check it instead of copying
+    digest: bytes | None = None  # what was read from the source
+    quarantined: str | None = None
+    tmp: Path | None = None     # the partial file, until it's checked and named
+    errors: list = field(default_factory=list)
+
+
+# ── the destination ────────────────────────────────────────────────────────────
+def destination(conn) -> dict | None:
+    return db.fetch_one(conn, "SELECT a.kname, a.dev_path, a.mount_path, a.volume_id, v.label FROM attached_device a "
+                              "JOIN volume v ON v.id=a.volume_id WHERE a.match_state='destination' "
+                              "AND v.role='destination' AND a.mount_path IS NOT NULL")
+
+
+def approved_plan(conn) -> dict | None:
+    return db.fetch_one(conn, "SELECT * FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1")
+
+
+def source_areas(ctx: JobContext) -> list[str]:
+    paths = [str(ctx.cfg.source_root)]
+    paths += [r[0] for r in ctx.conn.execute("SELECT mount_path FROM attached_device WHERE match_state='matched' "
+                                             "AND mount_path IS NOT NULL")]
+    return paths
+
+
+def open_destination(ctx: JobContext) -> tuple[dict, DestWriter]:
+    dest = destination(ctx.conn)
+    if not dest or not os.path.isdir(dest["mount_path"]):
+        raise JobStopped("destination_disconnected", "The destination drive isn't connected.")
+    return dest, DestWriter(dest["mount_path"], forbidden=source_areas(ctx))
+
+
+def dest_present(conn, writer: DestWriter) -> bool:
+    dest = destination(conn)
+    if not dest or os.path.realpath(dest["mount_path"]) != writer.root:
+        return False
+    try:
+        os.listdir(writer.root)
+    except OSError:
+        return False
+    return True
+
+
+def dest_failure(ctx: JobContext, writer: DestWriter, e: OSError, what: str) -> JobStopped:
+    """What a write or read error on the destination means for the job."""
+    if e.errno == errno.ENOSPC:
+        return JobStopped("destination_full", "The destination drive is full.")
+    if e.errno in DEST_GONE:
+        ctx.sleep(RECHECK_DELAY)
+        if not dest_present(ctx.conn, writer):
+            return JobStopped("destination_disconnected", "The destination drive was disconnected.")
+    if e.errno == errno.EROFS:
+        return JobStopped("destination_errors", "The destination drive switched to read-only, which usually means "
+                          "its filesystem needs checking (chkdsk in Windows).")
+    return JobStopped("destination_errors", f"{what} on the destination failed: {e.strerror or e}.")
+
+
+def flush_destination(ctx: JobContext, dest: dict) -> None:
+    """Drop the destination's cached blocks so copies are read back from the disk itself."""
+    if ctx.helper is None or not hasattr(ctx.helper, "flush_destination"):
+        return
+    try:
+        ctx.helper.flush_destination(dest["dev_path"])
+    except HelperError as e:
+        log_event(ctx.conn, "warn", "flush_failed", f"Couldn't empty the destination's cache before checking copies "
+                  f"({e}). Copies are still read back, but some reads may come from memory.", job_id=ctx.job_id,
+                  dedup_key=f"flush:{ctx.job_id}")
+
+
+# ── what this drive can give ───────────────────────────────────────────────────
+def work_list(conn, plan_id: int, vid: int) -> list[Work]:
+    """Every item still to copy that this drive holds a readable copy of, in the order
+    the files sit on the drive (so a spinning disk reads them with little seeking)."""
+    unreadable = cover.UNREADABLE
+    not_tried = "(p.tried IS NULL OR instr(p.tried, ',' || ? || ',') = 0)"
+    cols = ("p.id AS item, p.content_id, p.size, p.mtime_ns, coalesce(p.copied_path, p.dest_path) AS target, "
+            "p.section, p.attempts, f.id AS fid, f.name_raw, f.name, f.inode, f.read_error, f.partial_hash, "
+            "d.path_raw, d.path")
+    rows = db.fetch_all(conn,
+        f"SELECT {cols}, c.blake3 FROM plan_item p JOIN file f ON f.content_id=p.content_id JOIN dir d ON d.id=f.dir_id "
+        f"JOIN content c ON c.id=p.content_id WHERE {cover.TODO} AND p.content_id IS NOT NULL AND f.volume_id=? "
+        f"AND (f.flags & ?)=0 AND {not_tried} "
+        f"UNION ALL SELECT {cols}, NULL FROM plan_item p JOIN file f ON f.id=p.file_id JOIN dir d ON d.id=f.dir_id "
+        f"WHERE {cover.TODO} AND p.content_id IS NULL AND f.volume_id=? AND (f.flags & ?)=0 AND {not_tried}",
+        (plan_id, vid, unreadable, vid, plan_id, vid, unreadable, vid))
+    best: dict[int, dict] = {}
+    for r in rows:
+        cur = best.get(r["item"])
+        if cur is None or (bool(cur["read_error"]), cur["fid"]) > (bool(r["read_error"]), r["fid"]):
+            best[r["item"]] = r
+    out = []
+    for r in sorted(best.values(), key=lambda r: (r["inode"] or 0, r["fid"])):
+        shown = f"{r['path']}/{r['name']}" if r["path"] else r["name"]
+        out.append(Work(item=r["item"], content_id=r["content_id"], size=r["size"], mtime_ns=r["mtime_ns"],
+                        target=r["target"], section=r["section"], fid=r["fid"], path_raw=r["path_raw"] or b"",
+                        name_raw=r["name_raw"], shown=shown, expect=r["blake3"], partial=r["partial_hash"]))
+    return out
+
+
+def other_copies(conn, w: Work, vid: int) -> bool:
+    """Another drive, not tried yet, has these bytes."""
+    if w.content_id is None:
+        return False
+    tried = conn.execute("SELECT tried FROM plan_item WHERE id=?", (w.item,)).fetchone()
+    tried = (tried[0] if tried else None) or ""
+    for (v,) in conn.execute("SELECT DISTINCT f.volume_id FROM file f JOIN volume v ON v.id=f.volume_id "
+                             "WHERE f.content_id=? AND v.role='source' AND (f.flags & ?)=0 AND f.volume_id<>?",
+                             (w.content_id, cover.UNREADABLE, vid)):
+        if f",{v}," not in tried:
+            return True
+    return False
+
+
+# ── the job ────────────────────────────────────────────────────────────────────
+class Copier:
+    def __init__(self, ctx: JobContext, plan: dict, dest: dict, writer: DestWriter):
+        self.ctx = ctx
+        self.conn = ctx.conn
+        self.plan = plan
+        self.dest = dest
+        self.writer = writer
+        self.vol = ctx.volume()
+        self.vid = self.vol["id"]
+        m = ctx.mount()
+        self.mount_b = os.fsencode(m["mount_path"])
+        self.reader = SourceReader([m["mount_path"]])
+        self.names: dict[str, dict[str, str]] = {}       # folder -> casefold name -> name, on the destination
+        self.keep = 0
+        self.since_space_check = SPACE_CHECK_BYTES
+        self.verify_failures = 0
+        self.pending: list[Work] = []     # written this batch, not yet checked
+        self.stats = {"files": 0, "bytes": 0, "failed": 0, "quarantined": 0, "adopted": 0, "renamed": 0}
+        self.read_seconds = 0.0
+        self.read_bytes = 0
+        self._labels: dict[int, str] | None = None
+
+    # names on the destination -------------------------------------------------
+    def _folder(self, folder: str) -> dict[str, str]:
+        if folder not in self.names:
+            self.names[folder] = {n.casefold(): n for n in self.writer.names_in(folder) if not n.startswith(PARTIAL_PREFIX)}
+        return self.names[folder]
+
+    def _taken(self, target: str) -> str | None:
+        folder, _, name = target.rpartition("/")
+        return self._folder(folder).get(name.casefold())
+
+    def _note(self, target: str) -> None:
+        folder, _, name = target.rpartition("/")
+        self._folder(folder)[name.casefold()] = name
+
+    def _free_name(self, target: str) -> str:
+        """The next ' (2)', ' (3)', ... name that's free on the destination and in the plan."""
+        folder, _, name = target.rpartition("/")
+        n = 2
+        while True:
+            cand = with_number(name, n)
+            path = f"{folder}/{cand}" if folder else cand
+            if not self._taken(path) and not self.conn.execute(
+                    "SELECT 1 FROM plan_item WHERE plan_id=? AND dest_path=?", (self.plan["id"], path)).fetchone():
+                return path
+            n += 1
+
+    def _move_to(self, w: Work, path: str) -> None:
+        w.target = path
+        self.conn.execute("UPDATE plan_item SET copied_path=? WHERE id=?", (path, w.item))
+        self.stats["renamed"] += 1
+
+    # space ------------------------------------------------------------------
+    def _check_space(self, size: int) -> None:
+        self.since_space_check += size
+        if self.since_space_check < SPACE_CHECK_BYTES and size < SPACE_CHECK_BYTES:
+            return
+        self.since_space_check = 0
+        try:
+            free, total = self.writer.free_space()
+        except OSError as e:
+            raise dest_failure(self.ctx, self.writer, e, "Checking free space") from None
+        if not self.keep:
+            self.keep = preflight.margin(self.conn, total)
+        if free - size < self.keep:
+            raise JobStopped("destination_full",
+                             f"The destination has {human_bytes(free)} free, and Archivist keeps {human_bytes(self.keep)} "
+                             "free so the disk never fills to the brim.")
+
+    # one file -----------------------------------------------------------------
+    def _source_path(self, w: Work) -> bytes:
+        return self.mount_b + b"/" + w.path_raw + b"/" + w.name_raw if w.path_raw else self.mount_b + b"/" + w.name_raw
+
+    def write_one(self, w: Work) -> None:
+        """Read the file from the source and write it to the destination (not yet verified)."""
+        taken = self._taken(w.target)
+        if taken is not None:
+            if taken != w.target.rpartition("/")[2]:
+                self._move_to(w, self._free_name(w.target))         # same name in other capitals: Windows would clash
+            else:
+                row = self.conn.execute("SELECT blake3, state FROM archive_file WHERE volume_id=? AND dest_path=?",
+                                        (self.dest["volume_id"], w.target)).fetchone()
+                if row and row[1] == "ok" and w.expect is not None and row[0] == w.expect:
+                    w.adopt = True          # copied earlier, and verified then
+                    w.digest = w.expect
+                    return
+                if row and row[1] == "ok":
+                    self._move_to(w, self._free_name(w.target))     # the archive has something else there
+                else:
+                    w.adopt = True          # unknown file at that name: read it back and see
+                    return
+        self._check_space(w.size)
+        fd = tmp = None
+        try:
+            try:
+                fd, tmp = self.writer.open_partial(w.target, w.item)
+            except OSError as e:
+                raise DestError(e) from None
+            h = blake3()
+            head = bytearray()
+            tail = bytearray()
+            total = 0
+            t0 = time.monotonic()
+            chunks = self.reader.read_chunks(self._source_path(w), CHUNK)
+            while True:
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    break
+                except OSError as e:
+                    raise SourceError(e) from None
+                h.update(chunk)
+                total += len(chunk)
+                if w.expect is None:
+                    if len(head) < PARTIAL_SPAN:
+                        need = PARTIAL_SPAN - len(head)
+                        head += chunk[:need]
+                        rest = chunk[need:]
+                    else:
+                        rest = chunk
+                    if rest:
+                        tail += rest
+                        if len(tail) > PARTIAL_SPAN:
+                            del tail[:len(tail) - PARTIAL_SPAN]
+                try:
+                    self.writer.write(fd, chunk)
+                except OSError as e:
+                    raise DestError(e) from None
+                self.ctx.check_stop()
+            self.read_seconds += time.monotonic() - t0
+            self.read_bytes += total
+            digest = h.digest()
+            w.written = total
+            changed = total != w.size or (w.expect is not None and digest != w.expect) or (
+                w.expect is None and w.partial is not None and partial_hash(total, bytes(head), bytes(tail)) != w.partial)
+            w.digest = digest
+            target = w.target
+            if changed:
+                if other_copies(self.conn, w, self.vid):
+                    raise Changed()
+                target = self._quarantine_path(w)
+                w.quarantined = target
+            try:
+                self.writer.seal(fd, w.mtime_ns)
+            except OSError as e:
+                fd = None
+                raise DestError(e) from None
+            fd = None
+            w.tmp, tmp = tmp, None
+            self._note(target)          # keep the name for it while it waits to be checked
+        except BaseException:
+            self.writer.abort(fd, tmp)
+            raise
+
+    def _quarantine_path(self, w: Work) -> str:
+        if self._labels is None:
+            self._labels = drive_labels(self.conn)
+        parts = [p for p in os.fsdecode(w.path_raw).split("/") if p] + [os.fsdecode(w.name_raw)]
+        safe = [safe_name(p)[0] for p in parts]
+        path = "/".join(["_Quarantine", self._labels.get(self.vid, f"Drive {self.vid}"), *safe])
+        return self._free_name(path) if self._taken(path) else path
+
+    # failures -------------------------------------------------------------------
+    def _tried(self, w: Work, why: str) -> None:
+        """This drive can't give a good copy: leave it to the next drive, or give up."""
+        w.errors.append(why)
+        row = self.conn.execute("SELECT tried FROM plan_item WHERE id=?", (w.item,)).fetchone()
+        tried = (row[0] if row else None) or ","
+        tried += f"{self.vid},"
+        more = other_copies(self.conn, w, self.vid)
+        self.conn.execute("UPDATE plan_item SET tried=?, attempts=attempts+1, error=?, copy_state=? WHERE id=?",
+                          (tried, why, None if more else "failed", w.item))
+        if not more:
+            self.stats["failed"] += 1
+            log_event(self.conn, "error", "copy_failed", f"Couldn't copy {w.shown} from “{self.vol['label']}”: {why} "
+                      "No other drive has it.", job_id=self.ctx.job_id, volume_id=self.vid,
+                      dedup_key=f"copyfail:{self.ctx.job_id}")
+
+    def copy_with_retry(self, w: Work) -> bool:
+        """Write one file; True if it's waiting to be verified."""
+        for attempt in (1, 2):
+            try:
+                self.write_one(w)
+                return True
+            except Changed:
+                self._tried(w, f"It read differently from when it was scanned on “{self.vol['label']}”.")
+                log_event(self.conn, "warn", "read_mismatch", f"{w.shown} on “{self.vol['label']}” read differently "
+                          "from when it was scanned; another copy is used. The drive may be unreliable.",
+                          job_id=self.ctx.job_id, volume_id=self.vid, dedup_key=f"cmismatch:{self.ctx.job_id}")
+                return False
+            except DestError as e:
+                raise dest_failure(self.ctx, self.writer, e.exc, "Writing") from None
+            except SourceError as e:
+                exc = e.exc
+                if isinstance(exc, NotRegularFileError):
+                    self._tried(w, "It isn't a regular file on the drive any more.")
+                    return False
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    if not self.ctx.drive_present():
+                        raise JobStopped("drive_disconnected", "The drive was disconnected.") from None
+                    self._tried(w, "It isn't on the drive where the scan found it.")
+                    return False
+                self.ctx.io_error(exc, "copy", path=w.shown, file_id=w.fid)    # stops the job if the drive is gone
+                if attempt == 2:
+                    self._tried(w, f"Reading it failed twice: {exc.strerror or exc}.")
+                    return False
+        return False
+
+    # verify -----------------------------------------------------------------
+    def verify(self, batch: list[Work]) -> list[Work]:
+        """Read back every file written in the batch, and name the ones that read back right.
+        Returns the ones to copy again."""
+        if not batch:
+            return []
+        try:
+            for w in batch:
+                self.writer.evict(w.target if w.adopt else w.tmp)
+        except OSError as e:
+            raise dest_failure(self.ctx, self.writer, e, "Reading back") from None
+        flush_destination(self.ctx, self.dest)
+        again: list[Work] = []
+        good: list[Work] = []
+        try:
+            self._verify_each(batch, again, good)
+        finally:
+            self._name_and_record(good)   # whatever read back right counts, even if the job stops here
+        return again
+
+    def _verify_each(self, batch: list[Work], again: list[Work], good: list[Work]) -> None:
+        for w in batch:
+            self.ctx.check_stop()
+            if w.adopt and w.digest is not None and w.digest == w.expect and self._ledger_ok(w.target, w.expect):
+                good.append(w)
+                continue
+            try:
+                h = blake3()
+                n = 0
+                for chunk in self.writer.read_chunks(w.target if w.adopt else w.tmp):
+                    h.update(chunk)
+                    n += len(chunk)
+                got = h.digest()
+            except FileNotFoundError:
+                got, n = None, -1
+            except OSError as e:
+                raise dest_failure(self.ctx, self.writer, e, "Reading back") from None
+            if w.adopt:
+                if got is not None and w.expect is not None and got == w.expect:
+                    w.digest = got
+                    good.append(w)
+                    self.stats["adopted"] += 1
+                else:
+                    w.adopt = False         # someone else's file: copy ours next to it
+                    self._move_to(w, self._free_name(w.target))
+                    again.append(w)
+                continue
+            if got == w.digest and n == (w.written if w.quarantined else w.size):
+                good.append(w)
+                continue
+            # It didn't read back right: remove our copy and try once more.
+            self.verify_failures += 1
+            self.writer.abort(None, w.tmp)
+            w.tmp = None
+            folder, _, name = (w.quarantined or w.target).rpartition("/")
+            self._folder(folder).pop(name.casefold(), None)
+            log_event(self.conn, "error", "verify_failed", f"{w.quarantined or w.target} didn't read back the same as it "
+                      "was written. It's copied again; if this keeps happening the destination drive may be failing.",
+                      job_id=self.ctx.job_id, dedup_key=f"verify:{self.ctx.job_id}")
+            if self.verify_failures >= MAX_VERIFY_FAILURES:
+                raise JobStopped("destination_errors", f"{self.verify_failures} copies didn't read back the same as "
+                                 "they were written. The destination drive may be failing: check it before going on.")
+            w.bad_readbacks += 1
+            if w.bad_readbacks >= 2:
+                self.conn.execute("UPDATE plan_item SET copy_state='failed', attempts=attempts+1, error=? WHERE id=?",
+                                  ("It didn't read back right from the destination, twice.", w.item))
+                self.stats["failed"] += 1
+            else:
+                w.quarantined = None
+                again.append(w)
+
+    def _name_and_record(self, good: list[Work]) -> None:
+        """Give each checked copy its real name, sync the folders, and only then record it."""
+        if not good:
+            return
+        named: list[tuple[Work, str, bool]] = []
+        dirs: set[str] = set()
+        err: OSError | None = None
+        for w in good:
+            if w.adopt:
+                named.append((w, w.target, not self._ledger_ok(w.target, w.expect)))
+                continue
+            target = w.quarantined or w.target
+            try:
+                try:
+                    self.writer.place(w.tmp, target)
+                except FileExistsError:
+                    # Something took the name meanwhile: it stays, ours gets the next free one.
+                    target = self._free_name(target)
+                    if w.quarantined:
+                        w.quarantined = target
+                    else:
+                        self._move_to(w, target)
+                    self.writer.place(w.tmp, target)
+            except OSError as e:
+                err = e
+                break
+            w.tmp = None
+            self._note(target)
+            dirs.add(str(self.writer.resolve(target).parent))
+            named.append((w, target, True))
+        if dirs:
+            try:
+                self.writer.sync_dirs(dirs)
+            except OSError as e:
+                err = err or e
+                named = [n for n in named if not n[2]]   # their names may not be on the disk yet
+        self._record(named)
+        if err is not None:
+            raise dest_failure(self.ctx, self.writer, err, "Naming the copies")
+
+    def _ledger_ok(self, path: str, digest: bytes | None) -> bool:
+        row = self.conn.execute("SELECT blake3 FROM archive_file WHERE volume_id=? AND dest_path=? AND state='ok'",
+                                (self.dest["volume_id"], path)).fetchone()
+        return bool(row) and row[0] == digest
+
+    def _record(self, rows: list) -> None:
+        if not rows:
+            return
+        now = now_iso()
+        with db.tx(self.conn):
+            for w, where, new in rows:
+                digest = w.digest
+                if new:
+                    self.conn.execute(
+                        "INSERT INTO archive_file (volume_id, dest_path, content_id, blake3, size, kind, source_file_id, "
+                        "plan_id, copied_at, verified_at, state) VALUES (?,?,?,?,?,'copy',?,?,?,?,'ok') "
+                        "ON CONFLICT(volume_id, dest_path) DO UPDATE SET content_id=excluded.content_id, "
+                        "blake3=excluded.blake3, size=excluded.size, kind='copy', source_file_id=excluded.source_file_id, "
+                        "plan_id=excluded.plan_id, copied_at=excluded.copied_at, verified_at=excluded.verified_at, state='ok'",
+                        (self.dest["volume_id"], where, None if w.quarantined else w.content_id, digest,
+                         w.written if w.quarantined else w.size, w.fid,
+                         self.plan["id"], now, now))
+                if w.quarantined:
+                    self.conn.execute(
+                        "UPDATE plan_item SET copy_state='quarantined', copied_path=?, copied_from=?, error=? WHERE id=?",
+                        (where, w.fid, f"It read differently from when it was scanned, on every drive that has it, so "
+                                       f"what “{self.vol['label']}” gave was put in quarantine.", w.item))
+                    self.stats["quarantined"] += 1
+                else:
+                    self.conn.execute("UPDATE plan_item SET copy_state='done', copied_from=?, error=NULL, "
+                                      "copied_path=CASE WHEN dest_path=? THEN NULL ELSE ? END WHERE id=?",
+                                      (w.fid, where, where, w.item))
+                self.stats["files"] += 1
+                self.stats["bytes"] += w.size
+
+    # the loop ---------------------------------------------------------------
+    def run(self) -> str:
+        work = work_list(self.conn, self.plan["id"], self.vid)
+        try:
+            self._loop(work)
+        finally:
+            for w in self.pending:
+                if w.tmp is not None:
+                    self.writer.abort(None, w.tmp)     # written but never checked: not part of the archive
+        s = self.stats
+        text = (f"Copied {s['files']:,} file{'s' if s['files'] != 1 else ''} ({human_bytes(s['bytes'])}) from "
+                f"“{self.vol['label']}”, each read back and checked.")
+        if s["quarantined"]:
+            text += f" {s['quarantined']:,} read differently from when they were scanned and went to quarantine."
+        if s["failed"]:
+            text += f" {s['failed']:,} couldn't be copied: see the Plan page."
+        return text
+
+    def _loop(self, work: list[Work]) -> None:
+        total_bytes = sum(w.size for w in work)
+        done_bytes = 0
+        self.ctx.report(force=True, phase="Copying", files_total=len(work), bytes_total=total_bytes, files_done=0,
+                        bytes_done=0, failed=0, destination=self.dest["label"])
+        queue = list(work)
+        i = 0
+        while i < len(queue):
+            if settings.get(self.conn, "dry_run"):
+                raise JobStopped("dry_run", "Dry run was switched on.")
+            self.pending = []
+            size = 0
+            while i < len(queue) and len(self.pending) < BATCH_FILES and (
+                    not self.pending or size + queue[i].size <= BATCH_BYTES):
+                w = queue[i]
+                i += 1
+                self.ctx.check_stop()
+                state = self.conn.execute("SELECT copy_state FROM plan_item WHERE id=?", (w.item,)).fetchone()
+                if state is None or state[0] is not None:
+                    continue            # done meanwhile, or the plan was replaced
+                self.ctx.report(current=w.shown)
+                if self.copy_with_retry(w):
+                    self.pending.append(w)
+                    size += w.size
+                done_bytes += w.size
+                self.ctx.report(files_done=min(i, len(work)), bytes_done=min(done_bytes, total_bytes),
+                                failed=self.stats["failed"], copied=self.stats["files"],
+                                mbps=round(self.read_bytes / self.read_seconds / 1e6, 1) if self.read_seconds else None)
+            queue += self.verify(self.pending)
+            self.pending = []
+            self.ctx.report(force=True, copied=self.stats["files"], failed=self.stats["failed"])
+
+
+def run_copy(ctx: JobContext) -> str:
+    from archivist.copy import control
+    conn = ctx.conn
+    plan = approved_plan(conn)
+    if not plan:
+        return "Nothing to copy: there's no approved plan."
+    if settings.get(conn, "dry_run"):
+        raise JobStopped("dry_run", "Dry run is on.")
+    dest, writer = open_destination(ctx)
+    copier = Copier(ctx, plan, dest, writer)
+    summary = copier.run()
+    control.after_drive(conn, plan["id"], copier.vid)
+    return summary

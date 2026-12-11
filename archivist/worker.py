@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -27,6 +28,9 @@ from archivist.jobs.context import JobContext, JobStopped
 from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
 from archivist.analysis.run import analyzed_rev, catalog_rev, run_analyze, run_resolve
+from archivist.copy import cover as copy_cover
+from archivist.copy.engine import destination as copy_destination, run_copy
+from archivist.copy.finish import run_finish
 from archivist.integrity.runner import POOLS, clear_staging
 from archivist.plan import build as plan_build
 from archivist.plan.job import run_plan, stale as plan_stale
@@ -42,8 +46,9 @@ def run_backup(ctx: JobContext) -> str:
 
 
 CATALOG_JOBS = ("analyze", "resolve", "plan")
+COPY_JOBS = ("copy", "finish")
 JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze,
-             "resolve": run_resolve, "plan": run_plan}
+             "resolve": run_resolve, "plan": run_plan, "copy": run_copy, "finish": run_finish}
 
 
 class Worker:
@@ -54,7 +59,7 @@ class Worker:
         if cfg.fake_devices is not None and probe is None:
             from archivist.devices.fake import FakeHardware, FakeHelper, FakeProbe
             hw = FakeHardware(cfg.fake_devices)
-            probe, helper = FakeProbe(hw), FakeHelper(hw)
+            probe, helper = FakeProbe(hw), FakeHelper(hw, allowlist=cfg.writable_disks_file)
         if probe is None:
             from archivist.devices.probe import Probe
             probe = Probe()
@@ -142,15 +147,33 @@ class Worker:
         for job in db.fetch_all(self.conn, "SELECT * FROM job WHERE state IN ('queued', 'waiting_for_drive') ORDER BY id"):
             if job["id"] in self.threads:
                 continue
+            if job["kind"] in COPY_JOBS:
+                # Copying writes to one destination: one copy job at a time, and only with the destination connected.
+                if any(self._job_kind(j) in COPY_JOBS for j in running):
+                    continue
+                if self.conn.execute(
+                        "SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='paused' AND pause_reason IN "
+                        "('destination_full','destination_errors','dry_run','user')").fetchone():
+                    continue        # copying is paused as a whole, not just one drive
+                if not copy_destination(self.conn):
+                    if job["state"] == "queued" or job.get("pause_reason") != "destination":
+                        self.conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='destination' "
+                                          "WHERE id=?", (job["id"],))
+                    continue
+                if job["state"] == "waiting_for_drive" and job.get("pause_reason") == "destination" \
+                        and job["volume_id"] is not None and not self._mounted(job["volume_id"]):
+                    self.conn.execute("UPDATE job SET pause_reason=NULL WHERE id=?", (job["id"],))
+                    continue
             vid = job["volume_id"]
             if vid is not None:
                 if vid in busy_volumes:
                     continue
-                if not DeviceManager.mount_of(self.conn, vid):
+                if not self._mounted(vid):
                     if job["state"] == "queued":
                         self.conn.execute("UPDATE job SET state='waiting_for_drive' WHERE id=?", (job["id"],))
                     continue
-                if job["state"] == "waiting_for_drive" and not auto and job.get("pause_reason") == "drive_disconnected":
+                if job["state"] == "waiting_for_drive" and not auto and job.get("pause_reason") == "drive_disconnected" \
+                        and job["kind"] not in COPY_JOBS:
                     continue
                 busy_volumes.add(vid)
             elif any(self._job_kind(j) == job["kind"] for j in running):
@@ -159,6 +182,12 @@ class Worker:
                 continue           # finding duplicates and deciding take turns: one rebuilds what the other reads
             self._start(job)
             running.append(job["id"])
+
+    def _mounted(self, vid: int) -> bool:
+        """The drive is connected and its folder is there (what a job checks first, so a job
+        that would stop at once isn't started again and again)."""
+        m = DeviceManager.mount_of(self.conn, vid)
+        return bool(m and m.get("mount_path") and os.path.isdir(m["mount_path"]))
 
     def _job_volume(self, job_id: int):
         row = self.conn.execute("SELECT volume_id FROM job WHERE id=?", (job_id,)).fetchone()
@@ -179,7 +208,7 @@ class Worker:
         conn = db.connect(self.cfg.db_path)
         try:
             job = db.fetch_one(conn, "SELECT * FROM job WHERE id=?", (job_id,))
-            ctx = JobContext(conn, job, self.cfg, self.probe, self.notify)
+            ctx = JobContext(conn, job, self.cfg, self.probe, self.notify, helper=self.helper)
             label = ""
             if job["volume_id"]:
                 v = db.fetch_one(conn, "SELECT label FROM volume WHERE id=?", (job["volume_id"],))
@@ -204,14 +233,30 @@ class Worker:
                 queue_job(conn, job["then_kind"], job["volume_id"])
             elif job["kind"] in ("inventory", "hash"):
                 self.notify("scan_finished", f"{label}: scan finished", summary + " You can unplug the drive.")
+            elif job["kind"] == "copy":
+                self._copy_next(conn, label, summary)
         finally:
             conn.close()
             self.threads.pop(job_id, None)
             self.wake.set()
 
+    def _copy_next(self, conn, label: str, summary: str) -> None:
+        """A drive is done: say which one to connect next."""
+        plan = conn.execute("SELECT id FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
+        nxt = copy_cover.needed(conn, plan[0]) if plan else []
+        if nxt:
+            first = nxt[0]
+            more = f" ({len(nxt)} drives still needed)" if len(nxt) > 1 else ""
+            ask = (f"“{first['label']}” is connected and copying goes on." if first["connected"]
+                   else f"Unplug it and connect “{first['label']}”{more}.")
+            log_event(conn, "info", "copy_next", f"Done with “{label}”. {ask}")
+            self.notify("copying", f"{label}: copying done", f"{summary} {ask}")
+
     def _stopped(self, conn, job: dict, ctx: JobContext, stop: JobStopped, label: str) -> None:
         jid = job["id"]
-        ctx.report(force=True)
+        ctx.report(force=True, stop_message=stop.message or None)
+        if job["kind"] in COPY_JOBS and self._copy_stopped(conn, job, stop, label):
+            return
         if stop.reason == "pause":
             reason = "shutdown" if self.stopping.is_set() else "user"
             conn.execute("UPDATE job SET state='paused', pause_reason=?, requested=NULL WHERE id=?", (reason, jid))
@@ -232,6 +277,52 @@ class Worker:
                     "going on; resuming will keep trying file by file.")
             log_event(conn, "error", "job_io_errors", text, job_id=jid, volume_id=job["volume_id"])
             self.notify("drive_errors", f"{label}: read errors", text)
+
+    def _copy_stopped(self, conn, job: dict, stop: JobStopped, label: str) -> bool:
+        """Copy-specific stops. False for the ones handled like any job's (pause, cancel, unplugged source)."""
+        jid = job["id"]
+        dest = conn.execute("SELECT v.label FROM volume v WHERE v.role='destination' ORDER BY id DESC LIMIT 1").fetchone()
+        dname = f"“{dest[0]}”" if dest else "the destination"
+        if stop.reason == "drive_disconnected":
+            conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='drive_disconnected', requested=NULL "
+                         "WHERE id=?", (jid,))
+            text = (f"“{label}” was unplugged while copying. Copying goes on when you plug it back in; what was "
+                    "copied and checked is kept, and nothing half-written counts.")
+            log_event(conn, "warn", "job_waiting", text, job_id=jid, volume_id=job["volume_id"], dedup_key=f"waiting:{jid}")
+            self.notify("copying", f"{label} unplugged", text)
+            return True
+        if stop.reason == "destination_disconnected":
+            conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='destination', requested=NULL "
+                         "WHERE id=?", (jid,))
+            text = (f"The destination {dname} was disconnected. Copying goes on when you plug it back in; nothing "
+                    "half-written counts as copied.")
+            log_event(conn, "warn", "destination_unplugged", text, job_id=jid, dedup_key=f"destgone:{jid}")
+            self.notify("copying", "Destination unplugged", text)
+            return True
+        reasons = {
+            "destination_full": ("Destination full", "{msg} Copying is paused: make room or use a larger disk, then "
+                                 "press Resume on the Plan page."),
+            "destination_errors": ("Copying stopped", "{msg} Copying is paused. Check the destination disk (chkdsk in "
+                                   "Windows) before resuming."),
+            "dry_run": ("Copying paused", "Copying is paused because dry run is on."),
+        }
+        if stop.reason in reasons:
+            title, text = reasons[stop.reason]
+            text = text.format(msg=stop.message)
+            conn.execute("UPDATE job SET state='paused', pause_reason=?, error=?, requested=NULL WHERE id=?",
+                         (stop.reason, text, jid))
+            if stop.reason != "dry_run":
+                log_event(conn, "error", "copy_" + stop.reason, text, job_id=jid, volume_id=job["volume_id"])
+                self.notify("copying", title, text)
+            return True
+        if stop.reason == "io_errors":
+            conn.execute("UPDATE job SET state='paused', pause_reason='io_errors', requested=NULL WHERE id=?", (jid,))
+            text = (f"Paused copying from “{label}”: {stop.message} What was copied is kept. Resuming tries file by file; "
+                    "files it can't read are taken from another drive where one has them.")
+            log_event(conn, "error", "job_io_errors", text, job_id=jid, volume_id=job["volume_id"])
+            self.notify("drive_errors", f"{label}: read errors", text)
+            return True
+        return False
 
     # ── schedules ───────────────────────────────────────────────────────────────
     def schedule(self) -> None:
@@ -272,8 +363,9 @@ class Worker:
                 queue_job(self.conn, "resolve")
         # Keep the copy plan up to date once you've made one: a stale plan is rebuilt (it needs approving again).
         if plan_stale(self.conn) and plan_build.ready(self.conn) is None:
-            busy = self.conn.execute("SELECT 1 FROM job WHERE kind IN ('analyze','resolve','plan') AND state IN "
-                                     "('queued','running','paused','failed') LIMIT 1").fetchone()
+            busy = self.conn.execute("SELECT 1 FROM job WHERE (kind IN ('analyze','resolve','plan') AND state IN "
+                                     "('queued','running','paused','failed')) OR (kind IN ('copy','finish') "
+                                     "AND state='running') LIMIT 1").fetchone()
             if not busy:
                 queue_job(self.conn, "plan")
 

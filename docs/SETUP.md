@@ -501,12 +501,11 @@ the playlists on drives you've already scanned; the Music screen fills in when i
 The folder names can be changed in **Settings → Music**: two templates (albums and
 compilations) with examples that update as you type.
 
-## 16. The copy plan (Phase 6)
+## 16. The copy plan and copying (Phase 6)
 
 Phase 6 copies everything that's kept onto the destination drive and checks every copy.
-Its first part is in: the **Plan** screen shows where every file will go, what's left
-out and why, and lets you approve it. **Nothing is copied yet**: copying comes with the
-next update, and will need dry run switched off as well.
+The **Plan** screen shows where every file will go, what's left out and why, and lets
+you approve it; then **Start copying** copies it (see *Copying* below).
 
 Once every drive is scanned and the duplicates are decided, Home says *Make the copy
 plan*. On **Plan**, press **Make the plan**. It reads the whole catalog, so a large one
@@ -552,6 +551,54 @@ themselves are untouched, which is what lets every copy be checked against its s
 Files already in the archive stay where they are: a later plan never moves them, and a
 new file never takes their name.
 
+### Copying
+
+With a plan approved and the destination registered and plugged in, the Plan page shows
+**Copy and check**. **Start copying** asks once more, then switches dry run off: it's the
+only way dry run goes off. (After updating, run `sudo ./deploy/setup.sh` as usual: the
+root helper gains one command, emptying the destination's cache before copies are
+checked.)
+
+- **Drive by drive.** The Plan page lists the drives still needed, in order: the one that
+  can give the most first, drives in poor health last. Plug them in as you like: each
+  drive's copying starts by itself when it's connected, and a notification says when
+  it's time to swap. A drive that's no longer needed (everything on it came from the
+  others) drops off the list. Drives that are identical clones (two copies of the same
+  memory card) ask which is which when plugged in again, on the Drives page.
+- **Every file is checked.** It's hashed while it's read from the old drive and must
+  match its scan; it's written under a temporary name (`.archivist-partial-…`), read back
+  from the destination once the cache is emptied, and only then given its name and
+  counted. A file that reads differently from its scan is taken from another drive; if
+  no drive has a good copy, what was read goes to `_Quarantine`, never thrown away. A
+  read error is tried again, then another drive is used.
+- **Nothing is replaced.** If a file is already at a name on the destination (copied by
+  hand earlier, say), identical bytes are simply recorded; anything else stays as it is
+  and the new file gets ` (2)`.
+- **Pause and resume** whenever you like; copying goes on where it stopped. Unplugging a
+  drive or the destination pauses it too, and it goes on by itself when the drive is
+  back; nothing half-written ever counts. If the destination fills up (or would go below
+  the margin in Settings), copying pauses: make room, then **Resume**. If copies keep
+  reading back wrong, copying stops and asks you to check the destination (chkdsk in
+  Windows) first.
+- **Dry run back on** (Settings → Safety) pauses copying after the current file.
+  Approving a newer plan needs copying paused; after that, press Start copying again.
+- **Files that need a look** on the Plan page lists anything that couldn't be copied or
+  went to quarantine, with the reason.
+
+When it's done, Home says *The archive is complete*, and the destination holds, beside
+`Photos`, `Music`, `Files` and `_Quarantine`:
+
+| File | What |
+|---|---|
+| `README.txt` | what's where, readable without Archivist |
+| `_Archivist/report.html` | totals per drive, and everything that went wrong |
+| `_Archivist/manifest.csv.gz` | every file in the archive: size, BLAKE3 hash, the drive and path it came from |
+| `_Archivist/every-file.csv.gz` | every file on every drive and what became of it |
+| `_Quarantine/QUARANTINE.html` | the damaged files and why |
+| `Music/_Playlists/` | the rebuilt playlists and `library-history.csv` |
+
+To check a file yourself, compare its BLAKE3 hash (`b3sum`) with the manifest.
+
 ## 17. Running the tests on the box
 
 ```sh
@@ -576,7 +623,10 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
 Name and scan each drive, and once *Finding duplicates* has finished the **Plan** page can
-make a plan for them (about 200 files, with a few renamed and some in quarantine).
+make a plan for them (about 200 files, with a few renamed and some in quarantine). To try
+copying, plug in the simulated *New archive disk* on the Drives page and choose **Use as
+the destination**; the copies land in the `destination` folder next to the simulated
+drives.
 
 To try the Music screen, add `--music`. You then get three drives full of messy music
 instead: an old Windows PC with iTunes, Windows Media Player and Winamp; a laptop with

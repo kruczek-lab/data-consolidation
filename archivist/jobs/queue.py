@@ -15,6 +15,8 @@ KINDS = {
     "analyze": "Finding duplicates",
     "resolve": "Deciding what to keep",
     "plan": "Making the copy plan",
+    "copy": "Copying",
+    "finish": "Writing the archive's README, manifest and report",
 }
 ACTIVE = ("queued", "running", "paused", "waiting_for_drive")
 

@@ -187,6 +187,19 @@ def test_helper_refuses_source_mount_on_allowlisted_disk(tmp_path):
         h.cmd_mount_source("/dev/sdb1", "ntfs")
 
 
+def test_helper_flushes_only_a_registered_destination(tmp_path):
+    runner = FakeRunner({"blkid": "aa-bb\n"})
+    h = helper(tmp_path, runner)
+    h._require_block = lambda dev: None
+    with pytest.raises(HelperError, match="isn't registered as a destination"):
+        h.cmd_flush_destination("/dev/sdb1")
+    assert not any(c[0] == "blockdev" for c in runner.calls)
+    (tmp_path / "etc").mkdir(exist_ok=True)
+    (tmp_path / "etc/writable-disks").write_text("ptuuid=aa-bb size=1000\n")
+    assert h.cmd_flush_destination("/dev/sdb1") == {"flushed": True}
+    assert ["blockdev", "--flushbufs", "/dev/sdb1"] in runner.calls
+
+
 def test_helper_undoes_a_mount_that_is_not_read_only(tmp_path):
     runner = FakeRunner({"blkid": "zz\n"})
     h = helper(tmp_path, runner)

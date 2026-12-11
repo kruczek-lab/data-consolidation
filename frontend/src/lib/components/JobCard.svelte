@@ -23,7 +23,7 @@
 <div class="job stack">
   <div class="row between">
     <p class="title">
-      {job.kind_label}{#if showLabel && job.label} · <a href="/drives/{job.volume_id}">{job.label}</a>{/if}
+      {job.kind_label}{#if showLabel && job.label}{' · '}<a href="/drives/{job.volume_id}">{job.label}</a>{/if}
     </p>
     <p class="pct num">{job.percent !== null && job.percent !== undefined ? `${Math.floor(job.percent)}%` : ''}</p>
   </div>

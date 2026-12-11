@@ -42,7 +42,7 @@ def send_ntfy(url: str, title: str, message: str, *, token: str = "", priority: 
 
 
 TAGS = {"scan_finished": "white_check_mark", "drive_disconnected": "electric_plug",
-        "drive_errors": "warning", "backup_failed": "warning"}
+        "drive_errors": "warning", "backup_failed": "warning", "copying": "floppy_disk"}
 
 
 class Notifier:
@@ -67,6 +67,8 @@ class Notifier:
         if not url or not enabled:
             return
         prio = "high" if kind in ("drive_errors", "drive_disconnected", "backup_failed") else "default"
+        if kind == "copying" and ("full" in title or "stopped" in title or "unplugged" in title):
+            prio = "high"
 
         def go():
             ok, err = self.sender(url, title, message, token=token, priority=prio, tags=TAGS.get(kind, ""))
