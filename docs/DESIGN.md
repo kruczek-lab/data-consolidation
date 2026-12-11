@@ -3,8 +3,7 @@
 *Working name. Status: **proposal, revision 3, awaiting your OK**. Nothing below is built yet.*
 
 This document covers the architecture, database schema and UI screens, plus the
-setup, testing and phase plan around them. Revision 2 includes your answers
-(§11). The main changes:
+setup, testing and phase plan around them. The main changes in revision 2:
 
 - **Sources are mostly NTFS and FAT, plus a few HFS+.** FAT handling is added:
   local-time timestamps, codepages, weak volume IDs (§8.2). RAID and NAS disk
@@ -1570,21 +1569,7 @@ every drive, with nothing copied yet.
 
 ---
 
-## 11. Decisions and open questions
-
-### Your answers (revision 2)
-
-| Question | Your answer | What changed |
-|---|---|---|
-| Destination | A USB disk, possibly any mountable drive | Any mounted path works. Formatting advice and a mirror copy added (§8.5). |
-| Source formats | Mostly NTFS and FAT, a few macOS partitions | FAT details (§8.2) and a system-drive profile (§4.3). RAID/NAS disk support dropped. |
-| iTunes libraries | Old, no longer used | Not atomic. The music is cleaned up, playlists and history are kept, the databases are skipped (§4.6). |
-| Photo layout | Little metadata; lean on folder names | Folder-based layout where folders stay together (§4.7). More pixel and filename evidence in matching (§4.4). |
-| Scale | A dozen or more drives, under 2–4 TB | Every file fully hashed by default (§4.1). |
-| Using the archive | Plugged into Macs and Windows PCs | Formatted NTFS and written with ntfs-3g. Macs get read-only access, which protects the archive (§8.5). |
-| This PC | 16 GB RAM, 500 GB SSD | 2 GB read buffer. Previews for every photo, with the cache capped at 60 GB (§3.3, §7.4). |
-
-### Decisions I've made (tell me if you want any changed)
+## 11. Decisions
 
 1. Svelte frontend, prebuilt and committed (no Node on the server).
 2. BLAKE3 everywhere. Every file is fully hashed by default; smart hashing is a
@@ -1603,10 +1588,6 @@ every drive, with nothing copied yet.
    Lightroom catalog.
 10. HTTP on the LAN by default, with self-signed HTTPS as an option.
 11. Folder near-duplicates resolve to "best copy + union of extras".
-
-### Open questions
-
-None. Phase 1 starts when you give the go-ahead.
 
 ---
 
