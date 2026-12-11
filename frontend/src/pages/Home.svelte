@@ -140,6 +140,21 @@
             {/if}
           </section>
         {/if}
+        {#if s.music}
+          {@const mu = s.music}
+          <section class="card stack" aria-labelledby="mu-h">
+            <div class="row between">
+              <h2 id="mu-h">Music</h2>
+              <a class="small" href="/music">Open</a>
+            </div>
+            <div class="hrow">
+              <a href="/music" class="hcell"><span class="num big-ish">{count(mu.songs)}</span><span class="tiny muted">{mu.songs === 1 ? 'song' : 'songs'} kept</span></a>
+              <a href="/music" class="hcell"><span class="num big-ish">{count(mu.albums + mu.compilations)}</span><span class="tiny muted">{mu.albums + mu.compilations === 1 ? 'album' : 'albums'}</span></a>
+              <a href="/music?tab=playlists" class="hcell"><span class="num big-ish">{count(mu.playlists)}</span><span class="tiny muted">{mu.playlists === 1 ? 'playlist' : 'playlists'}</span></a>
+            </div>
+            {#if mu.unsorted}<p class="tiny muted">{count(mu.unsorted)} without enough tags to file: <a href="/music?tab=unsorted">see them</a></p>{/if}
+          </section>
+        {/if}
         <section class="card stack" aria-labelledby="act-h">
           <h2 id="act-h">Recent activity</h2>
           {#each s.activity as e (e.id)}

@@ -29,8 +29,11 @@ in Settings with a preview of what would change. Nothing is copied yet.
 old iTunes/Winamp library files into the catalog, so the music cleanup won't need the
 drives again. The same recording is recognised by its sound across MP3, AAC, FLAC and
 WAV, whatever it's called or tagged; the best copy is kept, worse copies are left out
-only when that's certain, and remasters and live versions are always kept. Still to
-come: filing music by artist and album, and rebuilding playlists.
+only when that's certain, and remasters and live versions are always kept. The
+**Music** screen shows the Music folder as it will be: songs filed by artist and album
+(compilations together, songs without enough tags kept apart, never guessed), and your
+playlists rebuilt to point at the songs that are kept, with ratings and play counts
+from old iTunes libraries saved alongside.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)

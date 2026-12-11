@@ -435,6 +435,7 @@ def status(conn, cfg) -> dict:
         "health": health_views.counts(conn),
         "duplicates": dup_views.summary(conn),
         "review": review_views.summary(conn),
+        "music": _music(conn),
         "next_step": next_step(cards, devs, active, conn),
         "alerts": _alerts(conn, cards, devs, alive),
         "active_jobs": active,
@@ -574,3 +575,16 @@ def browse(conn, volume_id: int, dir_id: int | None, offset: int = 0, limit: int
                                    "n_bytes": d["n_bytes"], "scan_state": d["scan_state"], "duplicate": groups.get(d["id"])},
             "breadcrumbs": list(reversed(crumbs)), "folders": subdirs, "files": files, "total_files": total_files,
             "offset": offset, "limit": limit}
+
+
+def _music(conn) -> dict | None:
+    """The Music folder's numbers as last worked out (the Music screen works them out again
+    when something has changed; Home doesn't wait for that)."""
+    row = conn.execute("SELECT value FROM meta WHERE key='music_layout'").fetchone()
+    if not row:
+        return None
+    try:
+        s = json.loads(row[0])["summary"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return s if s.get("songs") else None

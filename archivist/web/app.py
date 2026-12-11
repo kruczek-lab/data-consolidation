@@ -31,7 +31,7 @@ from archivist.notify import send_ntfy
 from archivist.util import now_iso
 from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
 from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
-from archivist.web import auth, duplicates, health, review, views
+from archivist.web import auth, duplicates, health, music, review, views
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
@@ -335,6 +335,43 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/analyze")
     def analyze_now():
         return {"job_id": queue_job(conn(), "analyze")}
+
+    # ── music (Phase 5: the Music folder as it will be) ─────────────────────────
+    @app.get("/api/music")
+    def music_summary():
+        return music.summary(conn())
+
+    @app.get("/api/music/browse")
+    def music_browse(path: str = ""):
+        return music.browse(conn(), path)
+
+    @app.get("/api/music/search")
+    def music_search(q: str = ""):
+        return music.search(conn(), q)
+
+    @app.get("/api/music/playlists")
+    def music_playlists():
+        return music.playlists(conn())
+
+    @app.get("/api/music/playlists/{pid}")
+    def music_playlist(pid: int):
+        p = music.playlist(conn(), pid)
+        if not p:
+            error(404, "That playlist is no longer in the catalog. Playlists are read again each time duplicates "
+                       "are looked for.")
+        return p
+
+    @app.get("/api/music/history")
+    def music_history(limit: int = 50):
+        return music.history(conn(), min(max(1, limit), 500))
+
+    @app.get("/api/music/player-files")
+    def music_player_files():
+        return music.player_files(conn())
+
+    @app.post("/api/music/template-preview")
+    def music_template_preview(body: dict = Body(...)):
+        return music.template_preview(body if isinstance(body, dict) else {})
 
     # ── review (Phase 4: decisions) ─────────────────────────────────────────────
     def _choice_error(e: Exception):

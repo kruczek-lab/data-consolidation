@@ -14,6 +14,7 @@
   import Duplicates from './pages/Duplicates.svelte';
   import FolderCompare from './pages/FolderCompare.svelte';
   import Review from './pages/Review.svelte';
+  import Music from './pages/Music.svelte';
 
   onMount(checkSession);
 
@@ -34,6 +35,7 @@
     const fc = p.match(/^\/duplicates\/folders\/(\d+)$/);
     if (fc) return { component: FolderCompare, title: 'Folder copies', props: { id: Number(fc[1]) } };
     if (p === '/review') return { component: Review, title: 'Review' };
+    if (p === '/music') return { component: Music, title: 'Music' };
     if (p === '/search') return { component: Search, title: 'Search' };
     if (p === '/browse') return { component: Browse, title: 'Browse' };
     if (p === '/settings') return { component: Settings, title: 'Settings' };

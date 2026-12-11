@@ -1,0 +1,321 @@
+"""The Music screen: the Music folder as it will be, playlists, and old player files.
+
+Everything is read from the layout (``archivist.music.layout``), which is worked out again
+first whenever the decisions or the folder templates have changed. Nothing is copied.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+
+from archivist import db, settings
+from archivist.analysis import music as AM
+from archivist.catalog import NOT_CONTENT
+from archivist.music import layout
+
+NC = int(NOT_CONTENT)
+STATUS_WORDS = {"album": "Album", "compilation": "Compilation", "loose": "No album", "unsorted": "Unsorted"}
+TAGS_FROM_WORDS = {"file": None, "itunes": "tags from an old iTunes library",
+                   "itunes_folder": "tags from iTunes' own folder names"}
+HOW_WORDS = {"path": "found where the playlist says", "suffix": "found by its folder and file name",
+             "tags": "found by its artist and title"}
+
+
+def summary(conn) -> dict:
+    s = layout.ensure(conn)
+    analyzed = conn.execute("SELECT value FROM meta WHERE key='analyzed_rev'").fetchone()
+    lists = conn.execute(
+        "SELECT count(*), sum(e.status IN ('found','ambiguous')), sum(e.status='missing'), sum(e.status='ambiguous') "
+        "FROM playlist p JOIN playlist_entry e ON e.playlist_id=p.id WHERE p.out_name IS NOT NULL").fetchone()
+    hist = conn.execute(
+        "SELECT count(DISTINCT library_id), count(DISTINCT content_id), "
+        "count(DISTINCT CASE WHEN rating > 0 THEN content_id END), "
+        "count(DISTINCT CASE WHEN play_count > 0 THEN content_id END) FROM library_track "
+        "WHERE content_id IS NOT NULL AND (rating > 0 OR play_count > 0)").fetchone()
+    player = conn.execute("SELECT count(*), coalesce(sum(f.size), 0) FROM music_extra x JOIN file f ON f.id=x.file_id "
+                          "WHERE x.role LIKE 'player%'").fetchone()
+    return {
+        "analyzed": analyzed is not None,
+        "summary": s,
+        "line": _line(s),
+        "playlists": {"written": s.get("playlists", 0), "entries": lists[0] or 0, "found": lists[1] or 0,
+                      "missing": lists[2] or 0, "ambiguous": lists[3] or 0,
+                      "unreadable": conn.execute("SELECT count(*) FROM playlist WHERE error IS NOT NULL").fetchone()[0]},
+        "history": {"libraries": hist[0], "songs": hist[1], "rated": hist[2], "played": hist[3]},
+        "player_files": {"count": player[0], "bytes": player[1],
+                         "kept": bool(settings.get(conn, "music_keep_player_files", False))},
+        "templates": layout.templates(conn),
+        "default_templates": layout.DEFAULT_TEMPLATES,
+    }
+
+
+def _line(s: dict) -> str:
+    if not s.get("songs"):
+        return ""
+    parts = [f"{s['songs']:,} song{'s' if s['songs'] != 1 else ''}",
+             f"{s['albums']:,} album{'s' if s['albums'] != 1 else ''} by {s['artists']:,} "
+             f"artist{'s' if s['artists'] != 1 else ''}"]
+    if s.get("compilations"):
+        parts.append(f"{s['compilations']:,} compilation{'s' if s['compilations'] != 1 else ''}")
+    if s.get("unsorted"):
+        parts.append(f"{s['unsorted']:,} unsorted")
+    if s.get("playlists"):
+        parts.append(f"{s['playlists']:,} playlist{'s' if s['playlists'] != 1 else ''}")
+    return " · ".join(parts)
+
+
+# ── the Music folder ───────────────────────────────────────────────────────────
+def browse(conn, path: str) -> dict:
+    """One folder of the Music folder as it will be: its subfolders, and its songs with
+    where each comes from."""
+    layout.ensure(conn)
+    path = "/".join(p for p in (path or "").split("/") if p)
+    prefix = path + "/" if path else ""
+    folders: dict[str, dict] = {}
+    for folder, n, size, status in conn.execute(
+            "SELECT m.folder, count(*), sum(c.size), min(m.status) FROM music_place m JOIN content c ON c.id=m.content_id "
+            "WHERE m.folder = ? OR m.folder LIKE ? ESCAPE '\\' GROUP BY m.folder",
+            (path, _like(prefix) + "%")):
+        if folder == path:
+            continue
+        name = folder[len(prefix):].split("/", 1)[0]
+        f = folders.setdefault(name, {"name": name, "path": prefix + name, "songs": 0, "bytes": 0, "folders": 0,
+                                      "status": status})
+        f["songs"] += n
+        f["bytes"] += size or 0
+        if "/" in folder[len(prefix):]:
+            f["folders"] += 1
+        if status != f["status"]:
+            f["status"] = "mixed"
+    covers = {r[0]: r[1] for r in conn.execute(
+        "SELECT x.folder, c.blake3 FROM music_extra x JOIN content c ON c.id=x.content_id "
+        "WHERE x.role='cover' AND c.has_thumb=1 AND (x.folder=? OR x.folder LIKE ? ESCAPE '\\') ORDER BY x.rowid DESC",
+        (path, _like(prefix) + "%"))}
+    for f in folders.values():
+        # An artist's folder shows the cover of one of its albums.
+        hexd = covers.get(f["path"]) or next((h for k, h in sorted(covers.items()) if k.startswith(f["path"] + "/")), None)
+        f["cover"] = hexd.hex() if hexd else None
+    songs = _songs(conn, "m.folder = ?", (path,))
+    extras = [{"name": r[0], "role": r[1], "note": r[2], "before": _before(r[3], r[4], r[5])}
+              for r in conn.execute(
+                  "SELECT x.name, x.role, x.note, v.label, d.path, f.name FROM music_extra x JOIN file f ON f.id=x.file_id "
+                  "JOIN dir d ON d.id=f.dir_id JOIN volume v ON v.id=f.volume_id WHERE x.folder=? ORDER BY x.name",
+                  (path,))]
+    order = sorted(folders.values(), key=lambda f: (f["name"].startswith("_"), f["name"] == "Compilations",
+                                                     f["name"].casefold()))
+    crumbs = []
+    acc = []
+    for p in path.split("/") if path else []:
+        acc.append(p)
+        crumbs.append({"name": p, "path": "/".join(acc)})
+    cover = covers.get(path)
+    return {"path": path, "crumbs": crumbs, "folders": order, "songs": songs, "extras": extras,
+            "cover": cover.hex() if cover else None, "album": _album_facts(songs)}
+
+
+def _like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _before(label: str, dpath: str, name: str) -> dict:
+    return {"drive": label, "path": f"{dpath}/{name}" if dpath else name}
+
+
+def _songs(conn, where: str, args: tuple, limit: int = 2000) -> list[dict]:
+    rows = db.fetch_all(conn,
+        f"SELECT m.*, c.size, c.health, c.has_clip, c.blake3, v.label, d.path AS dpath, f.name AS src_name, "
+        f"am.duration_s, am.codec, am.bitrate, am.lossless FROM music_place m JOIN content c ON c.id=m.content_id "
+        f"JOIN file f ON f.id=m.file_id JOIN dir d ON d.id=f.dir_id JOIN volume v ON v.id=f.volume_id "
+        f"LEFT JOIN audio_meta am ON am.content_id=m.content_id WHERE {where} "
+        f"ORDER BY m.folder, m.disc, m.track, m.name LIMIT ?", (*args, limit))
+    tracks = AM.load_tracks(conn, [r["content_id"] for r in rows], with_fp=False) if rows else {}
+    copies = dict(conn.execute(
+        f"SELECT content_id, count(*) FROM file WHERE content_id IN ({','.join('?' * len(rows))}) "
+        f"AND (flags & ?)=0 GROUP BY content_id", (*[r["content_id"] for r in rows], NC)).fetchall()) if rows else {}
+    out = []
+    for r in rows:
+        t = tracks.get(r["content_id"])
+        quality = t.quality_words() if t else _plain_quality(r)
+        out.append({
+            "content_id": r["content_id"], "hex": r["blake3"].hex(), "folder": r["folder"], "name": r["name"],
+            "title": r["title"], "artist": r["artist"], "album_artist": r["album_artist"], "album": r["album"],
+            "year": r["year"], "disc": r["disc"], "track": r["track"], "status": r["status"],
+            "tags_from": TAGS_FROM_WORDS.get(r["tags_from"]), "note": r["note"], "size": r["size"],
+            "duration_s": r["duration_s"], "quality": quality, "health": r["health"], "clip": bool(r["has_clip"]),
+            "before": _before(r["label"], r["dpath"], r["src_name"]),
+            "copies": copies.get(r["content_id"], 1),
+            "group_id": _group_of(conn, r["content_id"]),
+        })
+    return out
+
+
+def _plain_quality(r: dict) -> str | None:
+    if not r.get("codec"):
+        return None
+    name = AM.LOSSLESS_NAMES.get(r["codec"]) or AM.LOSSY_NAMES.get(r["codec"]) or r["codec"].upper()
+    kbps = round((r["bitrate"] or 0) / 1000)
+    return name if r["lossless"] or not kbps else f"{name}, {kbps} kbit/s"
+
+
+def _group_of(conn, cid: int) -> int | None:
+    row = conn.execute("SELECT m.group_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id "
+                       "WHERE g.kind='music' AND m.ref_type='content' AND m.ref_id=?", (cid,)).fetchone()
+    return row[0] if row else None
+
+
+def _album_facts(songs: list[dict]) -> dict | None:
+    if not songs or songs[0]["status"] not in ("album", "compilation"):
+        return None
+    keys = {(s["status"], s["album"]) for s in songs}
+    if len(keys) != 1:
+        return None
+    discs = {s["disc"] for s in songs if s["disc"]}
+    return {"status": songs[0]["status"], "album": songs[0]["album"], "artist": songs[0]["album_artist"],
+            "year": songs[0]["year"], "discs": len(discs) or 1, "songs": len(songs),
+            "bytes": sum(s["size"] or 0 for s in songs),
+            "seconds": round(sum(s["duration_s"] or 0 for s in songs)),
+            "sources": sorted({s["before"]["drive"] for s in songs})}
+
+
+def search(conn, q: str, limit: int = 100) -> dict:
+    layout.ensure(conn)
+    q = (q or "").strip()
+    if len(q) < 2:
+        return {"q": q, "songs": [], "folders": []}
+    like = "%" + _like(q) + "%"
+    songs = _songs(conn, "(m.title LIKE ? ESCAPE '\\' OR m.artist LIKE ? ESCAPE '\\' OR m.album LIKE ? ESCAPE '\\' "
+                         "OR m.name LIKE ? ESCAPE '\\' OR f.name LIKE ? ESCAPE '\\')", (like,) * 5, limit)
+    folders = [{"path": r[0], "songs": r[1]} for r in conn.execute(
+        "SELECT folder, count(*) FROM music_place WHERE folder LIKE ? ESCAPE '\\' GROUP BY folder "
+        "ORDER BY folder LIMIT 30", (like,))]
+    return {"q": q, "songs": songs, "folders": folders}
+
+
+# ── playlists ──────────────────────────────────────────────────────────────────
+def playlists(conn) -> dict:
+    layout.ensure(conn)
+    stats = defaultdict(lambda: [0, 0, 0, 0])
+    for pid, status, n in conn.execute("SELECT playlist_id, status, count(*) FROM playlist_entry GROUP BY 1, 2"):
+        i = {"found": 0, "ambiguous": 1, "missing": 2, "stream": 3}.get(status, 2)
+        stats[pid][i] += n
+    rows = db.fetch_all(conn,
+        "SELECT p.*, v.label, d.path AS dpath, f.name AS src_name FROM playlist p LEFT JOIN file f ON f.id=p.file_id "
+        "LEFT JOIN dir d ON d.id=f.dir_id LEFT JOIN volume v ON v.id=f.volume_id "
+        "ORDER BY p.error IS NOT NULL, p.same_as IS NOT NULL, p.out_name IS NULL, lower(p.name), p.id")
+    names = {r["id"]: r["out_name"] for r in rows}
+    out = []
+    for r in rows:
+        found, ambiguous, missing, streams = stats[r["id"]]
+        out.append({"id": r["id"], "name": r["name"], "out_name": r["out_name"], "format": r["format"],
+                    "format_words": "iTunes playlist" if r["format"] == "itunes" else
+                    {"m3u": "M3U", "pls": "PLS", "wpl": "Windows Media Player", "xspf": "XSPF",
+                     "asx": "ASX"}.get(r["format"], r["format"]),
+                    "smart": bool(r["smart"]), "entries": r["n_entries"], "found": found, "ambiguous": ambiguous,
+                    "missing": missing, "streams": streams, "error": r["error"],
+                    "same_as": r["same_as"], "same_as_name": names.get(r["same_as"]),
+                    "source": _before(r["label"], r["dpath"], r["src_name"]) if r["label"] else None})
+    return {"items": out, "history": history(conn, 12)}
+
+
+def playlist(conn, pid: int) -> dict | None:
+    layout.ensure(conn)
+    p = next((x for x in playlists(conn)["items"] if x["id"] == pid), None)
+    if not p:
+        return None
+    redirect = layout.kept_content(conn)
+    outcome = dict(conn.execute("SELECT content_id, action FROM outcome").fetchall())
+    entries = []
+    for pos, raw, hint, cid, how, status in conn.execute(
+            "SELECT pos, raw, hint, content_id, how, status FROM playlist_entry WHERE playlist_id=? ORDER BY pos",
+            (pid,)):
+        e = {"pos": pos, "raw": raw, "hint": hint, "status": status, "how": HOW_WORDS.get(how), "target": None,
+             "redirected": False, "note": None}
+        if cid is not None:
+            kept = redirect.get(cid, cid)
+            e["redirected"] = kept != cid
+            e["target"] = archive_path(conn, kept)
+            if outcome.get(kept) == "quarantine":
+                e["note"] = "This song is damaged and goes to quarantine, so it's left out of the playlist."
+            elif e["redirected"]:
+                e["note"] = "The file it named is left out; this better copy of the same song is kept."
+        entries.append(e)
+    return {**p, "lines": entries}
+
+
+def archive_path(conn, cid: int) -> str | None:
+    """Where a kept file will be in the archive, as far as is known before the plan."""
+    m = conn.execute("SELECT folder, name FROM music_place WHERE content_id=?", (cid,)).fetchone()
+    if m:
+        return f"Music/{m[0]}/{m[1]}"
+    row = conn.execute(
+        "SELECT v.label, d.path, f.name, f.category FROM file f JOIN dir d ON d.id=f.dir_id JOIN volume v "
+        "ON v.id=f.volume_id LEFT JOIN keeper k ON k.content_id=f.content_id AND k.main=1 "
+        "WHERE f.content_id=? AND (f.flags & ?)=0 AND (k.file_id=f.id OR k.file_id IS NULL) ORDER BY f.id LIMIT 1",
+        (cid, NC)).fetchone()
+    if not row:
+        return None
+    if row[3] in ("photo", "camera_video"):
+        return "Photos/ (with the photos from its folder)"
+    return "Files/" + "/".join(x for x in (row[0], row[1], row[2]) if x)
+
+
+def history(conn, limit: int = 50) -> dict:
+    """Ratings and play counts from old iTunes libraries. A song in two libraries (an old
+    and a newer copy) counts once: its highest play count and rating."""
+    rows = db.fetch_all(conn,
+        "SELECT content_id, max(play_count) AS plays, max(rating) AS rating, min(date_added) AS added, "
+        "max(last_played) AS last_played, max(name) AS name, max(artist) AS artist FROM library_track "
+        "WHERE content_id IS NOT NULL AND (play_count > 0 OR rating > 0) GROUP BY content_id "
+        "ORDER BY plays DESC, rating DESC LIMIT ?", (limit,))
+    redirect = layout.kept_content(conn)
+    for r in rows:
+        r["stars"] = round((r["rating"] or 0) / 20)
+        r["target"] = archive_path(conn, redirect.get(r["content_id"], r["content_id"]))
+    return {"top": rows}
+
+
+# ── old player files ───────────────────────────────────────────────────────────
+def player_files(conn) -> dict:
+    layout.ensure(conn)
+    groups: dict[str, dict] = {}
+    for note, label, dpath, name, size in conn.execute(
+            "SELECT x.note, v.label, d.path, f.name, f.size FROM music_extra x JOIN file f ON f.id=x.file_id "
+            "JOIN dir d ON d.id=f.dir_id JOIN volume v ON v.id=f.volume_id WHERE x.role LIKE 'player%' "
+            "ORDER BY x.note, v.label, d.path, f.name"):
+        g = groups.setdefault(note, {"what": note, "count": 0, "bytes": 0, "examples": []})
+        g["count"] += 1
+        g["bytes"] += size or 0
+        if len(g["examples"]) < 5:
+            g["examples"].append(_before(label, dpath, name))
+    return {"kept": bool(settings.get(conn, "music_keep_player_files", False)),
+            "groups": sorted(groups.values(), key=lambda g: -g["bytes"])}
+
+
+# ── folder templates ───────────────────────────────────────────────────────────
+EXAMPLES = [
+    ("album", {"albumartist": "Radiohead", "artist": "Radiohead", "album": "OK Computer", "year": "1997", "disc": None,
+               "track": 1, "title": "Airbag", "genre": "Rock"}, "flac"),
+    ("album", {"albumartist": "Pink Floyd", "artist": "Pink Floyd", "album": "The Wall", "year": "1979", "disc": 2,
+               "track": 5, "title": "Comfortably Numb", "genre": "Rock"}, "mp3"),
+    ("album", {"albumartist": "Moby", "artist": "Moby feat. Gwen Stefani", "album": "18", "year": "2002",
+               "disc": None, "track": 3, "title": "South Side", "genre": ""}, "m4a"),
+    ("compilation", {"albumartist": "", "artist": "Blur", "album": "Now That's What I Call Music! 33", "year": "1996",
+                     "disc": None, "track": 4, "title": "Country House", "genre": "Pop"}, "mp3"),
+]
+
+
+def template_preview(templates: dict) -> dict:
+    """Example songs filed with these templates, or what's wrong with them."""
+    out, errors = [], {}
+    clean = {}
+    for kind, default in layout.DEFAULT_TEMPLATES.items():
+        try:
+            clean[kind] = layout.check_template(templates.get(kind) or default, kind)
+        except ValueError as e:
+            errors[kind] = str(e)
+    for kind, values, ext in EXAMPLES:
+        if kind in clean:
+            parts = layout.render(clean[kind], values)
+            out.append({"kind": kind, "path": "Music/" + "/".join(parts) + "." + ext,
+                        "song": f"{values['artist']} – {values['title']}"})
+    return {"ok": not errors, "errors": errors, "examples": out}

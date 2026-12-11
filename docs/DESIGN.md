@@ -752,6 +752,64 @@ versions step. Steps 3 and 4 of the plan, with these details:
   left out; a damaged copy is only left out for a healthy one that sounds at least as
   good, and otherwise the group is a conflict for review.
 
+**As built in Phase 5, part 3 (filing, playlists, the Music screen).** Steps 6 and 8 of
+the plan, in `music/layout.py`, `music/playlists.py` and `music/output.py` (migration
+0006). The analyze job reads playlists after *Matching songs* and files music after
+*Deciding what to keep*; the layout is worked out again whenever the decisions or the
+templates change (the Music screen checks first), so it always follows the review.
+
+- *What's filed*: the archived copy of each kept content whose file is categorised
+  music (the `keeper`, or its only loose copy), not left out or quarantined. A song kept
+  twice by your choice of a folder appears once: Music is filed by content.
+- *Templates* (Settings → Music): `{albumartist}/{album}[ ({year})]/[{disc}-][{track:02}
+  - ]{title}` and `Compilations/{album}[ ({year})]/[{disc}-][{track:02} - ][{artist} -
+  ]{title}`. A part in brackets is dropped when a field in it is empty; `{disc}` is empty
+  on single-disc albums. Templates are validated (known fields, `{title}` in the file
+  name, an artist in the album template, no `_` first folder).
+- *Grouping*: by album artist (else the artist most of the album's songs in that folder
+  have, without "feat."), and album, compared without case, accents or punctuation.
+  Each artist folder gets one spelling. An album key whose songs carry two years with
+  overlapping track numbers is split by year (an original and a reissue).
+- *Compilations*: the compilation flag without a single album artist, a "Various
+  Artists"-style album artist, or a folder where one album's songs have three or more
+  artists making up at least half the songs and no album artist.
+- *Missing tags*: placeholders ("Unknown Artist", "Unknown Album (date)", "Track 1")
+  count as missing. A file with no artist, album artist or album takes its tags from an
+  iTunes library that lists it (matched by path), else from iTunes' own
+  `iTunes Music/Artist/Album/1-02 Title` folders. No artist, or neither title nor album:
+  `_Unsorted/<drive>/<original folder>/<own name>`. Artist and title without album:
+  `Artist/Unknown Album/`.
+- *Names*: `<>:"/\|?*` become `_`, control characters go, no trailing dot or space, no
+  reserved device names, folders at most 100 characters and file names 120 before the
+  extension. Clashes (compared without case, as on NTFS) are numbered `(2)`, `(3)`, the
+  better-sounding song keeping the plain name.
+- *Companions*: `cover|folder|front.jpg|jpeg|png` (not left out by the resolver) travel
+  with the album when their folder holds that album only; a cue sheet travels with the
+  file it names (by name, or by stem when it names the WAV the file was made from), and
+  that file keeps its own name. Old player files (`.itl`, `.itc`, `.itdb`, `.wmdb`,
+  iTunes library XML, WMP `AlbumArt_*` and `AlbumArtSmall.jpg`, Winamp `Plugins/ml`
+  databases) are listed in `music_extra`; the plan leaves them out unless
+  `music_keep_player_files` is on.
+- *Playlists*: M3U/M3U8 (code page 1252 when not UTF-8), PLS, WPL/ZPL, ASX (with a
+  fallback for not-quite-XML), XSPF, iTunes XML (via `plistlib`; the library, built-in
+  and folder lists skipped, smart lists kept as saved) and Winamp's `playlists.xml` for
+  names. XML declaring entities isn't read. Entries are found in order: exactly,
+  relative to the playlist's folder on its drive; by the longest matching end of the
+  path on any drive (the playlist's own drive wins a tie; the file name alone only when
+  it's meaningful and one song has it); by artist and title, when one song (or one group
+  of the same recording) has them. Several different files matching equally are
+  "ambiguous": the first is used and the entry is shown. At output, an entry follows
+  `outcome.better_id` to the kept song.
+- *Output* (written in Phase 6): `Music/_Playlists/<name>.m3u8`, UTF-8 with CRLF,
+  relative paths with forward slashes, `#EXTINF` from the playlist or the tags; entries
+  not found, quarantined or not archived stay as `#` comments. Playlists with the same
+  name and the same songs (two copies of a library) are written once; others with the
+  same name are numbered. `library-history.csv` (UTF-8 with BOM, for Excel) has one row
+  per kept song with its highest rating and play count across libraries, the earliest
+  date added and latest play, and where it's archived; songs not found are listed too.
+- *Not yet*: AcoustID/MusicBrainz lookups and writing tags to the copies stay optional
+  and off; the Music screen shows where each song's tags came from instead of a tag diff.
+
 ### 4.7 Plan, layout and pre-flight
 
 Archive layout (each part is configurable; defaults shown):
@@ -1226,6 +1284,9 @@ CREATE TABLE lookup_cache (service TEXT NOT NULL, key TEXT NOT NULL, status TEXT
   PRIMARY KEY (service, key));
 -- As built (migration 0005): audio_analysis (fingerprint, audio and sample MD5s, level,
 -- cut-off, frequency profile, every tag) and captured (playlist and library file copies).
+-- As built (migration 0006): playlist, playlist_entry, library_track (iTunes tags, ratings,
+-- plays), music_place (each kept song's folder and name) and music_extra (covers, cue
+-- sheets, old player files). album/track/lookup_cache wait for the online lookups.
 CREATE TABLE playlist (id INTEGER PRIMARY KEY, file_id INTEGER REFERENCES file(id), format TEXT, name TEXT);
 CREATE TABLE playlist_entry (playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL, raw TEXT,
   content_id INTEGER, status TEXT, PRIMARY KEY (playlist_id, pos));
@@ -1311,7 +1372,7 @@ https://claude.ai/artifact/D5BW38ZgnB5xPYbtqjbB2H
 | 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. *As built in Phase 3:* each copy with what only it has and what it lacks; files not in every copy (whole folders rolled up into one row) with ✓/– per copy; the same files under other names. *Phase 4:* "What happens" with **Keep this copy** per copy, **Keep all copies separately**, and back to the automatic choice. |
 | 11 | **Review queue** | The fast review screen (wireframes below). *As built in Phase 4:* the summary banner; one suggestion at a time, biggest savings first, with Keep / Leave out switches per version; keys 1 accept · 2 keep everything · S skip · ← → · Z undo · C compare · A same for similar; swipe right/left on a phone; an undo message after every choice; *Your choices* with undo; `/review?group=N` opens any decision. |
 | 12 | **Spot-check** | Same UI as the review queue, showing auto-decisions with ✓ correct / ✗ wrong, and per-rule accuracy. *As built in Phase 4:* a tab of Review; *Looks right / Not right / Not sure*, fix it in place, per-rule counts and an on/off switch per rule. |
-| 13 | **Music** | Browse by artist and album as it *will* be. Before→after folder and tag diff, unsorted list, playlists and unmatched entries, summary line. |
+| 13 | **Music** | Browse by artist and album as it *will* be. Before→after folder and tag diff, unsorted list, playlists and unmatched entries, summary line. *As built in Phase 5:* the summary line and tiles for Library, Unsorted, Playlists and Not archived; the Music folder as a folder browser (album header with cover, each song with its new name, where it comes from, its sound quality and clip, and where its tags came from), search; each playlist entry with ✓/?/✕ and where it now points; play history; old player files. Templates in Settings → Music with live examples. |
 | 14 | **Plan** | Final archive tree with totals, pre-flight results, flagged and quarantined items, layout options, Export, **Approve**. |
 | 15 | **Execute** | Per-drive copy queues, the drive-swap planner, verify status, failures. |
 | 16 | **Reports** | Final, quarantine and verify reports, catalog backups. |

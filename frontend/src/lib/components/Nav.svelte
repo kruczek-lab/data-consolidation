@@ -8,12 +8,13 @@
   const DRIVES = { href: '/drives', label: 'Drives', icon: 'M4 5h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 8h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z' };
   const REVIEW = { href: '/review', label: 'Review', icon: 'M9 11l3 3 8-8M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h11' };
   const DUPS = { href: '/duplicates', label: 'Duplicates', icon: 'M8 8h11v11H8zM5 16V5h11' };
+  const MUSIC = { href: '/music', label: 'Music', icon: 'M9 18V6l10-2v12M9 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0zm10-2a2 2 0 1 1-4 0 2 2 0 0 1 4 0z' };
   const HEALTH = { href: '/health', label: 'Health', icon: 'M3 12h4l3-7 4 14 3-7h4' };
   const SEARCH = { href: '/search', label: 'Search', icon: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.5-4.5' };
   // On a phone the bottom bar keeps five tabs: Jobs and Settings move to icons in the top bar, and
   // Duplicates is reached from Review and Home.
   const items = [HOME, DRIVES, REVIEW, HEALTH, SEARCH];
-  const desk = [HOME, DRIVES, REVIEW, DUPS, HEALTH, SEARCH, { href: '/jobs', label: 'Jobs', icon: JOBS }, { href: '/settings', label: 'Settings', icon: GEAR }];
+  const desk = [HOME, DRIVES, REVIEW, DUPS, MUSIC, HEALTH, SEARCH, { href: '/jobs', label: 'Jobs', icon: JOBS }, { href: '/settings', label: 'Settings', icon: GEAR }];
 
   function active(href) {
     if (href === '/') return route.path === '/';

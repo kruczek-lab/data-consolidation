@@ -3,6 +3,7 @@
   import { tick } from 'svelte';
   import { api, toast, session, checkSession } from '../lib/state.svelte.js';
   import RulesEditor from '../lib/components/RulesEditor.svelte';
+  import MusicSettings from '../lib/components/MusicSettings.svelte';
 
   let s = $state(null);
   let safety = $state(null);
@@ -29,9 +30,9 @@
   }
   onMount(async () => {
     await load();
-    if (location.hash === '#rules') {
+    if (location.hash === '#rules' || location.hash === '#music') {
       await tick();
-      document.getElementById('rules')?.scrollIntoView();
+      document.getElementById(location.hash.slice(1))?.scrollIntoView();
     }
   });
 
@@ -193,6 +194,11 @@
     <section class="card stack" id="rules" aria-labelledby="rules-h">
       <h2 id="rules-h">Deciding what to keep</h2>
       <RulesEditor />
+    </section>
+
+    <section class="card stack" id="music" aria-labelledby="music-h">
+      <h2 id="music-h">Music</h2>
+      <MusicSettings {s} onsave={save} />
     </section>
 
     <section class="card stack" aria-labelledby="ntfy-h">

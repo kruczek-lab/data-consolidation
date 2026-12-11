@@ -409,7 +409,7 @@ Elsewhere:
 3. **Spot-check** five or ten automatic decisions. A *Not right* is the most useful
    thing to tell me about, with what it should have been.
 
-## 15. Music (Phase 5, in progress)
+## 15. Music (Phase 5)
 
 Phase 5 matches the same song across drives, keeps the best version and files music by
 artist and album. Its first part is already in: while a drive is scanned, each song is
@@ -463,6 +463,41 @@ You'll find them on **Duplicates → Songs** and, when there's something to deci
 **Review**, with the 30-second clips to listen to. The order of preference (undamaged,
 best sound, fullest tags) and which kinds are left out without asking are in
 **Settings → Deciding what to keep**.
+
+### Your Music folder
+
+The third part is the **Music** screen (in the menu on a computer; from Home on a
+phone). It shows the archive's Music folder as it will be. Nothing is copied yet, and it
+follows your decisions: leave out an MP3 on Review and its FLAC takes its place here.
+After the update that adds it, a **Finding duplicates** job runs once by itself to read
+the playlists on drives you've already scanned; the Music screen fills in when it ends.
+
+- **Library**: every song kept once, as `Music/Artist/Album (Year)/01 - Title.flac`.
+  Tap through artists and albums. Each song shows where it comes from (drive and
+  original path), and the album shows its cover when a `cover.jpg` or `folder.jpg` was
+  next to it.
+  - Compilations go to `Music/Compilations/`, with the artist in each file name.
+  - Songs with an artist and title but no album go to `Artist/Unknown Album/`.
+  - The same album found on two drives is one folder, even if the tags differ in upper
+    and lower case or punctuation.
+  - Names are safe for Windows: `AC/DC` becomes `AC_DC`, as iTunes did.
+- **Unsorted**: songs whose tags don't say enough (no artist, or neither title nor
+  album). They're never guessed. They keep their own names under
+  `Music/_Unsorted/<drive>/<original folder>/`. WAV files from an old iTunes folder get
+  their tags from the iTunes library, and files in iTunes' own `iTunes Music/Artist/
+  Album/` folders from those folder names.
+- **Playlists**: `.m3u`, `.pls`, `.wpl`, `.xspf` files and iTunes playlists, rebuilt to
+  point at the kept songs (an MP3 left out for its FLAC plays the FLAC). Old Windows
+  paths like `C:\Users\Ann\Music\...` are found on whichever drive has the song. Each
+  playlist shows what was found and what wasn't; anything not found stays in the
+  rebuilt file as a comment. **Play history** lists ratings and play counts from old
+  iTunes libraries, which are saved as `Music/_Playlists/library-history.csv`.
+- **Not archived**: old iTunes, Windows Media Player and Winamp databases and artwork
+  caches. They're read, then left behind, unless you tick **Keep old player files** in
+  **Settings → Music**.
+
+The folder names can be changed in **Settings → Music**: two templates (albums and
+compilations) with examples that update as you type.
 
 ## 16. Running the tests on the box
 

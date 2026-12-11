@@ -15,9 +15,11 @@ from archivist.analysis import folders, music, photos, structure
 from archivist.resolve import engine
 from archivist.integrity.cache import PreviewCache
 from archivist.jobs.context import JobContext
+from archivist.music import layout, playlists
 
 STEPS = ["Looking at folder structure", "Summarising folders", "Finding duplicate folders",
-         "Fingerprinting pictures", "Comparing similar pictures", "Matching songs", "Deciding what to keep"]
+         "Fingerprinting pictures", "Comparing similar pictures", "Matching songs", "Reading playlists",
+         "Deciding what to keep", "Filing music"]
 
 
 def catalog_rev(conn) -> str:
@@ -82,7 +84,14 @@ def run_analyze(ctx: JobContext) -> str:
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rev,))
 
     step(6)
-    decided = engine.resolve_all(conn, check=lambda: step(6))
+    with db.tx(conn):
+        lists = playlists.read_all(conn, check=lambda n, of: step(6, n, of))
+
+    step(7)
+    decided = engine.resolve_all(conn, check=lambda: step(7))
+
+    step(8)
+    filed = layout.ensure(conn, force=True)
     ctx.report(force=True, phase="Done", seconds=round(time.monotonic() - t0, 1))
 
     parts = []
@@ -99,11 +108,12 @@ def run_analyze(ctx: JobContext) -> str:
     if totals["library_groups"]:
         parts.append(f"{totals['library_groups']:,} duplicated librar{'ies' if totals['library_groups'] != 1 else 'y'}")
     found = ("Found " + ", ".join(parts) + ".") if parts else "No duplicate folders, similar photos or songs found yet."
-    return f"{found} {engine.summary_line(decided)}"
+    return f"{found} {engine.summary_line(decided)}{layout.summary_line(filed, lists)}"
 
 
 def run_resolve(ctx: JobContext) -> str:
     """Re-decide everything from the catalog (after a rule change or one of your choices)."""
     ctx.report(force=True, phase="Deciding what to keep", step=1, steps=1)
     totals = engine.resolve_all(ctx.conn, check=ctx.check_stop)
+    layout.ensure(ctx.conn)
     return engine.summary_line(totals)

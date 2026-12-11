@@ -42,6 +42,8 @@ DEFAULTS: dict[str, Any] = {
     "dup_folder_min_files": 3,      # folders smaller than this aren't reported as duplicates
     "dup_folder_min_bytes": 256_000,
     "spotcheck_off": [],            # spot-checks you've stopped, by rule (set from the Review screen)
+    "music_templates": {},          # folder templates for albums and compilations ({} = the defaults)
+    "music_keep_player_files": False,  # also archive old iTunes / Windows Media Player / Winamp databases
     "ntfy_url": "",                 # e.g. https://ntfy.sh/your-random-topic
     "ntfy_token": "",
     "notify": {
@@ -90,7 +92,8 @@ def validate_update(key: str, value: Any) -> Any:
         if value not in ("full", "smart"):
             raise ValueError("hash_mode must be 'full' or 'smart'")
         return value
-    if key in ("include_trash", "auto_resume", "health_checks", "video_full_decode", "audio_clips", "auto_analyze"):
+    if key in ("include_trash", "auto_resume", "health_checks", "video_full_decode", "audio_clips", "auto_analyze",
+               "music_keep_player_files"):
         return bool(value)
     if key in ("junk_files", "junk_dirs", "trash_dirs"):
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
@@ -114,6 +117,16 @@ def validate_update(key: str, value: Any) -> Any:
             from zoneinfo import ZoneInfo
             ZoneInfo(value)  # raises if unknown
         return value
+    if key == "music_templates":
+        from archivist.music.layout import DEFAULT_TEMPLATES, check_template
+        if not isinstance(value, dict) or set(value) - set(DEFAULT_TEMPLATES):
+            raise ValueError("music_templates must give 'album' and/or 'compilation'")
+        out = {}
+        for kind, t in value.items():
+            if t in (None, "") or str(t).strip() == DEFAULT_TEMPLATES[kind]:
+                continue                 # back to the default
+            out[kind] = check_template(t, kind)
+        return out
     if key == "notify":
         if not isinstance(value, dict):
             raise ValueError("notify must be an object")
