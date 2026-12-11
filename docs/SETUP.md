@@ -519,7 +519,7 @@ What goes where:
 
 | In the archive | What |
 |---|---|
-| `Photos/2009/Christmas 2009/` | photos and camera videos, by folder name and year (or by month, or as they were on each drive: buttons on the Plan screen). A photo's raw file, edit, live-photo clip and `.xmp` stay next to it |
+| `Photos/2009/Christmas 2009/` | photos and camera videos, by folder name and year (or by month, or as they were on each drive: buttons on the Plan screen and in Settings). A photo's raw file, edit, live-photo clip and `.xmp` stay next to it |
 | `Music/Artist/Album (Year)/` | songs, as the Music screen shows them, with cover pictures and cue sheets |
 | `Files/<drive>/<original path>` | everything else, in its original folders: documents, other pictures, libraries and apps kept whole |
 | `_Quarantine/<drive>/<original path>` | damaged files with no copy known to be good |

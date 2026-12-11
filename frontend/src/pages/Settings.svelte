@@ -204,6 +204,31 @@
       <MusicSettings {s} onsave={save} />
     </section>
 
+    <section class="card stack" id="plan" aria-labelledby="plan-h">
+      <h2 id="plan-h">Copy plan</h2>
+      <fieldset class="stack" style="border:none;margin:0;padding:0;gap:2px">
+        <legend class="small" style="font-weight:600;padding:0">Photos are laid out</legend>
+        {#each [['folder', 'By year and folder name', 'Photos/2009/Christmas 2009/'], ['date', 'By year and month taken', 'Photos/2009/2009-12/'], ['origin', 'As they were on each drive', 'Photos/<drive>/My Pictures/…']] as [v, label, ex]}
+          <label class="check">
+            <input type="radio" name="photo_layout" checked={s.photo_layout === v} onchange={() => save({ photo_layout: v })} />
+            <span><strong>{label}</strong>, for example <code>{ex}</code></span>
+          </label>
+        {/each}
+      </fieldset>
+      <p class="small muted">
+        Space kept free on the destination, so the drive never fills to the brim. A plan that doesn't fit with it can't be
+        approved.
+      </p>
+      <div class="row">
+        <label class="small">
+          <input type="number" min="0" max="50" value={s.dest_margin_percent} style="width:80px"
+            onchange={(e) => save({ dest_margin_percent: Number(e.currentTarget.value) })} /> % of the drive</label>
+        <label class="small">plus
+          <input type="number" min="0" max="10000" value={s.dest_margin_gb} style="width:90px"
+            onchange={(e) => save({ dest_margin_gb: Number(e.currentTarget.value) })} /> GB</label>
+      </div>
+    </section>
+
     <section class="card stack" aria-labelledby="ntfy-h">
       <h2 id="ntfy-h">Phone notifications</h2>
       <p class="small muted">

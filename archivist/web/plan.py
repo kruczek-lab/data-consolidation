@@ -48,6 +48,10 @@ def _card(conn, p: dict, cur_basis: dict, latest_id: int) -> dict:
     stale = json.loads(p["basis"]) != cur_basis
     why = None
     if p["state"] == "ready":
+        # Free space is checked now, not when the plan was made: the destination may have been
+        # plugged in since, or the margin changed in Settings.
+        live = preflight.space(conn, summary.get("new_bytes", 0), build.destination(conn))
+        pre = sorted([live if c["key"] == "space" else c for c in pre], key=lambda c: preflight.LEVELS[c["level"]])
         if p["id"] != latest_id:
             why = "A newer plan has been made."
         elif stale:

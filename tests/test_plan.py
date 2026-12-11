@@ -18,6 +18,7 @@ from archivist.plan import build
 from archivist.plan.job import stale
 from archivist.plan.names import safe_name
 from archivist.util import now_iso
+from archivist.web import plan as plan_views
 from tests.conftest import copy_dataset, jobs_idle, register_attached, run_until
 from tests.test_scan_e2e import catalog_index, plug_all
 
@@ -354,6 +355,14 @@ def test_space_is_checked_when_the_destination_is_connected(planned, tmp_path):
     assert pre[0]["key"] == "space" and pre[0]["level"] == "error"
     # Only the latest plan that isn't approved is kept.
     assert conn.execute("SELECT count(*) FROM plan").fetchone()[0] == 1
+    # The Plan screen checks free space as it is now: a smaller margin frees this same plan.
+    card = plan_views.overview(conn)["plan"]
+    assert card["id"] == pid and not card["can_approve"] and "space" in card["why_not"]
+    settings.put(conn, "dest_margin_percent", 5)
+    settings.put(conn, "dest_margin_gb", 10)
+    card = plan_views.overview(conn)["plan"]
+    assert card["id"] == pid and card["can_approve"], card["why_not"]
+    assert next(c for c in card["preflight"] if c["key"] == "space")["level"] == "ok"
 
 
 # ── the Plan screen ────────────────────────────────────────────────────────────
