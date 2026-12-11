@@ -88,6 +88,7 @@ class Dataset:
     entries: list[Entry] = field(default_factory=list)
     devices: list[Device] = field(default_factory=list)
     duplicates: dict = field(default_factory=dict)   # Phase 3 ground truth: relations, folders, units, libraries
+    music: dict = field(default_factory=dict)        # Phase 5 ground truth (testdata.music): the Music folder
 
     @property
     def drives_dir(self) -> Path:
@@ -581,6 +582,7 @@ def load(root: str | os.PathLike) -> Dataset:
     ds = Dataset(root=root, seed=raw["seed"], scale=raw["scale"])
     ds.entries = [Entry(**e) for e in raw["entries"]]
     ds.duplicates = raw.get("duplicates") or {}
+    ds.music = raw.get("music") or {}
     ds.devices = [Device(**d) for d in json.loads((root / "devices.json").read_text())]
     return ds
 

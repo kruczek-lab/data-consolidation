@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 dev-data/
+dev-data-music/
 frontend/node_modules/
 frontend/.svelte-kit/
 .pytest_cache/

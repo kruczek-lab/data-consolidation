@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import csv
 import io
+from urllib.parse import unquote
 
 from archivist.catalog import NOT_CONTENT
 from archivist.music.layout import clean_name, kept_content
@@ -64,14 +65,15 @@ def playlist_m3u8(conn, pid: int) -> str | None:
             out += [f"#EXTINF:-1,{hint}" if hint else "#EXTINF:-1,", _line(raw)]
             continue
         if cid is None:
-            out.append(f"# Not found: {_line(raw)}" + (f" ({hint})" if hint else ""))
+            out.append(f"# Not found: {readable(raw)}" + (f" ({hint})" if hint else ""))
             continue
         kept = redirect.get(cid, cid)
         target, kind = archive_target(conn, kept)
         if target is None:
             why = {"quarantine": "damaged, in _Quarantine", "photos": "archived with the photos",
                    "missing": "not archived"}[kind]
-            out.append(f"# Left out ({why}): {_line(raw)}" + (f" ({hint})" if hint else ""))
+            known = hint or known_as(conn, kept)
+            out.append(f"# Left out ({why}): {readable(raw)}" + (f" ({known})" if known else ""))
             continue
         dur = conn.execute("SELECT duration_s FROM audio_meta WHERE content_id=?", (kept,)).fetchone()
         title = hint or _title(conn, kept)
@@ -90,6 +92,31 @@ def _title(conn, cid: int) -> str:
     return _line(" - ".join(x for x in (row or ()) if x))
 
 
+def known_as(conn, cid: int) -> str:
+    """A song that isn't filed: its artist and title, or else one of its file names."""
+    row = conn.execute("SELECT artist, title FROM audio_meta WHERE content_id=?", (cid,)).fetchone()
+    words = " - ".join(x for x in (row or ()) if x)
+    if not words:
+        f = conn.execute("SELECT name FROM file WHERE content_id=? ORDER BY id LIMIT 1", (cid,)).fetchone()
+        words = f[0] if f else ""
+    return _line(words)
+
+
+def readable(raw: str) -> str:
+    """An entry as a person would read it: a file:// address as the plain path it names."""
+    s = _line(raw)
+    if s[:5].lower() != "file:":
+        return s
+    path = unquote(s[5:])
+    if path.startswith("//"):
+        rest = path[2:]
+        host, slash, tail = rest.partition("/")
+        path = "/" + tail if host in ("", "localhost") else "//" + rest
+    if len(path) > 2 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
+        path = path[1:]                         # /C:/Music -> C:/Music
+    return path or s
+
+
 def _line(s: str) -> str:
     return " ".join(str(s).split())
 
@@ -98,7 +125,10 @@ HISTORY_COLUMNS = ["Artist", "Title", "Album", "Rating (stars)", "Plays", "Skips
                    "Archived as", "From library"]
 
 
-def history_csv(conn) -> str:
+def history_rows(conn) -> list[dict]:
+    """Ratings and play counts from old iTunes libraries, one row per song: a song in two
+    libraries (or an MP3 in one and its FLAC in another) counts once, with its highest
+    numbers. Songs the libraries list but no drive has are kept, by name. Most played first."""
     redirect = kept_content(conn)
     rows: dict[tuple, dict] = {}
     for (lib, cid, name, artist, album, rating, plays, skips, added, last, label, dpath, fname) in conn.execute(
@@ -115,21 +145,30 @@ def history_csv(conn) -> str:
         source = f"{label} · {'/'.join(x for x in (dpath, fname) if x)}" if label else ""
         if r is None:
             target = archive_target(conn, kept)[0] if kept is not None else None
-            rows[key] = r = {"Artist": artist or "", "Title": name or "", "Album": album or "", "rating": 0,
-                             "plays": 0, "skips": 0, "added": added, "last": last,
-                             "Archived as": _from_archive_root(target) if target else "not found",
-                             "libs": []}
+            rows[key] = r = {"key": "/".join(str(x) for x in key), "content_id": kept, "artist": artist or "",
+                             "title": name or "", "album": album or "", "rating": 0, "plays": 0, "skips": 0,
+                             "added": added, "last": last,
+                             "archived": _from_archive_root(target) if target else None, "libs": [],
+                             "library_ids": set()}
         r["rating"] = max(r["rating"], rating or 0)
         r["plays"] = max(r["plays"], plays or 0)
         r["skips"] = max(r["skips"], skips or 0)
         r["added"] = min(x for x in (r["added"], added) if x) if (r["added"] or added) else None
         r["last"] = max(x for x in (r["last"], last) if x) if (r["last"] or last) else None
+        r["library_ids"].add(lib)
         if source and source not in r["libs"]:
             r["libs"].append(source)
+    out = sorted(rows.values(), key=lambda r: (-r["plays"], -r["rating"], r["artist"].casefold(), r["title"].casefold()))
+    for r in out:
+        r["stars"] = round(r["rating"] / 20) if r["rating"] else None
+    return out
+
+
+def history_csv(conn) -> str:
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
     w.writerow(HISTORY_COLUMNS)
-    for r in sorted(rows.values(), key=lambda r: (-r["plays"], -r["rating"], r["Artist"].casefold(), r["Title"].casefold())):
-        w.writerow([r["Artist"], r["Title"], r["Album"], round(r["rating"] / 20) if r["rating"] else "", r["plays"] or "",
-                    r["skips"] or "", r["added"] or "", r["last"] or "", r["Archived as"], "; ".join(r["libs"])])
-    return "﻿" + buf.getvalue()      # the byte-order mark makes Excel read it as UTF-8
+    for r in history_rows(conn):
+        w.writerow([r["artist"], r["title"], r["album"], r["stars"] or "", r["plays"] or "", r["skips"] or "",
+                    r["added"] or "", r["last"] or "", r["archived"] or "not found", "; ".join(r["libs"])])
+    return "\ufeff" + buf.getvalue()      # the byte-order mark makes Excel read it as UTF-8

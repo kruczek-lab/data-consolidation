@@ -657,7 +657,11 @@ Pipeline:
 4. **Quality preference** (configurable): lossless (FLAC/ALAC/WAV) >
    high-bitrate lossy > low-bitrate lossy. Within a tier, Healthy beats Suspect
    and higher bitrate wins. A "fake lossless" file ranks as its real source
-   quality.
+   quality. It is never left out for a lossy copy without asking (a lossless
+   file never is), but it is left out without asking when a genuine lossless
+   copy of the same recording is kept. When two kept files would get the same
+   name in the archive, the better-sounding one keeps the plain name, by this
+   same ranking, not by bitrate (a FLAC made from an MP3 has the higher bitrate).
 5. **Optional online identification**, off until you enable it:
    - AcoustID (needs a free API key) and MusicBrainz (1 request per second,
      with an identifying user-agent);
@@ -1695,6 +1699,33 @@ Contents:
   - NFD vs NFC names, emoji, Windows-illegal names, case-only differences,
     very long paths;
   - hard links, symlinks, symlink loops, placeholder stubs.
+
+**The messy music drives** (`archivist testdata --music`, `archivist dev --music`,
+`archivist/testdata/music.py`) are a second, smaller set made for Phase 5: three
+drives (an old Windows PC, a laptop, a Mac backup) whose manifest states, for every
+song, where it must end up in `Music/` (and where its tags came from), which copies
+are left out and for which better copy, which suggestions must be asked rather than
+decided, which playlist entry must point at which archived song, and what the play
+history must say. It holds:
+- the same album as MP3 and FLAC, a retagged copy, a FLAC made from an MP3 (next to
+  a real FLAC, and alone next to its MP3), an AAC copy of a WAV;
+- untagged WAVs whose tags come from the iTunes library or from iTunes folder names,
+  songs with no tags at all, a lower-case artist, a two-disc album split across
+  drives, two kinds of compilation, a remaster, a live version and names Windows
+  forbids;
+- a damaged song with no healthy copy (quarantine, listed in its playlist as a comment);
+- playlists in M3U (cp1252 and UTF-8 with a BOM), PLS, WPL (with relative paths and
+  one with XML entities, which isn't read), XSPF with `file://` addresses, Winamp's
+  numbered playlist files, iTunes playlists (one smart) and a duplicate playlist;
+- an iTunes XML library with ratings and play counts, including a song on no drive;
+- cover pictures, a cue sheet, and iTunes, Windows Media Player and Winamp files
+  that only meant something to the player.
+
+`tests/test_music_drives.py` scans the drives end to end and checks every one of
+these against the manifest, plus the invariants: every song lands once, nothing is
+lost, every archive name is unique (ignoring case) and valid on Windows. A filing run
+for 30,000 songs (2,900 albums) takes about 2 seconds on a development machine, and
+the Music screen answers in hundredths of a second once it's built.
 
 ### 9.2 What the tests measure
 

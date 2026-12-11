@@ -9,7 +9,7 @@ from datetime import datetime
 import pytest
 
 from archivist import db, settings
-from archivist.music import capture, layout, playlists as P
+from archivist.music import capture, layout, output, playlists as P
 
 
 # ── a small catalog, built row by row ──────────────────────────────────────────
@@ -287,15 +287,28 @@ def test_tags_from_an_old_itunes_library_and_from_itunes_folders(cat):
     assert tuple(row) == (wav, 40, 100)
 
 
+def test_playlist_entries_are_shown_as_plain_paths():
+    assert output.readable("file:///Users/ann/Music/Nora%20Quill/03%20Tin%20Roof.flac") == \
+        "/Users/ann/Music/Nora Quill/03 Tin Roof.flac"
+    assert output.readable("file://localhost/C:/My%20Music/a.mp3") == "C:/My Music/a.mp3"
+    assert output.readable("file:///D:/a%20b.mp3") == "D:/a b.mp3"
+    assert output.readable("file://nas/share/x.mp3") == "//nas/share/x.mp3"
+    assert output.readable("http://radio.example/a%20b") == "http://radio.example/a%20b"
+    assert output.readable("..\\Music\\a%20b.mp3") == "..\\Music\\a%20b.mp3"
+
+
 def test_names_are_safe_on_windows(cat):
     a = cat.file("A", "m/1.mp3", tags={"artist": "AC/DC", "album": "Who Made Who?", "title": "D.T.",
                                       "track": "2"})[1]
     b = cat.file("A", "m/2.mp3", tags={"artist": "CON", "album": "Live: at <Home>  ", "title": "Song...",
                                       "track": "1"})[1]
     long = cat.file("A", "m/3.mp3", tags={"artist": "Z", "album": "A" * 300, "title": "B" * 300})[1]
+    nul = cat.file("A", "Music/NUL.mp3")[1]             # no tags: kept as it's named, as far as Windows allows
     cat.build()
     assert cat.path(a) == "AC_DC/Who Made Who_/02 - D.T.mp3"
     assert cat.path(b) == "CON_/Live_ at _Home_/01 - Song.mp3"
+    assert cat.path(nul) == "_Unsorted/A/Music/NUL_.mp3"
+    assert layout.clean_name("com1.tar.gz") == "com1_.tar.gz" and layout.clean_name("Console.mp3") == "Console.mp3"
     p = cat.place(long)
     assert len(p["folder"].split("/")[1]) == 100 and len(p["name"]) <= 124
 
@@ -307,6 +320,17 @@ def test_clashing_names_are_numbered_better_sounding_first(cat):
     s = cat.build()
     assert cat.path(high) == "A/B/01 - C.mp3" and cat.path(low) == "A/B/01 - C (2).mp3"
     assert s["numbered"] == 1
+
+
+def test_a_flac_made_from_an_mp3_does_not_win_on_bit_rate(cat):
+    """Decoded MP3 noise makes a FLAC made from it bigger than the CD rip: what decides is
+    the sound, as measured (the cut-off of the MP3 it came from)."""
+    tags = {"artist": "A", "album": "B", "title": "C", "track": "1"}
+    real = cat.file("A", "x/1.flac", tags=tags, lossless=1, bitrate=570_000)[1]
+    fake = cat.file("B", "y/1.flac", data=b"fake", tags=tags, lossless=1, bitrate=1_150_000)[1]
+    cat.conn.execute("INSERT INTO audio_analysis (content_id, version, cutoff_hz) VALUES (?, 1, 16750)", (fake,))
+    cat.build()
+    assert cat.path(real) == "A/B/01 - C.flac" and cat.path(fake) == "A/B/01 - C (2).flac"
 
 
 def test_what_is_left_out_or_quarantined_has_no_place(cat):

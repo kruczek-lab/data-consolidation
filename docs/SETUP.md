@@ -449,8 +449,10 @@ The second part is in too: after each scan, *Looking for duplicates* has a step
   of a 320): the better one is kept. A lower-quality copy is only left out without
   asking when the sound, length and loudness match *and* its title, file name or album
   and track agree. Otherwise it's a suggestion on Review.
-- **A "FLAC" made from an MP3** counts as the MP3 it came from. It's never left out
-  without asking: you're offered it, with the space it would save.
+- **A "FLAC" made from an MP3** counts as the MP3 it came from. Next to that MP3, it's
+  never left out without asking: both are kept and you're offered the choice, with the
+  space it would save. Next to a real lossless copy of the same song, it's simply the
+  worse of two lossless files, so it's left out like any other lower-quality copy.
 - **Damaged copies**: a damaged song is left out when a healthy copy sounds at least as
   good. If the damaged one sounds better (a damaged FLAC, a healthy MP3), both are kept,
   the damaged one goes to quarantine, and you're asked.
@@ -522,6 +524,16 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 (Windows XP disk, Mac drive, camera cards, a worn disk on a slow port, …). You can plug
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
+
+To try the Music screen, add `--music`. You then get three drives full of messy music
+instead: an old Windows PC with iTunes, Windows Media Player and Winamp; a laptop with
+FLAC copies, a FLAC made from an MP3, and untagged downloads; and a Mac backup with a
+damaged song. They come with old playlists in five formats, an iTunes library with
+ratings and play counts, compilations, a remaster, a live version, cover pictures, a
+cue sheet and names Windows doesn't allow. On the Drives page, plug all three in, give
+each a name and press **Scan this drive**. Within a minute *Finding duplicates* has
+finished, and Music shows 32 songs. Its catalog is kept apart from the ordinary dev
+mode's, in `./dev-data-music`.
 
 ## 18. Uninstalling
 

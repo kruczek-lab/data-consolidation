@@ -16,6 +16,7 @@
     ambiguous: ['?', 'warn', 'Several files match; the closest is used'],
     missing: ['✕', 'bad', 'Not found on any drive scanned so far'],
     stream: ['↗', 'neutral', 'An internet address, kept as it is'],
+    left_out: ['!', 'warn', 'Found, but damaged: left out of the playlist'],
   };
 
   let tab = $state(query().get('tab') || 'library');
@@ -296,7 +297,9 @@
               {#if open.out_name}<p class="small">Written as <code>Music/_Playlists/{open.out_name}</code></p>{/if}
               {#if open.same_as}<p class="small muted">The same songs as “{open.same_as_name}”, so it's written once.</p>{/if}
             </div>
-            <span class="small num">{open.found + open.ambiguous} of {open.entries} found</span>
+            <span class="small num">
+              {open.found + open.ambiguous} of {open.entries} found{#if open.left_out}<br /><span class="warn-text">{open.left_out} damaged</span>{/if}
+            </span>
           </div>
           <ol class="entries">
             {#each open.lines as e (e.pos)}
@@ -309,7 +312,7 @@
                   {:else if e.status === 'missing'}
                     <span class="small bad-text">Not found on any drive scanned so far</span>
                   {/if}
-                  <span class="tiny muted wrap">{e.status === 'stream' ? '' : 'Was '}{e.raw}{e.how && e.how !== 'found where the playlist says' ? ` · ${e.how}` : ''}</span>
+                  <span class="tiny muted wrap">{e.status === 'stream' ? '' : 'Was '}{e.shown}{e.how && e.how !== 'found where the playlist says' ? ` · ${e.how}` : ''}</span>
                   {#if e.note}<span class="tiny">{e.note}</span>{/if}
                   {#if e.status === 'ambiguous'}<span class="tiny warn-text">Several files match this; the closest one is used.</span>{/if}
                 </span>
@@ -366,11 +369,15 @@
               <table>
                 <thead><tr><th>Most played</th><th class="num">Plays</th><th>Rating</th></tr></thead>
                 <tbody>
-                  {#each lists.history.top as h (h.content_id)}
+                  {#each lists.history.top as h (h.key)}
                     <tr>
-                      <td class="wrap"><strong>{h.name || '?'}</strong>{h.artist ? ` · ${h.artist}` : ''}<br /><span class="tiny muted">{h.target || ''}</span></td>
+                      <td class="wrap"><strong>{h.name || '?'}</strong>{h.artist ? ` · ${h.artist}` : ''}<br />{#if h.found}<span class="tiny muted">{h.target || ''}</span>{:else}<span class="tiny bad-text">Not found on any drive scanned so far</span>{/if}</td>
                       <td class="num">{count(h.plays || 0)}</td>
-                      <td class="nowrap" aria-label="{h.stars} of 5 stars">{'★'.repeat(h.stars)}<span class="muted">{'☆'.repeat(5 - h.stars)}</span></td>
+                      {#if h.stars}
+                        <td class="nowrap" aria-label="{h.stars} of 5 stars">{'★'.repeat(h.stars)}<span class="muted">{'☆'.repeat(5 - h.stars)}</span></td>
+                      {:else}
+                        <td class="nowrap muted small">not rated</td>
+                      {/if}
                     </tr>
                   {/each}
                 </tbody>

@@ -83,11 +83,15 @@ def cmd_dev(args) -> int:
     from archivist.web.app import create_app
     from archivist.worker import Worker
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    data = Path(args.data)
+    data = Path(args.data or ("./dev-data-music" if args.music else "./dev-data"))
     fake = Path(args.fake or data / "fake-drives")
     if not (fake / "devices.json").exists() or args.regenerate:
         print(f"Generating simulated drives in {fake} ...")
-        generate(fake, seed=args.seed, scale=args.scale)
+        if args.music:
+            from archivist.testdata.music import generate_music
+            generate_music(fake, seed=args.seed)
+        else:
+            generate(fake, seed=args.seed, scale=args.scale)
     cfg = load_config(getattr(args, "config", None))
     cfg.data_dir = data
     cfg.fake_devices = fake
@@ -170,7 +174,11 @@ def cmd_backup(args) -> int:
 
 def cmd_testdata(args) -> int:
     from archivist.testdata.generator import generate
-    ds = generate(args.out, seed=args.seed, scale=args.scale)
+    if args.music:
+        from archivist.testdata.music import generate_music
+        ds = generate_music(args.out, seed=args.seed)
+    else:
+        ds = generate(args.out, seed=args.seed, scale=args.scale)
     print(f"Generated {len(ds.entries)} entries on {len(ds.devices)} simulated drives in {args.out}")
     return 0
 
@@ -198,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("helper", help="run the root helper (as root)").set_defaults(func=cmd_helper)
 
     s = sub.add_parser("dev", help="try the app with simulated drives (worker + web in one process)")
-    s.add_argument("--data", default="./dev-data", help="where the dev catalog lives")
+    s.add_argument("--data", help="where the dev catalog lives (./dev-data, or ./dev-data-music with --music)")
     s.add_argument("--fake", help="simulated drives dataset (generated if missing)")
     s.add_argument("--regenerate", action="store_true")
     s.add_argument("--seed", type=int, default=1)
@@ -206,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8470)
     s.add_argument("--password", help="set this password at start (dev only)")
+    s.add_argument("--music", action="store_true", help="generate the messy music drives instead")
     s.set_defaults(func=cmd_dev)
 
     s = sub.add_parser("set-password", help="set the web UI password")
@@ -223,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("out")
     s.add_argument("--seed", type=int, default=1)
     s.add_argument("--scale", type=int, default=1)
+    s.add_argument("--music", action="store_true", help="the messy music drives (Phase 5) instead")
     s.set_defaults(func=cmd_testdata)
 
     args = p.parse_args(argv)

@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from itertools import combinations
 
 from archivist import settings
-from archivist.analysis.music import _FEAT, norm
+from archivist.analysis.music import _FEAT, Track, norm
 from archivist.catalog import NOT_CONTENT
 
 NC = int(NOT_CONTENT)
@@ -123,7 +123,8 @@ def clean_name(s: str, limit: int = MAX_NAME) -> str:
     if not s:
         return "_"
     if _RESERVED.match(s):
-        s = s + "_"
+        stem, dot, rest = s.partition(".")
+        s = f"{stem}_{dot}{rest}"           # CON.mp3 -> CON_.mp3: the extension stays
     return s
 
 
@@ -213,6 +214,7 @@ class Song:
     size: int
     lossless: int = 0
     bitrate: int = 0
+    quality: tuple = ()          # analysis.music.Track.quality(): what the sound really is
     title: str = ""
     artist: str = ""
     album_artist: str = ""
@@ -251,7 +253,7 @@ def _load_songs(conn) -> list[Song]:
     rows = conn.execute(
         "SELECT f.content_id, f.id, f.volume_id, f.dir_id, v.label, d.path, f.name, f.ext, c.size, "
         "am.lossless, am.bitrate, am.title, am.artist, am.album_artist, am.album, am.date, am.genre, am.track, "
-        "am.disc, am.compilation, aa.tags_json "
+        "am.disc, am.compilation, aa.tags_json, am.codec, am.bit_depth, am.sample_rate, aa.cutoff_hz "
         "FROM file f JOIN content c ON c.id=f.content_id JOIN volume v ON v.id=f.volume_id "
         "JOIN dir d ON d.id=f.dir_id "
         "LEFT JOIN keeper k ON k.content_id=f.content_id AND k.main=1 "
@@ -266,12 +268,14 @@ def _load_songs(conn) -> list[Song]:
     songs = []
     seen = set()
     for (cid, fid, vol, did, label, dpath, name, ext, size, lossless, bitrate, title, artist, aa, album, date,
-         genre, track, disc, comp, tags_json) in rows:
+         genre, track, disc, comp, tags_json, codec, depth, rate, cutoff) in rows:
         if cid in seen:
             continue
         seen.add(cid)
         s = Song(cid, fid, vol, did, label, dpath or "", name, (ext or "").lower(), size, int(lossless or 0),
                  int(bitrate or 0))
+        s.quality = Track(cid, codec=codec or "", lossless=bool(lossless), bitrate=s.bitrate, bit_depth=depth or 0,
+                          sample_rate=rate or 0, cutoff=cutoff).quality()
         extra = None
         if not aa or not disc or comp is None:
             extra = _extra_tags(tags_json)
@@ -565,10 +569,12 @@ def _one_spelling(songs: list[Song]) -> None:
 
 def _number_clashes(songs: list[Song]) -> int:
     """Two songs that would get the same name: the better-sounding one keeps it, the others
-    are numbered (2), (3), ..."""
+    are numbered (2), (3), ... "Better" is what the sound really is: a FLAC made from an MP3
+    has a higher bit rate than the CD rip, but sounds like the MP3."""
     taken: set[str] = set()
     n = 0
-    for s in sorted(songs, key=lambda s: ((s.folder + "/" + s.out).casefold(), -s.lossless, -s.bitrate, s.cid)):
+    for s in sorted(songs, key=lambda s: ((s.folder + "/" + s.out).casefold(), tuple(-x for x in s.quality),
+                                          -s.bitrate, s.cid)):
         path = (s.folder + "/" + s.out).casefold()
         if path in taken:
             stem, dot, ext = s.out.rpartition(".") if "." in s.out[1:] else (s.out, "", "")
@@ -680,7 +686,13 @@ def _playlist_names(conn) -> dict:
     names: set[str] = set()
     updates = []
     written = 0
-    for pid, name in conn.execute("SELECT id, name FROM playlist WHERE error IS NULL AND n_entries > 0 ORDER BY id"):
+    # Which copy of a playlist is written (and named as its source) doesn't depend on which drive
+    # was scanned first: the one with the most songs found, then by drive and folder.
+    for pid, name in conn.execute(
+            "SELECT p.id, p.name FROM playlist p LEFT JOIN file f ON f.id=p.file_id LEFT JOIN dir d ON d.id=f.dir_id "
+            "LEFT JOIN volume v ON v.id=f.volume_id WHERE p.error IS NULL AND p.n_entries > 0 "
+            "ORDER BY (SELECT count(*) FROM playlist_entry e WHERE e.playlist_id=p.id AND e.content_id IS NOT NULL) "
+            "DESC, v.label, d.path, f.name, p.list_key, p.id"):
         sig = (name.casefold(), tuple(entries[pid]))
         if sig in sig_of:
             updates.append((None, sig_of[sig], pid))

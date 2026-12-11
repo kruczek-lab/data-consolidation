@@ -69,7 +69,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |
 | `archivist/web/` | FastAPI app (LAN-only, login, CSRF header) and the prebuilt UI |
-| `archivist/testdata/` | generator for simulated drives with known contents, real media and a damaged set |
+| `archivist/testdata/` | generator for simulated drives with known contents, real media and a damaged set; messy music drives (`--music`) |
 | `frontend/` | Svelte 5 UI source; `npm run build` writes `archivist/web/static` |
 | `deploy/` | setup script, udev rules, systemd units, config template |
 | `tests/` | unit, end-to-end, resilience and real-filesystem tests |

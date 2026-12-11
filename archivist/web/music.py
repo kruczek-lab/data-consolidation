@@ -11,7 +11,7 @@ from collections import defaultdict
 from archivist import db, settings
 from archivist.analysis import music as AM
 from archivist.catalog import NOT_CONTENT
-from archivist.music import layout
+from archivist.music import layout, output
 
 NC = int(NOT_CONTENT)
 STATUS_WORDS = {"album": "Album", "compilation": "Compilation", "loose": "No album", "unsorted": "Unsorted"}
@@ -27,11 +27,7 @@ def summary(conn) -> dict:
     lists = conn.execute(
         "SELECT count(*), sum(e.status IN ('found','ambiguous')), sum(e.status='missing'), sum(e.status='ambiguous') "
         "FROM playlist p JOIN playlist_entry e ON e.playlist_id=p.id WHERE p.out_name IS NOT NULL").fetchone()
-    hist = conn.execute(
-        "SELECT count(DISTINCT library_id), count(DISTINCT content_id), "
-        "count(DISTINCT CASE WHEN rating > 0 THEN content_id END), "
-        "count(DISTINCT CASE WHEN play_count > 0 THEN content_id END) FROM library_track "
-        "WHERE content_id IS NOT NULL AND (rating > 0 OR play_count > 0)").fetchone()
+    hist = output.history_rows(conn)
     player = conn.execute("SELECT count(*), coalesce(sum(f.size), 0) FROM music_extra x JOIN file f ON f.id=x.file_id "
                           "WHERE x.role LIKE 'player%'").fetchone()
     return {
@@ -41,7 +37,10 @@ def summary(conn) -> dict:
         "playlists": {"written": s.get("playlists", 0), "entries": lists[0] or 0, "found": lists[1] or 0,
                       "missing": lists[2] or 0, "ambiguous": lists[3] or 0,
                       "unreadable": conn.execute("SELECT count(*) FROM playlist WHERE error IS NOT NULL").fetchone()[0]},
-        "history": {"libraries": hist[0], "songs": hist[1], "rated": hist[2], "played": hist[3]},
+        "history": {"libraries": len(set().union(*(r["library_ids"] for r in hist))) if hist else 0,
+                    "songs": len(hist), "rated": sum(1 for r in hist if r["rating"]),
+                    "played": sum(1 for r in hist if r["plays"]),
+                    "not_found": sum(1 for r in hist if r["content_id"] is None)},
         "player_files": {"count": player[0], "bytes": player[1],
                          "kept": bool(settings.get(conn, "music_keep_player_files", False))},
         "templates": layout.templates(conn),
@@ -80,21 +79,27 @@ def browse(conn, path: str) -> dict:
             continue
         name = folder[len(prefix):].split("/", 1)[0]
         f = folders.setdefault(name, {"name": name, "path": prefix + name, "songs": 0, "bytes": 0, "folders": 0,
-                                      "status": status})
+                                      "status": status, "_subs": set()})
         f["songs"] += n
         f["bytes"] += size or 0
-        if "/" in folder[len(prefix):]:
-            f["folders"] += 1
+        rest = folder[len(prefix) + len(name) + 1:]
+        if rest:
+            f["_subs"].add(rest.split("/", 1)[0])
         if status != f["status"]:
             f["status"] = "mixed"
     covers = {r[0]: r[1] for r in conn.execute(
         "SELECT x.folder, c.blake3 FROM music_extra x JOIN content c ON c.id=x.content_id "
         "WHERE x.role='cover' AND c.has_thumb=1 AND (x.folder=? OR x.folder LIKE ? ESCAPE '\\') ORDER BY x.rowid DESC",
         (path, _like(prefix) + "%"))}
+    # A folder shows its own cover, or else (an artist's folder) the first of its albums'.
+    first: dict[str, bytes] = {}
+    for k in sorted(covers):
+        if k != path:
+            first.setdefault(k[len(prefix):].split("/", 1)[0], covers[k])
     for f in folders.values():
-        # An artist's folder shows the cover of one of its albums.
-        hexd = covers.get(f["path"]) or next((h for k, h in sorted(covers.items()) if k.startswith(f["path"] + "/")), None)
+        hexd = covers.get(f["path"]) or first.get(f["name"])
         f["cover"] = hexd.hex() if hexd else None
+        f["folders"] = len(f.pop("_subs"))
     songs = _songs(conn, "m.folder = ?", (path,))
     extras = [{"name": r[0], "role": r[1], "note": r[2], "before": _before(r[3], r[4], r[5])}
               for r in conn.execute(
@@ -228,18 +233,23 @@ def playlist(conn, pid: int) -> dict | None:
     for pos, raw, hint, cid, how, status in conn.execute(
             "SELECT pos, raw, hint, content_id, how, status FROM playlist_entry WHERE playlist_id=? ORDER BY pos",
             (pid,)):
-        e = {"pos": pos, "raw": raw, "hint": hint, "status": status, "how": HOW_WORDS.get(how), "target": None,
-             "redirected": False, "note": None}
+        e = {"pos": pos, "raw": raw, "shown": output.readable(raw), "hint": hint, "status": status,
+             "how": HOW_WORDS.get(how), "target": None, "redirected": False, "note": None}
         if cid is not None:
             kept = redirect.get(cid, cid)
             e["redirected"] = kept != cid
-            e["target"] = archive_path(conn, kept)
             if outcome.get(kept) == "quarantine":
-                e["note"] = "This song is damaged and goes to quarantine, so it's left out of the playlist."
-            elif e["redirected"]:
-                e["note"] = "The file it named is left out; this better copy of the same song is kept."
+                # Found, but not in the rebuilt playlist: it stays there as a comment.
+                e["status"] = "left_out"
+                e["hint"] = hint or output.known_as(conn, kept)
+                e["note"] = ("This song is damaged and has no healthy copy: it goes to _Quarantine, and the "
+                             "rebuilt playlist lists it as a comment.")
+            else:
+                e["target"] = archive_path(conn, kept)
+                if e["redirected"]:
+                    e["note"] = "The file it named is left out; this better copy of the same song is kept."
         entries.append(e)
-    return {**p, "lines": entries}
+    return {**p, "lines": entries, "left_out": sum(e["status"] == "left_out" for e in entries)}
 
 
 def archive_path(conn, cid: int) -> str | None:
@@ -260,18 +270,13 @@ def archive_path(conn, cid: int) -> str | None:
 
 
 def history(conn, limit: int = 50) -> dict:
-    """Ratings and play counts from old iTunes libraries. A song in two libraries (an old
-    and a newer copy) counts once: its highest play count and rating."""
-    rows = db.fetch_all(conn,
-        "SELECT content_id, max(play_count) AS plays, max(rating) AS rating, min(date_added) AS added, "
-        "max(last_played) AS last_played, max(name) AS name, max(artist) AS artist FROM library_track "
-        "WHERE content_id IS NOT NULL AND (play_count > 0 OR rating > 0) GROUP BY content_id "
-        "ORDER BY plays DESC, rating DESC LIMIT ?", (limit,))
-    redirect = layout.kept_content(conn)
-    for r in rows:
-        r["stars"] = round((r["rating"] or 0) / 20)
-        r["target"] = archive_path(conn, redirect.get(r["content_id"], r["content_id"]))
-    return {"top": rows}
+    """Ratings and play counts from old iTunes libraries, as saved in library-history.csv:
+    a song in two libraries counts once, with its highest numbers."""
+    rows = output.history_rows(conn)
+    return {"top": [{"key": r["key"], "name": r["title"], "artist": r["artist"], "plays": r["plays"],
+                     "stars": r["stars"], "target": r["archived"], "found": r["content_id"] is not None,
+                     "last_played": r["last"]} for r in rows[:limit]],
+            "songs": len(rows)}
 
 
 # ── old player files ───────────────────────────────────────────────────────────
