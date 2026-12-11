@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { route, session, checkSession, startLive, stopLive, toasts } from './lib/state.svelte.js';
+  import { route, session, checkSession, startLive, stopLive, toasts, dismissToast } from './lib/state.svelte.js';
   import Nav from './lib/components/Nav.svelte';
   import Login from './pages/Login.svelte';
   import Home from './pages/Home.svelte';
@@ -13,6 +13,7 @@
   import Health from './pages/Health.svelte';
   import Duplicates from './pages/Duplicates.svelte';
   import FolderCompare from './pages/FolderCompare.svelte';
+  import Review from './pages/Review.svelte';
 
   onMount(checkSession);
 
@@ -32,6 +33,7 @@
     if (p === '/duplicates') return { component: Duplicates, title: 'Duplicates' };
     const fc = p.match(/^\/duplicates\/folders\/(\d+)$/);
     if (fc) return { component: FolderCompare, title: 'Folder copies', props: { id: Number(fc[1]) } };
+    if (p === '/review') return { component: Review, title: 'Review' };
     if (p === '/search') return { component: Search, title: 'Search' };
     if (p === '/browse') return { component: Browse, title: 'Browse' };
     if (p === '/settings') return { component: Settings, title: 'Settings' };
@@ -63,7 +65,12 @@
 
 <div class="toasts" aria-live="polite">
   {#each toasts.items as t (t.id)}
-    <div class="toast {t.tone}">{t.text}</div>
+    <div class="toast {t.tone}" class:has-action={t.action}>
+      <span>{t.text}</span>
+      {#if t.action}
+        <button class="toast-btn" onclick={() => { dismissToast(t.id); t.action.run(); }}>{t.action.label}</button>
+      {/if}
+    </div>
   {/each}
 </div>
 
@@ -88,6 +95,24 @@
     font-size: 15px;
     max-width: 640px;
     box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
+  }
+  .toast.has-action {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 8px 6px 16px;
+  }
+  .toast-btn {
+    min-height: 40px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid var(--hero-accent);
+    background: transparent;
+    color: var(--hero-accent);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
   }
   .toast.bad {
     background: var(--bad);

@@ -26,7 +26,7 @@ from archivist.devices.manager import DeviceManager
 from archivist.jobs.context import JobContext, JobStopped
 from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
-from archivist.analysis.run import analyzed_rev, catalog_rev, run_analyze
+from archivist.analysis.run import analyzed_rev, catalog_rev, run_analyze, run_resolve
 from archivist.integrity.runner import POOLS, clear_staging
 from archivist.scan.hashing import run_hash
 from archivist.scan.inventory import run_inventory
@@ -39,7 +39,9 @@ def run_backup(ctx: JobContext) -> str:
     return backup_catalog(ctx.cfg, ctx.conn)
 
 
-JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze}
+CATALOG_JOBS = ("analyze", "resolve")
+JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze,
+             "resolve": run_resolve}
 
 
 class Worker:
@@ -151,7 +153,10 @@ class Worker:
                 busy_volumes.add(vid)
             elif any(self._job_kind(j) == job["kind"] for j in running):
                 continue
+            elif job["kind"] in CATALOG_JOBS and any(self._job_kind(j) in CATALOG_JOBS for j in running):
+                continue           # finding duplicates and deciding take turns: one rebuilds what the other reads
             self._start(job)
+            running.append(job["id"])
 
     def _job_volume(self, job_id: int):
         row = self.conn.execute("SELECT volume_id FROM job WHERE id=?", (job_id,)).fetchone()
@@ -255,6 +260,14 @@ class Worker:
                                          "('queued','running') LIMIT 1").fetchone()
             if not busy and scanned and not scanning:
                 queue_job(self.conn, "analyze")
+        # Decide what to keep for an analysis that hasn't been decided yet (after an update).
+        done = analyzed_rev(self.conn)
+        resolved = self.conn.execute("SELECT value FROM meta WHERE key='resolved_rev'").fetchone()
+        if done is not None and (resolved is None or resolved[0] != done):
+            busy = self.conn.execute("SELECT 1 FROM job WHERE kind IN ('analyze','resolve') AND state IN "
+                                     "('queued','running','paused','failed') LIMIT 1").fetchone()
+            if not busy:
+                queue_job(self.conn, "resolve")
 
     def watch_stalls(self) -> None:
         limit = int(settings.get(self.conn, "stall_seconds"))

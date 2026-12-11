@@ -12,11 +12,12 @@ import time
 
 from archivist import db
 from archivist.analysis import folders, photos, structure
+from archivist.resolve import engine
 from archivist.integrity.cache import PreviewCache
 from archivist.jobs.context import JobContext
 
 STEPS = ["Looking at folder structure", "Summarising folders", "Finding duplicate folders",
-         "Fingerprinting pictures", "Comparing similar pictures"]
+         "Fingerprinting pictures", "Comparing similar pictures", "Deciding what to keep"]
 
 
 def catalog_rev(conn) -> str:
@@ -74,6 +75,9 @@ def run_analyze(ctx: JobContext) -> str:
         groups = photos.build_groups(conn)
         conn.execute("INSERT INTO meta (key, value) VALUES ('analyzed_rev', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rev,))
+
+    step(5)
+    decided = engine.resolve_all(conn, check=lambda: step(5))
     ctx.report(force=True, phase="Done", seconds=round(time.monotonic() - t0, 1))
 
     parts = []
@@ -87,4 +91,12 @@ def run_analyze(ctx: JobContext) -> str:
         parts.append(f"{groups['edit']:,} edited photo{'s' if groups['edit'] != 1 else ''}")
     if totals["library_groups"]:
         parts.append(f"{totals['library_groups']:,} duplicated librar{'ies' if totals['library_groups'] != 1 else 'y'}")
-    return ("Found " + ", ".join(parts) + ".") if parts else "No duplicate folders or similar photos found yet."
+    found = ("Found " + ", ".join(parts) + ".") if parts else "No duplicate folders or similar photos found yet."
+    return f"{found} {engine.summary_line(decided)}"
+
+
+def run_resolve(ctx: JobContext) -> str:
+    """Re-decide everything from the catalog (after a rule change or one of your choices)."""
+    ctx.report(force=True, phase="Deciding what to keep", step=1, steps=1)
+    totals = engine.resolve_all(ctx.conn, check=ctx.check_stop)
+    return engine.summary_line(totals)

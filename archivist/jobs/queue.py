@@ -13,6 +13,7 @@ KINDS = {
     "hash": "Deep scan (hashing)",
     "backup": "Catalog backup",
     "analyze": "Finding duplicates",
+    "resolve": "Deciding what to keep",
 }
 ACTIVE = ("queued", "running", "paused", "waiting_for_drive")
 

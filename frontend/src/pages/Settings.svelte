@@ -1,6 +1,8 @@
 <script>
   import { onMount } from 'svelte';
+  import { tick } from 'svelte';
   import { api, toast, session, checkSession } from '../lib/state.svelte.js';
+  import RulesEditor from '../lib/components/RulesEditor.svelte';
 
   let s = $state(null);
   let safety = $state(null);
@@ -25,7 +27,13 @@
       safety = { overall: 'fail', checks: [{ id: 'x', status: 'fail', title: "Couldn't run the safety check", detail: e.message }] };
     }
   }
-  onMount(load);
+  onMount(async () => {
+    await load();
+    if (location.hash === '#rules') {
+      await tick();
+      document.getElementById('rules')?.scrollIntoView();
+    }
+  });
 
   async function save(body, msg = 'Saved.') {
     try {
@@ -172,7 +180,7 @@
       <label class="check">
         <input type="checkbox" checked={s.auto_analyze} onchange={(e) => save({ auto_analyze: e.currentTarget.checked })} />
         <span><strong>Look for duplicates after every scan</strong> (recommended). It works from the catalog, so the drives don't
-          need to stay connected. Nothing is decided or copied.</span>
+          need to stay connected, then decides what to keep. Nothing is copied.</span>
       </label>
       <div class="row">
         <label class="small">Ignore duplicate folders with fewer than
@@ -180,6 +188,11 @@
             onchange={(e) => save({ dup_folder_min_files: Number(e.currentTarget.value) })} /> files</label>
         <button class="btn small" onclick={analyzeNow}>Look now</button>
       </div>
+    </section>
+
+    <section class="card stack" id="rules" aria-labelledby="rules-h">
+      <h2 id="rules-h">Deciding what to keep</h2>
+      <RulesEditor />
     </section>
 
     <section class="card stack" aria-labelledby="ntfy-h">

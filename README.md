@@ -8,21 +8,22 @@ network. Plug in a few drives at a time: each one is set read-only in the kernel
 mounted read-only, health-checked, cataloged and fingerprinted. Then you search, compare
 and (in later phases) build one clean archive.
 
-**Status: Phase 3 of 6.** You can see what's on every drive: health, connection speed,
+**Status: Phase 4 of 6.** You can see what's on every drive: health, connection speed,
 what exists only on that drive, and where every copy of a file lives. Every photo,
 video and song is also decoded while it's hashed (from the same read), and graded
 Healthy, Worth a look or Damaged with a plain reason and a preview showing the damage.
-The Duplicates screen shows:
+Duplicates are found (folders in several places, photos in several versions, bursts,
+edits, re-encoded videos, exact copies, libraries kept whole) and **decided**:
 
-- folders that are in more than one place;
-- the same photo in several versions (smaller, re-saved, damaged), with the best one
-  marked;
-- bursts and edits, which are always kept;
-- re-encoded videos;
-- exact copies, by wasted space;
-- photo libraries, apps and repositories, which are kept whole.
+- each identical file is archived once, from the most sensible place, with the reason;
+- duplicate folders keep one copy plus everything only the others have;
+- a worse version of a photo is only left out when that's certain; everything else is
+  kept, with a suggestion on the **Review** screen when it's worth your time;
+- damaged files with no healthy copy go to quarantine.
 
-Nothing is decided or copied yet.
+Review is optional and fast (keys on a computer, swipes on a phone), every choice can be
+undone, spot-checks show how often each rule is right, and the rules can be reordered
+in Settings with a preview of what would change. Nothing is copied yet.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)

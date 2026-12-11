@@ -915,6 +915,49 @@ and survive re-resolution.
 Summary banner: **"4,812 groups resolved automatically · 37 suggestions for you
 (would save 18 GB) · nothing is waiting on you."**
 
+### 5.7 As built in Phase 4
+
+- **When:** deciding is the last step of every duplicate search (*Deciding what to
+  keep*), and a job of its own (`resolve`) after a rule change or an upgrade. It never
+  runs at the same time as the search. It works from the catalog only.
+- **Order:** folders first (largest first), then libraries, then versions of photos and
+  videos, then identical files, then health outcomes. An identical file's keeper follows
+  its folder: the *keep together* rule scores a copy 2 when its folder copy is kept, 1
+  when it isn't in a duplicate folder, 0 when its folder copy is merged away.
+- **Folders:** one copy is kept and each other copy gets `merge_into` (its extra files
+  join the kept copy). *Keep all separately* keeps every copy. Libraries: one identical
+  copy is kept.
+- **Versions:** the best version is chosen by the photo chain, then by its best copy's
+  place (drive tier, path score). Another version is left out only on a high-confidence
+  edge of an allowed kind whose better side is the best one, with the best in at least
+  as good a condition, no conflict, and not a burst shot or edit. Otherwise it's kept
+  with `suggested=drop`; the group goes to review when that would save at least
+  `review_min_bytes` (5 MB), or always on a conflict (the largest version is damaged
+  while a healthier one ranks first, or a finding says a lower-ranked version is the
+  better one).
+- **Identical files:** chain readable → drive health → keep together → sensible path
+  (folder words plus file-name words) → oldest (equal within 2 s, or a whole number of
+  half hours up to 14 h apart: FAT stores local time) → tie-break. One `keeper` row per
+  content (`main=1`), plus extra rows when you keep two folder copies that share a file.
+- **Health outcomes** (`outcome` table): `drop` (with the better content), `quarantine`
+  (damaged, no healthy version kept), `keep_flagged` (*Worth a look*).
+- **Your choices** (`choice`) are stored by group kind and a stable key (the member
+  ids), not group ids, so they survive a new duplicate search. A choice whose group
+  changed applies to the members it still names and puts the group back in the queue
+  (*Changed since you decided*). *Same for similar* writes one choice per group under a
+  `bulk` record, undone together.
+- **Safety net, whoever decided:** every group keeps something; a version is never left
+  out while only worse-conditioned versions are kept; bursts and edits are never left
+  out by the rules. `check_no_loss` runs inside the write transaction and refuses to
+  commit decisions that break any of this.
+- **Rule sets** are versioned (`rule_set`); *Preview changes* runs the whole resolver
+  in memory and compares (*"This change would alter 15 decisions, all of them only which
+  identical copy is archived"*).
+- **Spot-checks** sample per rule (identical files per deciding rule, folders,
+  libraries, each kind of left-out copy, quarantine), least-checked rule first.
+- On the simulated drives (§9.1) 102 decisions are automatic and none need review at
+  the default threshold; with the threshold at 0 there are 5 suggestions.
+
 ---
 
 ## 6. Database schema
@@ -1106,6 +1149,13 @@ CREATE TABLE rule (id INTEGER PRIMARY KEY, chain TEXT NOT NULL, position INTEGER
   key TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, params TEXT);
 CREATE TABLE spot_check (id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, rule_key TEXT,
   asked_at TEXT, verdict TEXT, note TEXT);  -- verdict: correct | wrong | unsure
+-- As built (migration 0004): dgroup gains status (auto | review | user), review_reason,
+-- decision_confidence, decided_by, decision, suggestion, rule_trace, saves_bytes,
+-- could_save, priority, rules_version; dgroup_member gains decision, suggested,
+-- reason_code, reason, rank, merge_into. decision_log became `choice` (keyed by group
+-- kind + stable key, so it survives re-analysis) and `bulk`; rule became `rule_set`
+-- (one JSON rule set per version); identical files' keepers are in `keeper`, and drop /
+-- quarantine / keep_flagged per content in `outcome`.
 
 -- ───────────── Music ─────────────
 CREATE TABLE album (id INTEGER PRIMARY KEY, album_artist TEXT, title TEXT, year INTEGER,
@@ -1176,7 +1226,9 @@ Key design points:
 ## 7. UI screens
 
 The layout is mobile-first and adapts to desktop. On phones there is a bottom
-tab bar: **Home · Drives · Review · Jobs · More**. The app can be installed to
+tab bar: **Home · Drives · Review · Jobs · More**. *As built:* Home · Drives · Review ·
+Health · Search, with Jobs and Settings as icons in the top bar and Duplicates reached
+from Review and Home. The app can be installed to
 the home screen (web app manifest). Every screen has a one-line *"What this
 means"* explanation, with ⓘ tooltips on terms like *SMART* and *partial hash*.
 
@@ -1195,10 +1247,10 @@ https://claude.ai/artifact/D5BW38ZgnB5xPYbtqjbB2H
 | 6 | **Jobs** | Queue and history: progress, speed, ETA, limiting factor, pause/resume/cancel, grouped log. |
 | 7 | **Browse and search** | Per-drive folder tree with duplicate shading. Search by name, path or hash. *Where are all copies of this file?* and *Which drives have this folder?* File drawer: all instances, health, metadata, decision. |
 | 8 | **Health** | Grade counts by type. Damaged files with a thumbnail of the damage and *"good copy exists: yes/no"*. |
-| 9 | **Duplicates overview** | The summary banner, then tabs: Exact · Similar photos · Folders · Libraries · Music. Each tab shows counts, space saved and a drill-down to any decision and its explanation, with an override. *As built in Phase 3 (read-only, nothing decided):* tiles for Folders, Similar photos (Same photo · Bursts · Edits · Videos), Exact copies and Libraries; a photo group opens a compare sheet, side by side or one at a time (tap or Space to flip, ← → between groups, swipe on a phone). |
-| 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. *As built in Phase 3:* each copy with what only it has and what it lacks; files not in every copy (whole folders rolled up into one row) with ✓/– per copy; the same files under other names. One-click resolve comes in Phase 4. |
-| 11 | **Review queue** | The fast review screen (wireframes below). |
-| 12 | **Spot-check** | Same UI as the review queue, showing auto-decisions with ✓ correct / ✗ wrong, and per-rule accuracy. |
+| 9 | **Duplicates overview** | The summary banner, then tabs: Exact · Similar photos · Folders · Libraries · Music. Each tab shows counts, space saved and a drill-down to any decision and its explanation, with an override. *As built in Phase 3 (read-only, nothing decided):* tiles for Folders, Similar photos (Same photo · Bursts · Edits · Videos), Exact copies and Libraries; a photo group opens a compare sheet, side by side or one at a time (tap or Space to flip, ← → between groups, swipe on a phone). *Phase 4:* each folder and photo group shows its decision, and opens it to change. |
+| 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. *As built in Phase 3:* each copy with what only it has and what it lacks; files not in every copy (whole folders rolled up into one row) with ✓/– per copy; the same files under other names. *Phase 4:* "What happens" with **Keep this copy** per copy, **Keep all copies separately**, and back to the automatic choice. |
+| 11 | **Review queue** | The fast review screen (wireframes below). *As built in Phase 4:* the summary banner; one suggestion at a time, biggest savings first, with Keep / Leave out switches per version; keys 1 accept · 2 keep everything · S skip · ← → · Z undo · C compare · A same for similar; swipe right/left on a phone; an undo message after every choice; *Your choices* with undo; `/review?group=N` opens any decision. |
+| 12 | **Spot-check** | Same UI as the review queue, showing auto-decisions with ✓ correct / ✗ wrong, and per-rule accuracy. *As built in Phase 4:* a tab of Review; *Looks right / Not right / Not sure*, fix it in place, per-rule counts and an on/off switch per rule. |
 | 13 | **Music** | Browse by artist and album as it *will* be. Before→after folder and tag diff, unsorted list, playlists and unmatched entries, summary line. |
 | 14 | **Plan** | Final archive tree with totals, pre-flight results, flagged and quarantined items, layout options, Export, **Approve**. |
 | 15 | **Execute** | Per-drive copy queues, the drive-swap planner, verify status, failures. |

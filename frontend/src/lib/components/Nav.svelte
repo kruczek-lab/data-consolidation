@@ -1,24 +1,39 @@
 <script>
-  import { route, live } from '../state.svelte.js';
+  import { untrack } from 'svelte';
+  import { route, live, api, reviewInfo } from '../state.svelte.js';
 
   const GEAR = 'M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2';
   const JOBS = 'M4 6h16M4 12h10M4 18h6';
-  const items = [
-    { href: '/', label: 'Home', icon: 'M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z' },
-    { href: '/drives', label: 'Drives', icon: 'M4 5h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 8h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z' },
-    { href: '/duplicates', label: 'Duplicates', icon: 'M8 8h11v11H8zM5 16V5h11' },
-    { href: '/health', label: 'Health', icon: 'M3 12h4l3-7 4 14 3-7h4' },
-    { href: '/search', label: 'Search', icon: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.5-4.5' },
-  ];
-  // On a phone, Jobs and Settings move to icons in the top bar so the bottom bar keeps five tabs.
-  const desk = [...items, { href: '/jobs', label: 'Jobs', icon: JOBS }, { href: '/settings', label: 'Settings', icon: GEAR }];
+  const HOME = { href: '/', label: 'Home', icon: 'M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z' };
+  const DRIVES = { href: '/drives', label: 'Drives', icon: 'M4 5h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 8h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z' };
+  const REVIEW = { href: '/review', label: 'Review', icon: 'M9 11l3 3 8-8M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h11' };
+  const DUPS = { href: '/duplicates', label: 'Duplicates', icon: 'M8 8h11v11H8zM5 16V5h11' };
+  const HEALTH = { href: '/health', label: 'Health', icon: 'M3 12h4l3-7 4 14 3-7h4' };
+  const SEARCH = { href: '/search', label: 'Search', icon: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.5-4.5' };
+  // On a phone the bottom bar keeps five tabs: Jobs and Settings move to icons in the top bar, and
+  // Duplicates is reached from Review and Home.
+  const items = [HOME, DRIVES, REVIEW, HEALTH, SEARCH];
+  const desk = [HOME, DRIVES, REVIEW, DUPS, HEALTH, SEARCH, { href: '/jobs', label: 'Jobs', icon: JOBS }, { href: '/settings', label: 'Settings', icon: GEAR }];
 
   function active(href) {
     if (href === '/') return route.path === '/';
     if (href === '/search') return route.path === '/search' || route.path === '/browse';
+    // On a phone Duplicates has no tab of its own: it belongs with Review.
+    if (href === '/review' && route.path.startsWith('/duplicates') && matchMedia('(max-width: 760px)').matches) return true;
     return route.path === href || route.path.startsWith(href + '/');
   }
   const running = $derived(live.jobs.filter((j) => j.state === 'running').length);
+
+  // Refresh the count of suggestions when a job starts or finishes (deciding runs as a job).
+  let lastJobs = null;
+  $effect(() => {
+    const now = live.jobs.map((j) => `${j.id}:${j.state}`).join(',');
+    untrack(() => {
+      if (now === lastJobs) return;
+      lastJobs = now;
+      api.get('/api/review').then((r) => (reviewInfo.suggestions = r.suggestions)).catch(() => {});
+    });
+  });
 </script>
 
 <header class="top">
@@ -33,7 +48,8 @@
   <nav class="desk" aria-label="Main">
     {#each desk as it}
       <a href={it.href} aria-current={active(it.href) ? 'page' : undefined}
-        >{it.label}{#if it.href === '/jobs' && running}<span class="count">{running}</span>{/if}</a
+        >{it.label}{#if it.href === '/jobs' && running}<span class="count">{running}</span>{/if}{#if it.href === '/review' && reviewInfo.suggestions}<span
+            class="count" title="{reviewInfo.suggestions} suggestions">{reviewInfo.suggestions}</span>{/if}</a
       >
     {/each}
   </nav>
@@ -65,6 +81,7 @@
         stroke-linecap="round" stroke-linejoin="round"><path d={it.icon} /></svg
       >
       <span>{it.label}</span>
+      {#if it.href === '/review' && reviewInfo.suggestions}<span class="count tab-count" aria-label="{reviewInfo.suggestions} suggestions">{reviewInfo.suggestions > 99 ? '99+' : reviewInfo.suggestions}</span>{/if}
     </a>
   {/each}
 </nav>
@@ -200,6 +217,13 @@
       text-decoration: none;
       font-size: 12px;
       font-weight: 550;
+    }
+    .tab-count {
+      position: absolute;
+      top: 4px;
+      left: calc(50% + 6px);
+      font-size: 11px;
+      padding: 0 6px;
     }
     .tabs-bottom a[aria-current='page'] {
       color: var(--accent-ink);

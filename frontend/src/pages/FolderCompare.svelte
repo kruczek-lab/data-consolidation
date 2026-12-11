@@ -1,6 +1,6 @@
 <script>
   // One folder that's in several places: what every copy shares, and what only some have.
-  import { api } from '../lib/state.svelte.js';
+  import { api, toast } from '../lib/state.svelte.js';
   import { bytes, count, plural } from '../lib/format.js';
   import Thumb from '../lib/components/Thumb.svelte';
   import FileSheet from '../lib/components/FileSheet.svelte';
@@ -12,10 +12,51 @@
   const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
   const TONE = { identical: 'good', renamed: 'info', near: 'warn', contained: 'info' };
 
+  // What's decided for this folder, and one-click changes.
+  let dec = $state(null);
+  let busy = $state(false);
+  function loadDecision(gid) {
+    api.get(`/api/review/groups/${gid}`).then(
+      (r) => {
+        if (gid === id) dec = r;
+      },
+      () => (dec = null),
+    );
+  }
+  const decOf = $derived(Object.fromEntries((dec?.members || []).map((m) => [m.dir_id, m])));
+  function letterOf(dirId) {
+    const i = g ? g.members.findIndex((m) => m.dir_id === dirId) : -1;
+    return i >= 0 ? LETTERS[i] : '?';
+  }
+  async function choose(action, keep = []) {
+    busy = true;
+    try {
+      const r = await api.post(`/api/review/groups/${id}`, { action, keep });
+      dec = r.group;
+      const cid = r.choice.id;
+      toast(r.choice.summary, 'neutral', 6000, { label: 'Undo', run: () => undoChoice(cid) });
+    } catch (e) {
+      toast(e.message, 'bad');
+    } finally {
+      busy = false;
+    }
+  }
+  async function undoChoice(cid) {
+    try {
+      await api.post(`/api/review/choices/${cid}/undo`);
+      loadDecision(id);
+      toast('Back to the automatic choice.');
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+  }
+
   $effect(() => {
     const gid = id;
     g = null;
+    dec = null;
     err = '';
+    loadDecision(gid);
     api.get(`/api/duplicates/folders/${gid}`).then(
       (r) => {
         if (gid === id) g = r;
@@ -57,8 +98,26 @@
         <span class="badge {TONE[g.label]}">{g.label_text}</span>
       </div>
       <p class="small">{g.explanation}</p>
-      <p class="tiny muted">Nothing is decided here. When the archive is planned, one copy is kept plus every file that only the others have.</p>
     </div>
+
+    {#if dec}
+      <section class="card stack decision" aria-labelledby="dec-h">
+        <div class="row between">
+          <h2 id="dec-h">What happens</h2>
+          <span class="badge {dec.status === 'user' ? 'info' : 'good'}">{dec.status === 'user' ? 'Your choice' : 'Decided automatically'}</span>
+        </div>
+        <p class="small">{dec.decision}</p>
+        <div class="row">
+          {#if dec.members.some((m) => m.decision === 'drop')}
+            <button class="btn small" disabled={busy} onclick={() => choose('keep_all')}>Keep all copies separately</button>
+          {/if}
+          {#if dec.choice}
+            <button class="btn small quiet" disabled={busy} onclick={() => undoChoice(dec.choice.id)}>Back to the automatic choice</button>
+          {/if}
+        </div>
+        <p class="tiny muted">Nothing is lost either way: the files only the other copies have are added to the kept one. Pick a different copy to keep below.</p>
+      </section>
+    {/if}
 
     <div class="members">
       {#each g.members as m, i (m.dir_id)}
@@ -77,6 +136,21 @@
             <span class="tiny muted">Lacks {plural(m.missing.files, 'file')} the others have</span>
           {/if}
           <a class="small" href="/browse?volume={m.volume_id}&dir={m.dir_id}">Browse this copy</a>
+          {#if decOf[m.dir_id]}
+            {@const dm = decOf[m.dir_id]}
+            <div class="row" style="gap:8px;margin-top:6px">
+              {#if dm.decision === 'drop'}
+                <span class="badge warn">{!dm.merge_into ? 'Left out' : m.only_here?.files
+                  ? `Not copied; its ${plural(m.only_here.files, 'extra file')} join ${letterOf(dm.merge_into)}`
+                  : `Not copied: ${letterOf(dm.merge_into)} has everything`}</span>
+              {:else}
+                <span class="badge good">Kept</span>
+              {/if}
+              {#if dm.decision === 'drop' || dec.members.filter((x) => x.decision !== 'drop').length > 1}
+                <button class="btn small" disabled={busy} onclick={() => choose('keep', [dm.ref])}>Keep this copy</button>
+              {/if}
+            </div>
+          {/if}
         </section>
       {/each}
     </div>

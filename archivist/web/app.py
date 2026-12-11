@@ -30,7 +30,8 @@ from archivist.jobs.queue import queue_job, request as job_request
 from archivist.notify import send_ntfy
 from archivist.util import now_iso
 from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
-from archivist.web import auth, duplicates, health, views
+from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
+from archivist.web import auth, duplicates, health, review, views
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
@@ -334,6 +335,132 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/analyze")
     def analyze_now():
         return {"job_id": queue_job(conn(), "analyze")}
+
+    # ── review (Phase 4: decisions) ─────────────────────────────────────────────
+    def _choice_error(e: Exception):
+        error(409 if isinstance(e, choices.ChoiceError) else 400, str(e))
+
+    @app.get("/api/review")
+    def review_summary():
+        return review.summary(conn())
+
+    @app.get("/api/review/queue")
+    def review_queue(offset: int = 0, limit: int = 20):
+        return review.queue(conn(), max(0, offset), min(max(1, limit), 100))
+
+    @app.get("/api/review/groups/{gid}")
+    def review_group(gid: int):
+        g = review.group_card(conn(), gid)
+        if not g:
+            error(404, "That group no longer exists: the duplicates were looked for again. Reload the page.")
+        return g
+
+    @app.post("/api/review/groups/{gid}")
+    def review_decide(gid: int, body: dict = Body(...)):
+        c = conn()
+        try:
+            ch = choices.choose(c, gid, str(body.get("action") or ""), [str(x) for x in body.get("keep") or []])
+        except (choices.ChoiceError, ValueError) as e:
+            _choice_error(e)
+        return {"choice": ch, "group": review.group_card(c, gid), "summary": review.summary(c)}
+
+    @app.get("/api/review/groups/{gid}/similar")
+    def review_similar(gid: int, action: str = "accept"):
+        found = choices.similar(conn(), gid, action)
+        for p in found.get("patterns", []):
+            p.pop("_ids", None)
+        return found
+
+    @app.post("/api/review/groups/{gid}/similar")
+    def review_apply_similar(gid: int, body: dict = Body(...)):
+        c = conn()
+        try:
+            b = choices.apply_similar(c, gid, str(body.get("action") or ""), str(body.get("pattern") or ""))
+        except (choices.ChoiceError, ValueError) as e:
+            _choice_error(e)
+        return {"bulk": b, "summary": review.summary(c)}
+
+    @app.get("/api/review/exact/{cid}")
+    def review_exact(cid: int):
+        x = review.exact_card(conn(), cid)
+        if not x:
+            error(404, "No such file.")
+        return x
+
+    @app.post("/api/review/exact/{cid}")
+    def review_exact_choose(cid: int, body: dict = Body(...)):
+        c = conn()
+        try:
+            ch = choices.choose_copy(c, cid, [int(x) for x in body.get("keep") or []])
+        except (choices.ChoiceError, ValueError, TypeError) as e:
+            _choice_error(e)
+        return {"choice": ch, "exact": review.exact_card(c, cid)}
+
+    @app.post("/api/review/choices/{choice_id}/undo")
+    def review_undo(choice_id: int):
+        c = conn()
+        try:
+            ch = choices.undo(c, choice_id)
+        except choices.ChoiceError as e:
+            _choice_error(e)
+        return {"choice": ch, "summary": review.summary(c)}
+
+    @app.post("/api/review/bulk/{bulk_id}/undo")
+    def review_undo_bulk(bulk_id: int):
+        c = conn()
+        try:
+            b = choices.undo_bulk(c, bulk_id)
+        except choices.ChoiceError as e:
+            _choice_error(e)
+        return {"bulk": b, "summary": review.summary(c)}
+
+    @app.get("/api/review/history")
+    def review_history(offset: int = 0, limit: int = 50):
+        return review.history(conn(), max(0, offset), min(max(1, limit), 200))
+
+    @app.get("/api/review/spotcheck")
+    def review_spot(rule: str | None = None):
+        return review.spot(conn(), rule if rule in spotcheck.CHECKS else None)
+
+    @app.post("/api/review/spotcheck")
+    def review_spot_answer(body: dict = Body(...)):
+        c = conn()
+        try:
+            if "on" in body:
+                spotcheck.set_enabled(c, str(body.get("rule")), bool(body["on"]))
+            else:
+                spotcheck.answer(c, str(body.get("rule")), str(body.get("target")), int(body.get("id")),
+                                 str(body.get("verdict")), str(body.get("title") or ""))
+        except (ValueError, TypeError) as e:
+            error(400, str(e))
+        return {"stats": spotcheck.stats(c)}
+
+    @app.post("/api/review/resolve")
+    def review_resolve_now():
+        return {"job_id": queue_job(conn(), "resolve")}
+
+    @app.get("/api/rules")
+    def get_rules():
+        version, rules = rule_sets.current(conn())
+        return rule_sets.describe(rules, version)
+
+    @app.post("/api/rules/preview")
+    def preview_rules(body: dict = Body(...)):
+        try:
+            return resolver.preview(conn(), body.get("rules") or {})
+        except ValueError as e:
+            error(400, str(e))
+
+    @app.put("/api/rules")
+    def save_rules(body: dict = Body(...)):
+        c = conn()
+        try:
+            version = rule_sets.save(c, body.get("rules") or {}, str(body.get("note") or ""))
+        except ValueError as e:
+            error(400, str(e))
+        queue_job(c, "resolve")
+        _, rules = rule_sets.current(c)
+        return rule_sets.describe(rules, version)
 
     # ── health ──────────────────────────────────────────────────────────────────
     @app.get("/api/health")

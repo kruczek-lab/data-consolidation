@@ -5,7 +5,7 @@
   import GradeBadge from './GradeBadge.svelte';
   import Thumb from './Thumb.svelte';
 
-  let { group, onclose, onprev = null, onnext = null, position = '' } = $props();
+  let { group, onclose, onprev = null, onnext = null, position = '', decisionHref = null } = $props();
   const narrow = typeof matchMedia === 'function' && matchMedia('(max-width: 760px)').matches;
   let mode = $state(narrow ? 'flip' : 'side');
   let cur = $state(0);
@@ -103,7 +103,7 @@
         <button class="chip" aria-pressed={mode === 'side'} onclick={() => (mode = 'side')}>Side by side</button>
         <button class="chip" aria-pressed={mode === 'flip'} onclick={() => (mode = 'flip')}>One at a time</button>
       </div>
-      <span class="tiny muted">Nothing is decided here. This is what was found.</span>
+      {#if decisionHref}<a class="small" href={decisionHref}>See or change the decision</a>{/if}
     </div>
 
     {#if mode === 'side'}

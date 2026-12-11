@@ -313,7 +313,8 @@ up in RAM.
 
 After scans finish, Archivist looks for duplicates by itself. It works from the
 catalog and the previews made while checking, so the drives don't need to stay
-connected. Nothing is decided or copied: the **Duplicates** page shows what was found.
+connected. The **Duplicates** page shows what was found; what's kept is decided right
+after (section 14).
 
 | Tab | Shows |
 |---|---|
@@ -346,7 +347,69 @@ photos add about a millisecond each.
 compared until the drive is scanned again (*Scan again* on its page). Their folders and
 exact copies are found anyway.
 
-## 14. Running the tests on the box
+## 14. Deciding what to keep (Phase 4)
+
+Right after looking for duplicates, Archivist decides what to keep. Nothing is copied:
+it's the plan the archive will be built from (Phase 6), and every decision can be
+changed until then.
+
+- **Identical files** are archived once. The rules only pick *which* copy's folder,
+  name and date it's archived under: a healthy drive over a worn one, the copy whose
+  folder is kept anyway, a meaningful folder over a backup, *Copy of*, Downloads or
+  recovered folder, then the oldest date. These never need you.
+- **Folders in several places**: one copy is kept and the files only the others have
+  are added to it, so nothing is lost.
+- **Versions of the same photo**: a version is only left out when it's *certainly* a
+  worse copy of the best one (smaller, re-saved or damaged, with a matching name,
+  folder or camera time). Bursts and edits are always kept.
+- **Anything the rules aren't sure of keeps every copy.** If leaving one out would save
+  at least 5 MB, or the rules disagree, it becomes a suggestion on **Review**.
+- **Damaged files** with no healthy copy go to a quarantine folder in the archive;
+  *Worth a look* files are kept and listed in the report.
+
+**Review** (a tab of its own) shows the summary (*"4,812 decided automatically · 37
+suggestions for you…"*) and the suggestions, biggest savings first. Suggestions are
+optional: whatever you don't look at is kept.
+
+| On a computer | On a phone | Does |
+|---|---|---|
+| **1** | swipe right | Accept the suggestion |
+| **2** | swipe left | Keep everything |
+| **S** | Skip | Leave it for later |
+| **← →** | ‹ › | Move between suggestions |
+| **Z** | Undo in the message | Undo the last choice |
+| **C** | Compare | Compare the versions side by side or one at a time |
+| **A** | Same for similar… | Do the same for every suggestion like it (with a preview; undone in one go) |
+
+Tap **Keep** / **Leave out** under a version to choose yourself, then **Save my
+choice**. Every choice is listed under **Your choices** with an undo, and survives new
+scans, new duplicate searches and rule changes.
+
+Elsewhere:
+
+- A file's sheet (Search, Browse, Health) says what happens to it: *archived from
+  here*, *not copied again: the identical copy at … is archived instead, because…*, or
+  *left out: a smaller copy of …*, with **Archive this copy instead**.
+- **Duplicates → Compare the copies** for a folder shows what's decided, with **Keep
+  this copy** and **Keep all copies separately**.
+- **Review → Spot-check** shows a random automatic decision, a different rule each
+  time: answer *Looks right*, *Not right* (then fix it there) or *Not sure*. The table
+  counts how often each rule was right. Switch a rule's checks off once you trust it.
+- **Settings → Deciding what to keep**: the order of the rules and which are on,
+  which kinds of copies may be left out without asking, and the 5 MB threshold.
+  **Preview changes** says what a change would do (*"This change would alter 213
+  decisions and save 4.1 GB more"*) before you save it.
+
+**Try it on real drives.** Once two overlapping drives are scanned:
+
+1. Open **Review** and read the summary. Open a few decisions from it (the file sheets,
+   or **Duplicates**), and check that the *reason* makes sense.
+2. Do a few minutes of suggestions on your phone: swipe, undo once, try **Same for
+   similar…**.
+3. **Spot-check** five or ten automatic decisions. A *Not right* is the most useful
+   thing to tell me about, with what it should have been.
+
+## 15. Running the tests on the box
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -359,7 +422,7 @@ devices. It scans each one through the real read-only stack and checks that ever
 is byte-for-byte unchanged. It also includes a demonstration of an ordinary read-only
 mount writing to a dirty ext4.
 
-## 15. Trying it without real drives
+## 16. Trying it without real drives
 
 ```sh
 .venv/bin/archivist dev --password demo-password
@@ -370,7 +433,7 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
 
-## 16. Uninstalling
+## 17. Uninstalling
 
 ```sh
 sudo systemctl disable --now archivist-web archivist-worker archivist-helper
@@ -384,7 +447,7 @@ sudo rm -rf /opt/archivist
 Your catalog stays in `/var/lib/archivist` and your settings in `/etc/archivist` until
 you delete them. Drives that are plugged in stay read-only until they're unplugged.
 
-## 17. Troubleshooting
+## 18. Troubleshooting
 
 - **A drive doesn't appear.**
   - `journalctl -u archivist-worker -n 50` shows what the worker saw.

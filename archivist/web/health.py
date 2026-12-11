@@ -31,8 +31,9 @@ TTL = 20.0
 
 def _rev(conn) -> str:
     row = conn.execute("SELECT value FROM meta WHERE key='catalog_rev'").fetchone()
+    dec = conn.execute("SELECT value FROM meta WHERE key='decisions_rev'").fetchone()
     jobs = conn.execute("SELECT count(*) FROM job WHERE state='running'").fetchone()[0]
-    return f"{row[0] if row else 0}:{jobs}"
+    return f"{row[0] if row else 0}:{dec[0] if dec else 0}:{jobs}"
 
 
 def _cached(conn, key: tuple, fn):

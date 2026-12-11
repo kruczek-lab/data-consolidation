@@ -110,8 +110,8 @@
   <div class="stack" style="gap:6px">
     <h1>Duplicates</h1>
     <p class="muted small">
-      What's stored more than once, across all your drives. Nothing is decided yet: the next phase decides what to keep,
-      always keeping the best copy plus anything only the others have, and asks you about anything it isn't sure of.
+      What's stored more than once, across all your drives, and what's decided for each: the best copy is kept plus
+      anything only the others have. Anything the rules aren't sure of is kept, with a suggestion on <a href="/review">Review</a>.
     </p>
     {#if st}
       <p class="small row" style="gap:8px">
@@ -189,8 +189,9 @@
                 </li>
               {/each}
             </ul>
+            {#if g.decision}<p class="small decision">{g.decision}</p>{/if}
             <div class="row">
-              <a class="btn small" href="/duplicates/folders/{g.id}">Compare the copies</a>
+              <a class="btn small" href="/duplicates/folders/{g.id}">Compare{g.decision ? ' or change' : ' the copies'}</a>
               {#if g.savings_bytes > 0}<span class="tiny muted">Keeping one copy plus what only the others have would save {bytes(g.savings_bytes)}</span>{/if}
             </div>
           </article>
@@ -204,7 +205,7 @@
               {#each g.members.slice(0, 6) as m}
                 <div class="cell">
                   <Thumb hex={m.hex} has={m.thumb} kind={m.family === 'video' ? 'video' : 'photo'} grade={m.health === 'corrupt' || m.health === 'suspect' ? m.health : null} size={96} />
-                  <span class="tiny role">{m.role_text}</span>
+                  <span class="tiny role">{m.role_text}{#if m.decision === 'drop'}<span class="out"> · left out</span>{:else if m.suggested === 'drop'}<span class="sugg"> · suggested out</span>{/if}</span>
                   <span class="tiny muted num">{m.width ? `${m.width}×${m.height}` : m.duration_s ? '' : '\u00a0'}<br />{bytes(m.size)}</span>
                 </div>
               {/each}
@@ -216,6 +217,7 @@
               {/if}
             </div>
             <span class="tiny muted wrap">{g.members[0]?.places?.[0]?.label} · {g.members[0]?.places?.[0]?.path}</span>
+            {#if g.decision}<span class="small decision">{g.status === 'review' ? 'Waiting for you: ' : ''}{g.decision}</span>{/if}
           </button>
         {/each}
       </div>
@@ -278,6 +280,7 @@
   {/if}
   {#if groupOpen >= 0 && items[groupOpen]}
     <PhotoCompare group={items[groupOpen]} onclose={() => (groupOpen = -1)} position="{groupOpen + 1} of {list.total}"
+      decisionHref={items[groupOpen].status ? `/review?group=${items[groupOpen].id}` : null}
       onprev={groupOpen > 0 ? () => groupOpen-- : null}
       onnext={groupOpen < items.length - 1 ? () => groupOpen++ : items.length < list.total ? async () => { await load(items.length); groupOpen++; } : null} />
   {/if}
@@ -359,6 +362,17 @@
   }
   .role {
     font-weight: 650;
+  }
+  .out {
+    color: var(--warn);
+  }
+  .sugg {
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .decision {
+    border-left: 3px solid var(--good);
+    padding-left: 10px;
   }
   .fileline {
     display: flex;

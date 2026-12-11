@@ -12,6 +12,7 @@ from archivist.devices import linkspeed, smart
 from archivist.jobs.queue import KINDS
 from archivist.util import fs_name, human_bytes, parse_iso
 from archivist.web import duplicates as dup_views
+from archivist.web import review as review_views
 from archivist.web import health as health_views
 
 NC = int(NOT_CONTENT)
@@ -355,10 +356,27 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
         text = f"{damaged:,} damaged file{'s were' if damaged != 1 else ' was'} found"
         text += (f", and a healthy version of {rescued:,} of them turned up on another drive. " if rescued else ". ")
         text += "Nothing is discarded. "
+    rv = review_views.summary(conn) if conn is not None and found else None
+    if rv and rv["status"]["ever"] and not rv["status"]["running"]:
+        if damaged:
+            text = text.replace("Nothing is discarded. ", (f"{'Those healthy versions are' if rescued != 1 else 'That healthy version is'} "
+                                                          "archived instead; the rest go to quarantine. ") if rescued else
+                                "They go to quarantine. ")
+        if rv["suggestions"]:
+            n = rv["suggestions"]
+            return {"title": f"{n:,} suggestion{'s' if n != 1 else ''} to look at" + (" when you like" if n > 3 else ""),
+                    "text": text + f"{rv['auto']:,} duplicate decisions were made automatically. "
+                            + (f"Accepting the suggestions would save {human_bytes(rv['could_save'])} more. " if rv["could_save"] else "")
+                            + "It's optional: whatever you don't look at is kept.",
+                    "href": "/review", "action": "Review"}
+        return {"title": "Every registered drive is scanned",
+                "text": text + f"All duplicates are decided ({rv['auto'] + rv['user']:,} decisions), with nothing waiting "
+                        "for you. Have a look at the decisions, or spot-check a few.",
+                "href": "/review", "action": "See decisions"}
     if found:
         return {"title": "Every registered drive is scanned",
                 "text": text + "Have a look at what's stored more than once: folders on several drives and photos in "
-                               "several versions. Nothing is decided yet.",
+                               "several versions.",
                 "href": "/duplicates", "action": "See duplicates"}
     if damaged:
         return {"title": "Every registered drive is scanned", "text": text + "Have a look at what's affected.",
@@ -381,6 +399,7 @@ def status(conn, cfg) -> dict:
         "totals": totals(conn),
         "health": health_views.counts(conn),
         "duplicates": dup_views.summary(conn),
+        "review": review_views.summary(conn),
         "next_step": next_step(cards, devs, active, conn),
         "alerts": _alerts(conn, cards, devs, alive),
         "active_jobs": active,
@@ -485,6 +504,7 @@ def file_detail(conn, fid: int) -> dict | None:
         "copies": copies, "possible_copies": possible,
         "health": health_views.content_health(conn, f["content_id"]) if f["content_id"] else None,
         **dup_views.file_extras(conn, f["id"], f["content_id"]),
+        "decision": review_views.file_decision(conn, f["id"], f["content_id"]),
     }
 
 

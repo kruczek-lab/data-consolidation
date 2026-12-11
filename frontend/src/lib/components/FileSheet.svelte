@@ -1,7 +1,7 @@
 <script>
   // A file's details in a sheet: where it is, every copy, and how its check came out.
   import { onMount } from 'svelte';
-  import { api } from '../state.svelte.js';
+  import { api, toast } from '../state.svelte.js';
   import { bytes, mtime, previewUrl, seconds, datetime } from '../format.js';
   import GradeBadge from './GradeBadge.svelte';
 
@@ -10,16 +10,36 @@
   let err = $state('');
   let closeBtn = $state();
 
-  $effect(() => {
-    const id = fileId;
-    d = null;
-    api.get(`/api/files/${id}`).then(
+  function fetchFile(id) {
+    return api.get(`/api/files/${id}`).then(
       (r) => {
         if (id === fileId) d = r;
       },
       (e) => (err = e.message),
     );
+  }
+  $effect(() => {
+    d = null;
+    fetchFile(fileId);
   });
+  const DECISION = {
+    keep: ['Archived', 'good'], drop: ['Left out', 'warn'], quarantine: ['To quarantine', 'bad'],
+    keep_flagged: ['Archived, flagged', 'warn'], library: ['Archived whole', 'good'], skipped: ['Not archived', 'neutral'],
+    pending: ['Not decided yet', 'neutral'], unreadable: ["Can't be archived", 'bad'],
+  };
+  let choosing = $state(false);
+  async function archiveThis() {
+    choosing = true;
+    try {
+      const r = await api.post(`/api/review/exact/${d.decision.content_id}`, { keep: [d.id] });
+      toast(r.choice?.summary || 'This copy will be archived instead.');
+      await fetchFile(d.id);
+    } catch (e) {
+      toast(e.message, 'bad');
+    } finally {
+      choosing = false;
+    }
+  }
   onMount(() => closeBtn?.focus());
 
   function key(e) {
@@ -110,6 +130,20 @@
           {#if h.grade === 'corrupt'}
             <p class="tiny muted">Nothing is ever deleted. When no healthy copy turns up, damaged files go to a quarantine folder in the archive.</p>
           {/if}
+        </div>
+      {/if}
+
+      {#if d.decision}
+        {@const dc = d.decision}
+        {@const w = DECISION[dc.kind] || ['', 'neutral']}
+        <div class="decision stack" style="gap:6px">
+          <p class="small"><span class="badge {w[1]}">{w[0]}</span> {dc.text}</p>
+          <div class="row" style="gap:6px">
+            {#if dc.content_id && !dc.this_is_archived && dc.kind !== 'drop'}
+              <button class="btn small" disabled={choosing} onclick={archiveThis}>Archive this copy instead</button>
+            {/if}
+            {#if dc.group_id}<a class="btn small quiet" href="/review?group={dc.group_id}">See the decision</a>{/if}
+          </div>
         </div>
       {/if}
 
@@ -208,6 +242,10 @@
   }
   .strong {
     font-weight: 700;
+  }
+  .decision {
+    border-left: 3px solid var(--border-strong);
+    padding-left: 12px;
   }
   @media (min-width: 761px) {
     .sheet {

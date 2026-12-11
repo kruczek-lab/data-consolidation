@@ -132,8 +132,8 @@
               <p class="tiny muted">Looking for duplicates now…</p>
             {:else if !dp.status.up_to_date}
               <p class="tiny muted">Out of date. They're looked for again once the current scans finish.</p>
-            {:else}
-              <p class="tiny muted">Nothing is decided yet. The next phase plans what to keep.</p>
+            {:else if s.review?.status?.ever}
+              <p class="tiny">{s.review.text} <a href="/review">Review</a></p>
             {/if}
           </section>
         {/if}

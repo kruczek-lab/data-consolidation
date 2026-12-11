@@ -4,6 +4,8 @@ export const route = $state({ path: location.pathname, search: location.search }
 export const session = $state({ checked: false, loggedIn: false, passwordSet: true, version: '' });
 export const live = $state({ jobs: [], devicesRev: '', eventsRev: '', workerAlive: true, connected: false });
 export const toasts = $state({ items: [] });
+// Suggestions waiting on the Review page (shown as a count on its tab).
+export const reviewInfo = $state({ suggestions: 0 });
 
 // ── routing ─────────────────────────────────────────────────────────────────
 function sync() {
@@ -39,7 +41,7 @@ document.addEventListener('click', (e) => {
   const url = new URL(a.href, location.href);
   if (url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
   e.preventDefault();
-  navigate(url.pathname + url.search);
+  navigate(url.pathname + url.search + url.hash);
 });
 
 // ── API ─────────────────────────────────────────────────────────────────────
@@ -81,6 +83,7 @@ export const api = {
   get: (p) => request('GET', p),
   post: (p, b = {}) => request('POST', p, b),
   patch: (p, b) => request('PATCH', p, b),
+  put: (p, b) => request('PUT', p, b),
 };
 
 export async function checkSession() {
@@ -118,12 +121,15 @@ export function stopLive() {
 }
 
 // ── toasts ──────────────────────────────────────────────────────────────────
+// A toast can carry one action, e.g. { label: 'Undo', run: () => … }.
 let nextToast = 1;
-export function toast(text, tone = 'neutral', ms = 5000) {
+export function toast(text, tone = 'neutral', ms = 5000, action = null) {
   const id = nextToast++;
-  toasts.items.push({ id, text, tone });
-  setTimeout(() => {
-    const i = toasts.items.findIndex((t) => t.id === id);
-    if (i >= 0) toasts.items.splice(i, 1);
-  }, ms);
+  toasts.items.push({ id, text, tone, action });
+  setTimeout(() => dismissToast(id), ms);
+  return id;
+}
+export function dismissToast(id) {
+  const i = toasts.items.findIndex((t) => t.id === id);
+  if (i >= 0) toasts.items.splice(i, 1);
 }

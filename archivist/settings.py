@@ -41,6 +41,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_analyze": True,           # look for duplicates after every scan
     "dup_folder_min_files": 3,      # folders smaller than this aren't reported as duplicates
     "dup_folder_min_bytes": 256_000,
+    "spotcheck_off": [],            # spot-checks you've stopped, by rule (set from the Review screen)
     "ntfy_url": "",                 # e.g. https://ntfy.sh/your-random-topic
     "ntfy_token": "",
     "notify": {

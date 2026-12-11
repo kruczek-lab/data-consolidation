@@ -111,10 +111,12 @@ def folder_groups(conn, offset: int, limit: int, volume_id: int | None = None) -
 def _folder_group(conn, g: dict) -> dict:
     members = []
     for m in db.fetch_all(conn, "SELECT * FROM dgroup_member WHERE group_id=? ORDER BY rowid", (g["id"],)):
-        members.append({**_dir_place(conn, m["ref_id"]), "role": m["role"], **json.loads(m["details"] or "{}")})
+        members.append({**_dir_place(conn, m["ref_id"]), "role": m["role"], **json.loads(m["details"] or "{}"),
+                        "decision": m.get("decision")})
     return {"id": g["id"], "label": g["label"], "label_text": LABEL_WORDS.get(g["label"], g["label"]),
             "explanation": g["explanation"], "size_bytes": g["size_bytes"], "savings_bytes": g["savings_bytes"],
-            "confidence": g["confidence"], "members": members, **json.loads(g["details"] or "{}")}
+            "confidence": g["confidence"], "members": members, **json.loads(g["details"] or "{}"),
+            "status": g.get("status"), "decision": g.get("decision")}
 
 
 def _subtree_files(conn, dir_id: int) -> list[dict]:
@@ -241,11 +243,13 @@ def photo_groups(conn, kind: str, offset: int, limit: int) -> dict:
     out = []
     for g in db.fetch_all(conn, "SELECT * FROM dgroup WHERE kind=? ORDER BY confidence='high' DESC, savings_bytes DESC, id "
                                 "LIMIT ? OFFSET ?", (kind, limit, offset)):
-        members = [_content_card(conn, m["ref_id"], m["role"]) for m in
+        members = [{**_content_card(conn, m["ref_id"], m["role"]), "decision": m.get("decision"),
+                    "suggested": m.get("suggested")} for m in
                    db.fetch_all(conn, "SELECT * FROM dgroup_member WHERE group_id=? ORDER BY rowid", (g["id"],))]
         details = json.loads(g["details"] or "{}")
         out.append({"id": g["id"], "kind": g["kind"], "explanation": g["explanation"], "confidence": g["confidence"],
-                    "savings_bytes": g["savings_bytes"], "members": members, "relations": details.get("relations", [])})
+                    "savings_bytes": g["savings_bytes"], "members": members, "relations": details.get("relations", []),
+                    "status": g.get("status"), "decision": g.get("decision")})
     return {"kind": kind, "total": total, "offset": offset, "limit": limit, "items": out}
 
 
