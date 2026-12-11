@@ -12,6 +12,8 @@ IMAGE_COLS = ("width", "height", "orientation", "taken_at", "taken_at_source", "
 VIDEO_COLS = ("duration_s", "width", "height", "codec", "creation_time", "make", "model", "live_photo_id", "drm")
 AUDIO_COLS = ("codec", "lossless", "bitrate", "sample_rate", "channels", "bit_depth", "duration_s", "has_art", "drm")
 AUDIO_TAGS = ("title", "artist", "album", "album_artist", "track", "disc", "date", "genre", "compilation")
+MUSIC_COLS = ("version", "audio_md5", "pcm_md5", "decoded_s", "level_db", "cutoff_hz", "sample_rate", "fp_items", "fp",
+              "profile")
 
 
 def _clip(v, n=500):
@@ -52,4 +54,10 @@ def store_result(conn, digest: bytes, result: Result, flags: dict | None = None)
         cols = AUDIO_COLS + AUDIO_TAGS
         conn.execute(f"INSERT OR REPLACE INTO audio_meta (content_id, {', '.join(cols)}) "
                      f"VALUES (?{', ?' * len(cols)})", (cid, *vals))
+        mu = m.get("music")
+        if mu:
+            vals = [mu.get(c) for c in MUSIC_COLS]
+            conn.execute(f"INSERT OR REPLACE INTO audio_analysis (content_id, {', '.join(MUSIC_COLS)}, tags_json) "
+                         f"VALUES (?{', ?' * len(MUSIC_COLS)}, ?)",
+                         (cid, *vals, json.dumps(m.get("tags_all") or {}, ensure_ascii=False)))
     return cid

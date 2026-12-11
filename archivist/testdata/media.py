@@ -13,11 +13,13 @@ cross-links), and damaged photos that were opened and saved again.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import random
 import shutil
 import subprocess
 import tempfile
+import wave
 import zipfile
 from functools import lru_cache
 from pathlib import Path
@@ -223,6 +225,65 @@ def track(seed: int, key: str, ext: str = "m4a", artist: str = "", album: str = 
             tags += ["-metadata", f"{k}={v}"]
     return _ffmpeg(["-f", "lavfi", "-i", f"sine=frequency={freq}:duration={seconds}:sample_rate=44100", "-ac", "2",
                     "-map_metadata", "-1", *tags, *codec], ext)
+
+
+ENCODINGS = {
+    "mp3": ["-c:a", "libmp3lame", "-b:a", "128k"], "mp3_320": ["-c:a", "libmp3lame", "-b:a", "320k"],
+    "m4a": ["-c:a", "aac", "-b:a", "192k", "-f", "ipod"], "alac": ["-c:a", "alac", "-f", "ipod"],
+    "flac": ["-c:a", "flac"], "wav": ["-c:a", "pcm_s16le"],
+}
+_EXT = {"mp3_320": "mp3", "alac": "m4a"}
+
+
+def _song_pcm(seed: int, key: str, seconds: float, gain_db: float = 0.0) -> bytes:
+    """Something music-like: a melody of decaying notes with harmonics, and hi-hat noise
+    reaching up to 20 kHz, so fingerprints and lossy encoders behave as they do on music."""
+    r = np.random.default_rng(int.from_bytes(hashlib.blake2s(f"{seed}:song:{key}".encode(), digest_size=8).digest(),
+                                             "little"))
+    sr = 44100
+    n = int(seconds * sr)
+    t = np.arange(n) / sr
+    out = np.zeros(n)
+    scale = 220 * 2 ** (np.array([0, 2, 4, 5, 7, 9, 11, 12]) / 12)
+    beat = 60 / int(r.integers(90, 140))
+    i = 0
+    while i * beat < seconds:
+        f = float(r.choice(scale)) * float(r.choice([1, 2]))
+        s, e = int(i * beat * sr), min(n, int((i + 1) * beat * sr))
+        tt = t[s:e] - t[s]
+        env = np.exp(-3 * tt)
+        for h in range(1, 6):
+            out[s:e] += env * np.sin(2 * np.pi * f * h * tt) / h
+        hat = r.standard_normal(e - s) * np.exp(-40 * tt) * 0.15
+        out[s:e] += np.diff(np.concatenate([[0.0], hat]))
+        i += 1
+    out = out / (np.max(np.abs(out)) * 1.1) * 10 ** (gain_db / 20)
+    st = np.clip(np.stack([out, np.roll(out, 50)], 1), -1, 1)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((st * 32767).astype("<i2").tobytes())
+    return buf.getvalue()
+
+
+@lru_cache(maxsize=64)
+def song(seed: int, key: str, enc: str = "mp3", seconds: float = 20.0, tags: tuple = (), gain_db: float = 0.0,
+         via: str | None = None) -> bytes:
+    """A synthetic song encoded as ``enc`` (see ENCODINGS). ``via`` encodes it that way first:
+    ``song(..., "flac", via="mp3")`` is a FLAC made from a 128 kbit/s MP3. ``tags`` are
+    (name, value) pairs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "src.wav"
+        src.write_bytes(_song_pcm(seed, key, seconds, gain_db))
+        if via:
+            mid = Path(tmp) / f"mid.{_EXT.get(via, via)}"
+            mid.write_bytes(_ffmpeg(["-i", str(src), *ENCODINGS[via]], _EXT.get(via, via)))
+            src = mid
+        meta = [x for k, v in tags for x in ("-metadata", f"{k}={v}")]
+        return _ffmpeg(["-i", str(src), "-map", "0:a", "-map_metadata", "-1", *meta, *ENCODINGS[enc]],
+                       _EXT.get(enc, enc))
 
 
 @lru_cache(maxsize=32)

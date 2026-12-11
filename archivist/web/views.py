@@ -6,9 +6,10 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
-from archivist import db
+from archivist import db, settings
 from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
 from archivist.devices import linkspeed, smart
+from archivist.integrity.grades import CHECKER_VERSION
 from archivist.jobs.queue import KINDS
 from archivist.util import fs_name, human_bytes, parse_iso
 from archivist.web import duplicates as dup_views
@@ -150,6 +151,17 @@ def drive_card(v: dict, health: dict | None, conn_row: dict | None, attached: di
     }
 
 
+def _music_to_reread(conn) -> dict[int, tuple[int, int]]:
+    """volume id -> (songs, bytes) checked by an older checker, so without music measurements."""
+    if not settings.get(conn, "health_checks"):
+        return {}
+    rows = conn.execute(
+        "SELECT volume_id, count(*), sum(size) FROM (SELECT DISTINCT f.volume_id, c.id, c.size FROM content c "
+        "JOIN file f ON f.content_id=c.id WHERE c.checker_version < ? AND c.family='audio' AND (f.flags & ?)=0) "
+        "GROUP BY volume_id", (CHECKER_VERSION, NH)).fetchall()
+    return {r[0]: (r[1], r[2] or 0) for r in rows}
+
+
 def drives(conn) -> list[dict]:
     health = _latest_by_volume(conn, "smart_snapshot")
     conns = _latest_by_volume(conn, "connection")
@@ -162,8 +174,15 @@ def drives(conn) -> list[dict]:
     cards = [drive_card(v, health.get(v["id"]), conns.get(v["id"]), attached.get(v["id"]), active.get(v["id"]),
                         disks.get(v["disk_id"])) for v in db.fetch_all(conn, "SELECT * FROM volume ORDER BY id")]
     checks = health_views.volume_counts(conn)
+    music = _music_to_reread(conn)
     for c in cards:
         c["checks"] = checks.get(c["id"], {"corrupt": 0, "suspect": 0, "healthy": 0, "unchecked": 0, "pending": 0})
+        n, size = music.get(c["id"], (0, 0))
+        busy = c["job"] and c["job"]["state"] in ("running", "queued")
+        if n and c["role"] == "source" and not busy:
+            c["attention"].append({"kind": "music", "text": (
+                f"Its music ({n:,} song{'s' if n != 1 else ''}, {human_bytes(size)}) was scanned before music "
+                "fingerprints existed. Plug it in and press Scan again: only the music and playlists are read.")})
     cards.sort(key=lambda c: (c["role"] != "source", c["risk"]))
     for c in cards:
         c.pop("risk")
@@ -292,12 +311,27 @@ def _alerts(conn, cards: list[dict], devs: list[dict], alive: bool) -> list[dict
         elif d["state"] == "error":
             out.append({"level": "error", "kind": "mount_error", "kname": d["kname"], "title": f"Couldn't open {name}",
                         "text": d["error"]})
+    music = []
     for c in cards:
         for a in c["attention"]:
+            if a["kind"] == "music":
+                music.append((c, a))
+                continue
             level = {"slow_port": "warn", "health": "warn", "io_errors": "error", "pending": "info"}[a["kind"]]
             title = {"slow_port": "Slow port", "health": "Drive health", "io_errors": "Read errors",
                      "pending": "Possible duplicates to confirm"}[a["kind"]]
             out.append({"level": level, "kind": a["kind"], "volume_id": c["id"], "title": f"{title}: {c['label']}", "text": a["text"]})
+    if len(music) == 1:
+        c, a = music[0]
+        out.append({"level": "info", "kind": "music", "volume_id": c["id"], "title": f"Music to read again: {c['label']}",
+                    "text": a["text"]})
+    elif music:
+        names = [c["label"] for c, _ in music]
+        plugged = [c["label"] for c, _ in music if c["connected"]]
+        out.append({"level": "info", "kind": "music", "title": f"Music to read again on {len(music)} drives",
+                    "text": (f"{', '.join(names[:-1])} and {names[-1]} were scanned before music fingerprints existed. "
+                             "When one is plugged in, press Scan again on its page: only its music and playlists are "
+                             "read." + (f" Plugged in now: {', '.join(plugged)}." if plugged else ""))})
     return out
 
 

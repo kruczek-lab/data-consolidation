@@ -18,6 +18,10 @@ go from the hashing loop straight to a decoder, so nothing is read twice. Each d
 content is checked once, however many copies exist. Files hashed before checks existed,
 or by an older checker version, are re-read and checked at the end; their hash is
 verified on the way.
+
+Playlists, cue sheets and old music players' library files are copied into the catalog
+as they're hashed (:mod:`archivist.music.capture`), so playlists can be rebuilt without
+the drive. Ones hashed before that existed are read again at the end.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from archivist.integrity.grades import CHECKER_VERSION, CORRUPT, UNCHECKED, Resu
 from archivist.integrity.runner import BUFFER_LIMIT, CheckRunner, Item, busy
 from archivist.integrity.store import store_result
 from archivist.jobs.context import JobContext, JobStopped
+from archivist.music import capture
 from archivist.safety.io import NotRegularFileError, SourceReader
 from archivist.scan import stats
 from archivist.util import CHUNK, PARTIAL_SPAN, human_bytes, now_iso, partial_hash
@@ -125,14 +130,15 @@ def _targets(conn, volume_id: int, mode: str, retry_errors: bool) -> list[dict]:
     states = ["none", "partial", "pending_reconnect"] + (["error"] if retry_errors else [])
     marks = ",".join("?" * len(states))
     rows = db.fetch_all(conn,
-        f"SELECT f.id, f.size, f.kind, f.ext, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, d.path_raw, d.path "
-        f"FROM file f JOIN dir d ON d.id=f.dir_id WHERE f.volume_id=? AND (f.flags & ?)=0 AND f.hash_state IN ({marks}) "
+        f"SELECT f.id, f.size, f.kind, f.ext, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, f.name, d.path_raw, "
+        f"d.path FROM file f JOIN dir d ON d.id=f.dir_id WHERE f.volume_id=? AND (f.flags & ?)=0 AND f.hash_state IN ({marks}) "
         f"ORDER BY f.inode, f.id", (volume_id, int(NOT_HASHED), *states))
     if mode == "full":
         return [dict(r, want="full") for r in rows]
     out = []
     for r in rows:
-        if r["size"] <= SMALL_FILE or r["kind"] in MEDIA_KINDS or r["hash_state"] == "pending_reconnect":
+        if (r["size"] <= SMALL_FILE or r["kind"] in MEDIA_KINDS or r["hash_state"] == "pending_reconnect"
+                or capture.kind_for(r["name"], r["ext"], r["size"])):
             out.append(dict(r, want="full"))
         elif r["hash_state"] != "partial":
             out.append(dict(r, want="partial"))
@@ -142,7 +148,8 @@ def _targets(conn, volume_id: int, mode: str, retry_errors: bool) -> list[dict]:
 def _collisions(conn, volume_id: int) -> list[dict]:
     """Smart mode: this volume's partially hashed files that may have a twin elsewhere."""
     return db.fetch_all(conn,
-        "SELECT DISTINCT f.id, f.size, f.kind, f.ext, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, d.path_raw, d.path "
+        "SELECT DISTINCT f.id, f.size, f.kind, f.ext, f.inode, f.nlink, f.partial_hash, f.hash_state, f.name_raw, f.name, "
+        "d.path_raw, d.path "
         "FROM file f JOIN dir d ON d.id=f.dir_id JOIN file o ON o.size=f.size AND o.partial_hash=f.partial_hash AND o.id<>f.id "
         "WHERE f.volume_id=? AND f.hash_state='partial' AND (o.flags & ?)=0 ORDER BY f.inode",
         (volume_id, int(NOT_HASHED)))
@@ -156,6 +163,18 @@ def _mark_pending_elsewhere(conn, volume_id: int) -> int:
         "  WHERE f.volume_id=? AND f.partial_hash IS NOT NULL)", (volume_id, volume_id)).rowcount
 
 
+def _capture_targets(conn, volume_id: int) -> list[dict]:
+    """Files on this volume to keep a copy of whose content isn't kept yet (hashed earlier)."""
+    where, params = capture.sql_candidates("f")
+    rows = db.fetch_all(conn,
+        "SELECT min(f.id) AS id, f.size, f.kind, f.ext, f.inode, f.name_raw, f.name, d.path_raw, d.path, "
+        "c.blake3 AS digest FROM file f JOIN dir d ON d.id=f.dir_id JOIN content c ON c.id=f.content_id "
+        f"WHERE f.volume_id=? AND f.hash_state='full' AND (f.flags & ?)=0 AND {where} "
+        "AND NOT EXISTS (SELECT 1 FROM captured k WHERE k.content_id=c.id) GROUP BY c.id ORDER BY f.inode",
+        (volume_id, int(NOT_HASHED), *params))
+    return [r for r in rows if capture.kind_for(r["name"], r["ext"], r["size"])]
+
+
 def _check_opts(conn) -> dict | None:
     if not settings.get(conn, "health_checks"):
         return None
@@ -167,7 +186,8 @@ def _check_opts(conn) -> dict | None:
 def _check_targets(conn, volume_id: int) -> list[dict]:
     """One file on this volume for each content that hasn't been checked by this checker version."""
     return db.fetch_all(conn,
-        "SELECT min(f.id) AS id, f.size, f.kind, f.ext, f.inode, f.name_raw, d.path_raw, d.path, c.blake3 AS digest "
+        "SELECT min(f.id) AS id, f.size, f.kind, f.ext, f.inode, f.name_raw, f.name, d.path_raw, d.path, "
+        "c.blake3 AS digest "
         "FROM file f JOIN dir d ON d.id=f.dir_id JOIN content c ON c.id=f.content_id "
         "WHERE f.volume_id=? AND f.hash_state='full' AND (f.flags & ?)=0 "
         "AND (c.checker_version IS NULL OR c.checker_version < ?) GROUP BY c.id ORDER BY f.inode",
@@ -193,6 +213,7 @@ def run_hash(ctx: JobContext) -> str:
     meter = Meter()
     found = {"corrupt": 0, "suspect": 0, "checked": 0}
     checked_now: set[bytes] = set()          # digests whose result is saved or pending in this job
+    captured_now: set[bytes] = set()         # digests whose copy is saved or pending in this job
     pending_writes: list[tuple] = []
     last_commit = time.monotonic()
     ctx.report(force=True, phase="Hashing", files_total=len(targets), bytes_total=total_bytes,
@@ -205,7 +226,7 @@ def run_hash(ctx: JobContext) -> str:
             return
         with db.tx(conn):
             # Hashes first (they create the content rows), then the check results for them.
-            for kind, *args in sorted(pending_writes, key=lambda w: w[0] == "check"):
+            for kind, *args in sorted(pending_writes, key=lambda w: w[0] in ("check", "capture")):
                 if kind == "full":
                     fid, digest, ph, size, inode, nlink = args
                     cid = _content_id(conn, digest, size)
@@ -223,6 +244,11 @@ def run_hash(ctx: JobContext) -> str:
                 elif kind == "check":
                     digest, result, flags = args
                     store_result(conn, digest, result, flags)
+                elif kind == "capture":
+                    digest, what, data = args
+                    row = conn.execute("SELECT id FROM content WHERE blake3=?", (digest,)).fetchone()
+                    if row:
+                        capture.store(conn, row[0], what, data)
         pending_writes = []
         last_commit = time.monotonic()
 
@@ -256,23 +282,31 @@ def run_hash(ctx: JobContext) -> str:
     def read_and_check(t: dict, path: bytes, expect: bytes | None = None) -> Read:
         """Hash the file, handing its bytes to the checks as they're read."""
         fam = family_for(t["kind"], t["ext"])
+        keep_as = capture.kind_for(t["name"], t["ext"], t["size"])
         reserved, stage = 0, None
         if runner and fam in DECODED_FAMILIES:
             if t["size"] <= BUFFER_LIMIT:
                 reserved = runner.reserve(t["size"], on_wait=waiting)
             stage = runner.stage_for(fam, t["size"], on_wait=waiting)
         try:
-            rd = full_read(reader, path, t["size"], meter, keep=runner is not None and runner.wants_bytes(fam, t["size"]),
-                           tee=stage)
+            rd = full_read(reader, path, t["size"], meter, tee=stage,
+                           keep=bool(keep_as) or (runner is not None and runner.wants_bytes(fam, t["size"])))
         except BaseException:
             if runner:
                 runner.release(reserved)
             if stage:
                 stage.abort()
             raise
+        if keep_as and rd.data is not None and (expect is None or rd.digest == expect):
+            if rd.digest not in captured_now and not conn.execute(
+                    "SELECT 1 FROM captured k JOIN content c ON c.id=k.content_id WHERE c.blake3=?", (rd.digest,)).fetchone():
+                captured_now.add(rd.digest)
+                pending_writes.append(("capture", rd.digest, keep_as, rd.data))
         if not runner:
+            rd.data = None
             return rd
-        item = Item(rd.digest, fam, t["ext"], rd.size, data=rd.data, reserved=reserved)
+        item = Item(rd.digest, fam, t["ext"], rd.size, data=rd.data if fam in DECODED_FAMILIES else None,
+                    reserved=reserved)
         if stage:
             item.path, item.writer = stage.finish(), stage.writer
         submitted = False
@@ -333,8 +367,34 @@ def run_hash(ctx: JobContext) -> str:
             eta = int((total_bytes - done_bytes) / rate) if rate > 0 else None
             ctx.report(files_done=done_files, bytes_done=done_bytes, rate_bps=int(rate), eta_seconds=eta,
                        current=shown, limited_by="drive speed")
-            if time.monotonic() - last_commit > COMMIT_SECONDS or len(pending_writes) >= 500:
+            if (time.monotonic() - last_commit > COMMIT_SECONDS or len(pending_writes) >= 500
+                    or (t["want"] == "full" and t["size"] > 8 << 20 and capture.kind_for(t["name"], t["ext"], t["size"]))):
                 flush()
+
+    def capture_earlier(batch: list[dict]) -> None:
+        """Playlists and library files hashed before copies were kept: read again, verify, keep."""
+        nonlocal total_bytes, done_bytes
+        total_bytes += sum(t["size"] for t in batch)
+        ctx.report(force=True, phase="Copying playlists hashed earlier", bytes_total=total_bytes)
+        for t in batch:
+            ctx.check_stop()
+            path, shown = path_of(t)
+            try:
+                rd = read_and_check(t, path, expect=t["digest"])
+                if rd.digest != t["digest"]:
+                    log_event(conn, "warn", "read_mismatch",
+                              f"{shown} read differently from when it was hashed. "
+                              "The drive may be unreliable: consider copying it soon.", job_id=ctx.job_id,
+                              volume_id=vol["id"], dedup_key=f"mismatch:{ctx.job_id}")
+                done_bytes += t["size"]
+            except NotRegularFileError:
+                pass
+            except OSError as e:
+                flush()
+                ctx.io_error(e, "read", path=shown, file_id=t["id"])
+            drain()
+            ctx.report(bytes_done=done_bytes, rate_bps=int(meter.rate), current=shown, limited_by="drive speed")
+            flush()
 
     def check_earlier(batch: list[dict]) -> None:
         """Files hashed before (by Phase 1, or an older checker): read again, verify, check."""
@@ -382,6 +442,10 @@ def run_hash(ctx: JobContext) -> str:
                 pending = _mark_pending_elsewhere(conn, vol["id"])
         else:
             pending = 0
+        flush()
+        earlier_copies = _capture_targets(conn, vol["id"])
+        if earlier_copies:
+            capture_earlier(earlier_copies)
         if runner:
             flush()
             earlier = _check_targets(conn, vol["id"])

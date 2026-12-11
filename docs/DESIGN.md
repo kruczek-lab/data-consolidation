@@ -694,6 +694,29 @@ Pipeline:
      from iTunes XML are kept in the catalog and can optionally be written as
      tags.
 
+**As built in Phase 5, part 1 (measuring during the scan).** Step 2 runs inside the
+damage check's decode: one ffmpeg run decodes each song once and feeds the damage
+check, the Chromaprint muxer (algorithm 2, as AcoustID) and a sparse sample (every 8th
+block of 4,096 mono samples). A lossless file also gets an MD5 of its decoded samples
+(identical in FLAC, ALAC and WAV), and a lossy one an MD5 of its encoded packets from a
+second, stream-copy run (identical whatever the tags). Two changes from the plan:
+
+- *Loudness* is the average level below 15 kHz, from the sample, rather than EBU R128:
+  the ebur128 filter cost more than the decode itself, and below 15 kHz a lossy
+  encoder's cut-off doesn't move the number. Encodings of one master agree within
+  0.5 dB; a remaster is usually 2–6 dB louder.
+- *Spectral cut-off* comes from a profile of the average level per 250 Hz, kept in the
+  catalog, so the fake-lossless rule can be tuned without re-reading: a cut-off is a
+  drop of 25 dB within 1 kHz below the top 5% of the range.
+
+If anything in that run looks unusual (an error line, a non-zero exit), the damage
+verdict comes from the plain decode exactly as before. Fingerprints are stored
+XOR-delta coded and zlib-compressed (about 5 KB for a 4-minute song). Playlists, cue
+sheets, iTunes `.itl`/XML and Winamp's `playlists.xml` are copied, compressed, into
+`captured` as they're hashed. The checker version moves to 2 for audio only, so a drive
+scanned again re-reads just its music; uncaptured playlists on it are read in the
+same job. The 30-second preview clip stays MP3.
+
 ### 4.7 Plan, layout and pre-flight
 
 Archive layout (each part is configurable; defaults shown):
@@ -1166,6 +1189,8 @@ CREATE TABLE track (content_id INTEGER PRIMARY KEY REFERENCES content(id), album
   final_tags TEXT, tag_diff TEXT, status TEXT); -- status: organized | unsorted | review
 CREATE TABLE lookup_cache (service TEXT NOT NULL, key TEXT NOT NULL, status TEXT, response TEXT, fetched_at TEXT,
   PRIMARY KEY (service, key));
+-- As built (migration 0005): audio_analysis (fingerprint, audio and sample MD5s, level,
+-- cut-off, frequency profile, every tag) and captured (playlist and library file copies).
 CREATE TABLE playlist (id INTEGER PRIMARY KEY, file_id INTEGER REFERENCES file(id), format TEXT, name TEXT);
 CREATE TABLE playlist_entry (playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL, raw TEXT,
   content_id INTEGER, status TEXT, PRIMARY KEY (playlist_id, pos));

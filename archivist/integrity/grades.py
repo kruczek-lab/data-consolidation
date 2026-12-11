@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-CHECKER_VERSION = 1
+CHECKER_VERSION = 2          # 2: music fingerprints and measurements (Phase 5)
 
 HEALTHY = "healthy"
 SUSPECT = "suspect"

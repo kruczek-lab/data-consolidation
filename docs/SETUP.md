@@ -409,7 +409,36 @@ Elsewhere:
 3. **Spot-check** five or ten automatic decisions. A *Not right* is the most useful
    thing to tell me about, with what it should have been.
 
-## 15. Running the tests on the box
+## 15. Music (Phase 5, in progress)
+
+Phase 5 matches the same song across drives, keeps the best version and files music by
+artist and album. Its first part is already in: while a drive is scanned, each song is
+measured in the same read as its damage check, and playlists and old player libraries
+are copied into the catalog.
+
+- **A fingerprint** of the sound (Chromaprint, as used by AcoustID), so the same
+  recording is recognised in MP3, AAC, FLAC or WAV, whatever it's called or tagged.
+- **Audio checksums**: one of the encoded sound, the same for copies whose tags differ,
+  and, for lossless files, one of the decoded samples, the same in FLAC, ALAC or WAV.
+- **Level and frequency profile**, from a sample of the sound: they tell a remaster from
+  the original, and a FLAC that was made from an MP3 (its sound stops abruptly near
+  16 kHz, where the MP3 encoder cut it).
+- **Copies of playlists** (M3U, PLS, WPL, XSPF and others), cue sheets, iTunes library
+  files (`iTunes Library.itl`, `iTunes Music Library.xml`) and Winamp's playlist list,
+  so playlists can be rebuilt and old ratings read without the drive.
+
+This adds roughly half again to the time a song takes to check; photos and documents
+are unaffected.
+
+**Drives scanned before this update** show *Music to read again* on Home and on their
+page. When one is plugged in, press **Scan again**: only its music, playlists and
+library files are read (each once, with its fingerprint verified). Nothing else is
+re-read, and there's no hurry: do it whenever the drive is next connected.
+
+`archivist doctor` (and the top of Settings) reports if ffmpeg can't make fingerprints.
+Ubuntu's ffmpeg can.
+
+## 16. Running the tests on the box
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -422,7 +451,7 @@ devices. It scans each one through the real read-only stack and checks that ever
 is byte-for-byte unchanged. It also includes a demonstration of an ordinary read-only
 mount writing to a dirty ext4.
 
-## 16. Trying it without real drives
+## 17. Trying it without real drives
 
 ```sh
 .venv/bin/archivist dev --password demo-password
@@ -433,7 +462,7 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
 
-## 17. Uninstalling
+## 18. Uninstalling
 
 ```sh
 sudo systemctl disable --now archivist-web archivist-worker archivist-helper
@@ -447,7 +476,7 @@ sudo rm -rf /opt/archivist
 Your catalog stays in `/var/lib/archivist` and your settings in `/etc/archivist` until
 you delete them. Drives that are plugged in stay read-only until they're unplugged.
 
-## 18. Troubleshooting
+## 19. Troubleshooting
 
 - **A drive doesn't appear.**
   - `journalctl -u archivist-worker -n 50` shows what the worker saw.

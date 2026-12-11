@@ -73,7 +73,7 @@
     </div>
 
     {#each d.attention as a}
-      <p class="note {a.kind === 'io_errors' ? 'bad' : a.kind === 'pending' ? 'info' : 'warn'}">{a.text}</p>
+      <p class="note {a.kind === 'io_errors' ? 'bad' : a.kind === 'pending' || a.kind === 'music' ? 'info' : 'warn'}">{a.text}</p>
     {/each}
     {#if d.profile_note}<p class="note neutral">{d.profile_note}</p>{/if}
 

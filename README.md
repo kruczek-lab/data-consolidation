@@ -25,6 +25,10 @@ Review is optional and fast (keys on a computer, swipes on a phone), every choic
 undone, spot-checks show how often each rule is right, and the rules can be reordered
 in Settings with a preview of what would change. Nothing is copied yet.
 
+**Phase 5 (music) is under way.** Scans already fingerprint every song and copy
+playlists and old iTunes/Winamp library files into the catalog, so the music cleanup
+won't need the drives again.
+
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)
 
@@ -55,6 +59,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | `archivist/devices/` | probing drives, link speed, SMART verdicts, identity, attach/detach |
 | `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
 | `archivist/analysis/` | duplicates: units and libraries, duplicate folders, similar photos and videos (catalog and preview cache only) |
+| `archivist/music/` | music: fingerprints, frequency profile, copies of playlists and player libraries |
 | `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |
 | `archivist/web/` | FastAPI app (LAN-only, login, CSRF header) and the prebuilt UI |

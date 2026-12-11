@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 from archivist.integrity.grades import CORRUPT, DECODED, STRUCTURE, SUSPECT, UNCHECKED, Result
 from archivist.integrity.images import make_previews
@@ -217,6 +218,83 @@ def check_video(path: str, ext: str, full_decode: bool = False, want_previews: b
 
 
 # ── audio ──────────────────────────────────────────────────────────────────────
+MUSIC_VERSION = 1
+SAMPLE_BLOCK = 4096         # the frequency profile and level use every 8th block of this many samples
+SAMPLE_EVERY = 8
+
+
+_CHROMAPRINT: bool | None = None
+
+
+def has_chromaprint() -> bool:
+    """Whether this ffmpeg can make Chromaprint fingerprints (Ubuntu's can)."""
+    global _CHROMAPRINT
+    if _CHROMAPRINT is None:
+        r = _run([FFMPEG, "-hide_banner", "-muxers"], 30) if FFMPEG else None
+        _CHROMAPRINT = bool(r and r.returncode == 0 and re.search(r"^\s*E\s+chromaprint\b", r.stdout or "", re.M))
+    return _CHROMAPRINT
+
+
+def _decode_and_measure(path: str, lossless: bool, sample_rate: int | None, timeout: float
+                        ) -> tuple[list[str], float | None, dict | None]:
+    """The damage check's full decode, also making the fingerprint, a sparse sample of the
+    sound (for the frequency profile and level) and, for lossless files, an MD5 of the
+    decoded samples. Returns (error lines, seconds decoded, measurements or None)."""
+    import numpy as np
+    from archivist.music import fingerprint as fpm
+
+    with tempfile.TemporaryDirectory(prefix="archivist-audio-") as tmp:
+        fp_out, smp_out, pcm_out = (os.path.join(tmp, n) for n in ("fp", "smp", "pcm"))
+        fingerprint = has_chromaprint()
+        sample = (f"aformat=sample_fmts=flt:channel_layouts=mono,asetnsamples=n={SAMPLE_BLOCK}:p=0,"
+                  f"aselect='not(mod(n\\,{SAMPLE_EVERY}))'[smp]")
+        graph = (f"[0:a:0]asplit=2[c][s];[c]aformat=sample_fmts=s16:channel_layouts=mono[fp];[s]{sample}"
+                 if fingerprint else f"[0:a:0]{sample}")
+        cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-i", path, "-filter_complex", graph,
+               "-map", "0:a:0", "-f", "null", "-"]
+        if fingerprint:
+            cmd += ["-map", "[fp]", "-f", "chromaprint", "-algorithm", "1", "-fp_format", "raw", fp_out]
+        cmd += ["-map", "[smp]", "-f", "f32le", smp_out]
+        if lossless:
+            cmd += ["-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "md5", pcm_out]
+        cmd += ["-progress", "pipe:1", "-nostats"]
+        r = _run(cmd, timeout)
+        reached = None
+        for m in re.finditer(r"out_time_us=(\d+)", r.stdout or ""):
+            reached = int(m.group(1)) / 1e6
+        errs = _errors(r.stderr)
+        if r.returncode != 0:
+            return errs + (["timed out"] if r.returncode == -9 else []), reached, None
+        try:
+            items = np.fromfile(fp_out, dtype="<u4") if fingerprint else np.zeros(0, dtype="<u4")
+            samples = np.fromfile(smp_out, dtype="<f4")
+            pcm = open(pcm_out).read().strip().removeprefix("MD5=") if lossless else None
+        except (OSError, ValueError):
+            return errs, reached, None
+    n = len(samples) // SAMPLE_BLOCK
+    music = {"version": MUSIC_VERSION, "decoded_s": reached, "sample_rate": sample_rate, "pcm_md5": pcm or None,
+             "audio_md5": None,
+             "fp_items": int(len(items)), "fp": fpm.pack(items) if len(items) else None,
+             "level_db": None, "cutoff_hz": None, "profile": None}
+    if n and sample_rate:
+        blocks = samples[:n * SAMPLE_BLOCK].reshape(n, SAMPLE_BLOCK).astype(np.float64)
+        power = np.mean(np.abs(np.fft.rfft(blocks * np.hanning(SAMPLE_BLOCK), axis=1)) ** 2, axis=0)
+        freqs = np.fft.rfftfreq(SAMPLE_BLOCK, 1.0 / sample_rate)
+        # Below 15 kHz only, so a lossy encoder's cut-off doesn't change the level.
+        low = float(power[freqs < 15000].sum())
+        music["level_db"] = round(10 * np.log10(low / (SAMPLE_BLOCK * SAMPLE_BLOCK) + 1e-20), 2)
+        music["profile"] = fpm.profile(power, sample_rate, SAMPLE_BLOCK)
+        music["cutoff_hz"] = fpm.cutoff_hz(music["profile"], sample_rate)
+    return errs, reached, music
+
+
+def _packet_md5(path: str, timeout: float) -> str | None:
+    """MD5 of the encoded audio as stored: the same for copies whose tags differ."""
+    r = _run([FFMPEG, "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-c", "copy", "-f", "md5", "-"], timeout)
+    out = (r.stdout or "").strip()
+    return out.removeprefix("MD5=") if r.returncode == 0 and out.startswith("MD5=") else None
+
+
 def check_audio(path: str, ext: str, want_clip: bool = True) -> Result:
     r = Result("audio", level=DECODED)
     if not FFPROBE or not FFMPEG:
@@ -241,11 +319,20 @@ def check_audio(path: str, ext: str, want_clip: bool = True) -> Result:
         "tags": {k: tags[k] for k in ("title", "artist", "album", "album_artist", "track", "disc", "date", "genre",
                                       "compilation") if k in tags},
     }
+    r.meta["tags_all"] = {k: str(v).replace("\x00", "")[:300] for k, v in list(tags.items())[:120]}
     if _drm(info, ext):
         r.meta["drm"] = True
         return r.add("DRM", "Copy-protected (an iTunes purchase): it can be archived, but only Apple's apps can play it.",
                      UNCHECKED)
-    errs, reached = _decode(path, [], ["-map", "0:a:0"], max(300.0, (duration or 0) * 2))
+    timeout = max(300.0, (duration or 0) * 2)
+    errs, reached, music = _decode_and_measure(path, bool(r.meta["lossless"]), r.meta["sample_rate"], timeout)
+    if music is None or errs:
+        # Anything unusual: the damage verdict comes from the plain decode, exactly as before.
+        errs, reached = _decode(path, [], ["-map", "0:a:0"], timeout)
+    if music is not None:
+        if not r.meta["lossless"]:
+            music["audio_md5"] = _packet_md5(path, timeout)
+        r.meta["music"] = music
     missing = _riff_shortfall(path)
     if missing and missing > 0.001:
         r.add("TRUNCATED", f"Ends early: the last {max(1, round(missing * 100))}% of the recording is missing.", CORRUPT)

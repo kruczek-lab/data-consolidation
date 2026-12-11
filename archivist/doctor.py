@@ -234,6 +234,9 @@ class Doctor:
                 __import__(mod)
             except ImportError:
                 missing.append(what)
+        from archivist.integrity.av import has_chromaprint
+        if shutil.which("ffmpeg") and not has_chromaprint():
+            missing.append("ffmpeg's Chromaprint support (music fingerprints)")
         if not missing:
             return Check("checkers", "ok", "File checks ready", "Photos, RAW, HEIC, video and music can all be decoded and checked.")
         return Check("checkers", "warn", "Some file checks can't run", "Missing: " + ", ".join(missing) + ". Those files are "
