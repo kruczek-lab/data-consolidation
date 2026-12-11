@@ -89,7 +89,10 @@
     <div class="row between note neutral">
       <div>
         <p><strong>Dry run is on.</strong> Nothing is copied anywhere.</p>
-        <p class="small">It can only be switched off once you've approved an archive plan, which arrives in Phase 6.</p>
+        <p class="small">
+          You can make and approve the copy plan on the <a href="/plan">Plan</a> page now. Copying arrives with the next
+          update; dry run stays on until then, and switching it off will need an approved, up-to-date plan.
+        </p>
       </div>
       <span class="badge warn">Locked on</span>
     </div>

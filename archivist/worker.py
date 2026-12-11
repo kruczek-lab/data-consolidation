@@ -28,6 +28,8 @@ from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
 from archivist.analysis.run import analyzed_rev, catalog_rev, run_analyze, run_resolve
 from archivist.integrity.runner import POOLS, clear_staging
+from archivist.plan import build as plan_build
+from archivist.plan.job import run_plan, stale as plan_stale
 from archivist.scan.hashing import run_hash
 from archivist.scan.inventory import run_inventory
 from archivist.util import now_iso, parse_iso
@@ -39,9 +41,9 @@ def run_backup(ctx: JobContext) -> str:
     return backup_catalog(ctx.cfg, ctx.conn)
 
 
-CATALOG_JOBS = ("analyze", "resolve")
+CATALOG_JOBS = ("analyze", "resolve", "plan")
 JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze,
-             "resolve": run_resolve}
+             "resolve": run_resolve, "plan": run_plan}
 
 
 class Worker:
@@ -268,6 +270,12 @@ class Worker:
                                      "('queued','running','paused','failed') LIMIT 1").fetchone()
             if not busy:
                 queue_job(self.conn, "resolve")
+        # Keep the copy plan up to date once you've made one: a stale plan is rebuilt (it needs approving again).
+        if plan_stale(self.conn) and plan_build.ready(self.conn) is None:
+            busy = self.conn.execute("SELECT 1 FROM job WHERE kind IN ('analyze','resolve','plan') AND state IN "
+                                     "('queued','running','paused','failed') LIMIT 1").fetchone()
+            if not busy:
+                queue_job(self.conn, "plan")
 
     def watch_stalls(self) -> None:
         limit = int(settings.get(self.conn, "stall_seconds"))

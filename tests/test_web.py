@@ -92,7 +92,7 @@ def test_security_headers(app, cfg):
 def test_dry_run_cannot_be_switched_off_yet(app, cfg):
     c = logged_in(app, cfg)
     r = c.patch("/api/settings", json={"dry_run": False}, headers=H)
-    assert r.status_code == 400 and "approved" in r.json()["error"]
+    assert r.status_code == 400 and "stays on" in r.json()["error"]
     r = c.patch("/api/settings", json={"hash_mode": "smart", "ntfy_url": "https://ntfy.sh/abc"}, headers=H)
     assert r.status_code == 200 and r.json()["hash_mode"] == "smart"
 

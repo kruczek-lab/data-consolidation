@@ -9,12 +9,13 @@
   const REVIEW = { href: '/review', label: 'Review', icon: 'M9 11l3 3 8-8M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h11' };
   const DUPS = { href: '/duplicates', label: 'Duplicates', icon: 'M8 8h11v11H8zM5 16V5h11' };
   const MUSIC = { href: '/music', label: 'Music', icon: 'M9 18V6l10-2v12M9 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0zm10-2a2 2 0 1 1-4 0 2 2 0 0 1 4 0z' };
+  const PLAN = { href: '/plan', label: 'Plan', icon: 'M9 5h10M9 12h10M9 19h10M4 5h1M4 12h1M4 19h1' };
   const HEALTH = { href: '/health', label: 'Health', icon: 'M3 12h4l3-7 4 14 3-7h4' };
   const SEARCH = { href: '/search', label: 'Search', icon: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.5-4.5' };
   // On a phone the bottom bar keeps five tabs: Jobs and Settings move to icons in the top bar, and
-  // Duplicates is reached from Review and Home.
-  const items = [HOME, DRIVES, REVIEW, HEALTH, SEARCH];
-  const desk = [HOME, DRIVES, REVIEW, DUPS, MUSIC, HEALTH, SEARCH, { href: '/jobs', label: 'Jobs', icon: JOBS }, { href: '/settings', label: 'Settings', icon: GEAR }];
+  // Duplicates, Music and Health are reached from Home (and Duplicates from Review).
+  const items = [HOME, DRIVES, REVIEW, PLAN, SEARCH];
+  const desk = [HOME, DRIVES, REVIEW, DUPS, MUSIC, HEALTH, PLAN, SEARCH, { href: '/jobs', label: 'Jobs', icon: JOBS }, { href: '/settings', label: 'Settings', icon: GEAR }];
 
   function active(href) {
     if (href === '/') return route.path === '/';
@@ -69,7 +70,7 @@
     {#if !live.workerAlive}
       <span class="badge bad">Worker stopped</span>
     {/if}
-    <span class="badge warn" title="Nothing will be copied until you approve a plan (Phase 6).">
+    <span class="badge warn" title="Nothing is copied until you approve a plan and switch dry run off.">
       <span class="dot" aria-hidden="true"></span> <span>Dry run<span class="long">: nothing is copied</span></span>
     </span>
   </div>

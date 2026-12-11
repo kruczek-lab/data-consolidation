@@ -44,6 +44,9 @@ DEFAULTS: dict[str, Any] = {
     "spotcheck_off": [],            # spot-checks you've stopped, by rule (set from the Review screen)
     "music_templates": {},          # folder templates for albums and compilations ({} = the defaults)
     "music_keep_player_files": False,  # also archive old iTunes / Windows Media Player / Winamp databases
+    "photo_layout": "folder",       # folder | date | origin
+    "dest_margin_percent": 5,       # space kept free on the destination: this much of its size...
+    "dest_margin_gb": 10,           # ...plus this many GB
     "ntfy_url": "",                 # e.g. https://ntfy.sh/your-random-topic
     "ntfy_token": "",
     "notify": {
@@ -85,8 +88,8 @@ def all_settings(conn: sqlite3.Connection) -> dict[str, Any]:
 def validate_update(key: str, value: Any) -> Any:
     if key == "dry_run":
         if value is not True:
-            # Copying arrives in Phase 6. Until then dry run cannot be switched off.
-            raise ValueError("Dry run can only be switched off once a plan has been approved.")
+            # Copying arrives in Phase 6's next part. Until then dry run cannot be switched off.
+            raise ValueError("Dry run stays on until copying arrives in the next update of Archivist.")
         return True
     if key == "hash_mode":
         if value not in ("full", "smart"):
@@ -99,13 +102,19 @@ def validate_update(key: str, value: Any) -> Any:
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             raise ValueError(f"{key} must be a list of patterns")
         return value
+    if key == "photo_layout":
+        if value not in ("folder", "date", "origin"):
+            raise ValueError("photo_layout must be 'folder', 'date' or 'origin'")
+        return value
     if key in ("io_error_pause_threshold", "stall_seconds", "backup_hour", "backup_keep", "preview_cache_gb",
-               "check_workers", "dup_folder_min_files", "dup_folder_min_bytes"):
+               "check_workers", "dup_folder_min_files", "dup_folder_min_bytes", "dest_margin_percent",
+               "dest_margin_gb"):
         value = int(value)
         limits = {"io_error_pause_threshold": (1, 1000), "stall_seconds": (10, 3600),
                   "backup_hour": (0, 23), "backup_keep": (1, 365), "preview_cache_gb": (1, 2000),
                   "check_workers": (0, 64), "dup_folder_min_files": (1, 100000),
-                  "dup_folder_min_bytes": (0, 10 ** 13)}[key]
+                  "dup_folder_min_bytes": (0, 10 ** 13), "dest_margin_percent": (0, 50),
+                  "dest_margin_gb": (0, 10000)}[key]
         if not limits[0] <= value <= limits[1]:
             raise ValueError(f"{key} must be between {limits[0]} and {limits[1]}")
         return value

@@ -22,11 +22,14 @@ def dataset_template(tmp_path_factory) -> Path:
 @pytest.fixture
 def dataset(dataset_template, tmp_path) -> generator.Dataset:
     """A fresh copy of the simulated drives for each test (tests unplug drives)."""
-    root = tmp_path / "ds"
+    return copy_dataset(dataset_template, tmp_path / "ds")
+
+
+def copy_dataset(template: Path, root: Path) -> generator.Dataset:
     def skip_fifos(d, names):
         return [n for n in names if stat.S_ISFIFO(os.lstat(os.path.join(d, n)).st_mode)]
 
-    shutil.copytree(dataset_template, root, symlinks=True, ignore=skip_fifos)
+    shutil.copytree(template, root, symlinks=True, ignore=skip_fifos)
     # copytree turns the FIFO into nothing and hard links into copies: recreate both.
     special = root / "drives/ext4usb/special/pipe"
     if not special.exists():

@@ -501,7 +501,58 @@ the playlists on drives you've already scanned; the Music screen fills in when i
 The folder names can be changed in **Settings → Music**: two templates (albums and
 compilations) with examples that update as you type.
 
-## 16. Running the tests on the box
+## 16. The copy plan (Phase 6)
+
+Phase 6 copies everything that's kept onto the destination drive and checks every copy.
+Its first part is in: the **Plan** screen shows where every file will go, what's left
+out and why, and lets you approve it. **Nothing is copied yet**: copying comes with the
+next update, and will need dry run switched off as well.
+
+Once every drive is scanned and the duplicates are decided, Home says *Make the copy
+plan*. On **Plan**, press **Make the plan**. It reads the whole catalog, so a large one
+takes a minute or two (see Jobs). After that the plan is made again by itself whenever
+something it depends on changes: a scan, a decision in Review, the Music folder's
+templates, the photo layout, a drive's name. A plan made before the change can't be
+approved.
+
+What goes where:
+
+| In the archive | What |
+|---|---|
+| `Photos/2009/Christmas 2009/` | photos and camera videos, by folder name and year (or by month, or as they were on each drive: buttons on the Plan screen). A photo's raw file, edit, live-photo clip and `.xmp` stay next to it |
+| `Music/Artist/Album (Year)/` | songs, as the Music screen shows them, with cover pictures and cue sheets |
+| `Files/<drive>/<original path>` | everything else, in its original folders: documents, other pictures, libraries and apps kept whole |
+| `_Quarantine/<drive>/<original path>` | damaged files with no copy known to be good |
+
+Each file is archived once. Identical copies come from the place the rules chose
+(Review shows why); files in a folder that's a copy of another go into the kept folder.
+
+- **Names Windows can't take** are changed: `: ? * " < > |` become `_`, a trailing dot
+  or space goes, `CON.txt` becomes `CON_.txt`. Two files that would get the same name
+  (ignoring capitals) get ` (2)`. Very long paths are copied as they are, with a
+  warning. The CSV lists every original name.
+- **Before copying** lists what's worth knowing, most important first. Red items block
+  approval: not enough space on the destination (with a margin of 5% of the disk plus
+  10 GB, changeable in Settings), or Archivist's own no-loss check finding a file that's
+  neither in the plan nor left out for a reason. That would be a bug: please tell me.
+- **Browse** the archive folder by folder, or search it. **Worth a look** lists files in
+  quarantine, flagged as possibly damaged, renamed, with long paths, or already in the
+  archive. **Left out** says what isn't copied and why: worse copies, system clutter,
+  OS files, shortcuts, old player databases, unreadable files.
+- **Open the report** gives a one-page summary to keep or print; **Download every file
+  (CSV)** lists every file with where it comes from, for a spreadsheet.
+- **Approve this plan** means "copy exactly this". It copies nothing by itself. Approve
+  again after a change and the newer plan replaces the older; until then the Plan screen
+  shows what changed: files new, moved, or no longer in it.
+
+Archived files will be byte-for-byte the same as on the old drives: Archivist never
+writes tags into songs or photos. Folder and file names come from the tags; the files
+themselves are untouched, which is what lets every copy be checked against its source.
+
+Files already in the archive stay where they are: a later plan never moves them, and a
+new file never takes their name.
+
+## 17. Running the tests on the box
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -514,7 +565,7 @@ devices. It scans each one through the real read-only stack and checks that ever
 is byte-for-byte unchanged. It also includes a demonstration of an ordinary read-only
 mount writing to a dirty ext4.
 
-## 17. Trying it without real drives
+## 18. Trying it without real drives
 
 ```sh
 .venv/bin/archivist dev --password demo-password
@@ -524,6 +575,8 @@ This opens a full working copy at http://127.0.0.1:8470 with nine simulated driv
 (Windows XP disk, Mac drive, camera cards, a worn disk on a slow port, …). You can plug
 and unplug them from the Drives page. It runs on any computer and touches nothing real.
 Add `--host 0.0.0.0` to reach it from a phone.
+Name and scan each drive, and once *Finding duplicates* has finished the **Plan** page can
+make a plan for them (about 200 files, with a few renamed and some in quarantine).
 
 To try the Music screen, add `--music`. You then get three drives full of messy music
 instead: an old Windows PC with iTunes, Windows Media Player and Winamp; a laptop with
@@ -535,7 +588,7 @@ each a name and press **Scan this drive**. Within a minute *Finding duplicates* 
 finished, and Music shows 32 songs. Its catalog is kept apart from the ordinary dev
 mode's, in `./dev-data-music`.
 
-## 18. Uninstalling
+## 19. Uninstalling
 
 ```sh
 sudo systemctl disable --now archivist-web archivist-worker archivist-helper
@@ -549,7 +602,7 @@ sudo rm -rf /opt/archivist
 Your catalog stays in `/var/lib/archivist` and your settings in `/etc/archivist` until
 you delete them. Drives that are plugged in stay read-only until they're unplugged.
 
-## 19. Troubleshooting
+## 20. Troubleshooting
 
 - **A drive doesn't appear.**
   - `journalctl -u archivist-worker -n 50` shows what the worker saw.

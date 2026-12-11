@@ -8,12 +8,12 @@ network. Plug in a few drives at a time: each one is set read-only in the kernel
 mounted read-only, health-checked, cataloged and fingerprinted. Then you search, compare
 and (in later phases) build one clean archive.
 
-**Status: Phase 4 of 6.** You can see what's on every drive: health, connection speed,
-what exists only on that drive, and where every copy of a file lives. Every photo,
-video and song is also decoded while it's hashed (from the same read), and graded
-Healthy, Worth a look or Damaged with a plain reason and a preview showing the damage.
-Duplicates are found (folders in several places, photos in several versions, bursts,
-edits, re-encoded videos, exact copies, libraries kept whole) and **decided**:
+**Status: Phase 6 of 6 under way.** You can see what's on every drive: health,
+connection speed, what exists only on that drive, and where every copy of a file lives.
+Every photo, video and song is also decoded while it's hashed (from the same read), and
+graded Healthy, Worth a look or Damaged with a plain reason and a preview showing the
+damage. Duplicates are found (folders in several places, photos in several versions,
+bursts, edits, re-encoded videos, exact copies, libraries kept whole) and **decided**:
 
 - each identical file is archived once, from the most sensible place, with the reason;
 - duplicate folders keep one copy plus everything only the others have;
@@ -23,17 +23,23 @@ edits, re-encoded videos, exact copies, libraries kept whole) and **decided**:
 
 Review is optional and fast (keys on a computer, swipes on a phone), every choice can be
 undone, spot-checks show how often each rule is right, and the rules can be reordered
-in Settings with a preview of what would change. Nothing is copied yet.
+in Settings with a preview of what would change.
 
-**Phase 5 (music) is under way.** Scans fingerprint every song and copy playlists and
-old iTunes/Winamp library files into the catalog, so the music cleanup won't need the
-drives again. The same recording is recognised by its sound across MP3, AAC, FLAC and
-WAV, whatever it's called or tagged; the best copy is kept, worse copies are left out
-only when that's certain, and remasters and live versions are always kept. The
+**Music (Phase 5).** The same recording is recognised by its sound across MP3, AAC,
+FLAC and WAV, whatever it's called or tagged; the best copy is kept, worse copies are
+left out only when that's certain, and remasters and live versions are always kept. The
 **Music** screen shows the Music folder as it will be: songs filed by artist and album
 (compilations together, songs without enough tags kept apart, never guessed), and your
 playlists rebuilt to point at the songs that are kept, with ratings and play counts
 from old iTunes libraries saved alongside.
+
+**The copy plan (Phase 6, first part).** The **Plan** screen shows where every file
+will go (photos by year and folder, music by artist and album, everything else in its
+own folders), what's left out and why, names changed for Windows, and whether the
+destination has room. A no-loss check confirms every file found is either in the plan
+or left out for a reason. You approve the plan; it's made again by itself when scans or
+decisions change. Archived files will be byte-for-byte the same as their sources (no
+tags are written). **Nothing is copied yet**: copying and verifying come next.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)
@@ -65,7 +71,8 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | `archivist/devices/` | probing drives, link speed, SMART verdicts, identity, attach/detach |
 | `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
 | `archivist/analysis/` | duplicates: units and libraries, duplicate folders, similar photos and videos (catalog and preview cache only) |
-| `archivist/music/` | music: fingerprints, frequency profile, copies of playlists and player libraries |
+| `archivist/music/` | music: fingerprints, frequency profile, copies of playlists and player libraries, the Music folder's layout, rebuilt playlists |
+| `archivist/plan/` | the copy plan: what goes where, safe and unique names, photo folders, pre-flight checks |
 | `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |
 | `archivist/web/` | FastAPI app (LAN-only, login, CSRF header) and the prebuilt UI |

@@ -402,8 +402,13 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
             return {"title": f"{n:,} suggestion{'s' if n != 1 else ''} to look at" + (" when you like" if n > 3 else ""),
                     "text": text + f"{rv['auto']:,} duplicate decisions were made automatically. "
                             + (f"Accepting the suggestions would save {human_bytes(rv['could_save'])} more. " if rv["could_save"] else "")
-                            + "It's optional: whatever you don't look at is kept.",
+                            + "It's optional: whatever you don't look at is kept, and the copy plan (Plan page) "
+                              "can be made at any time.",
                     "href": "/review", "action": "Review"}
+        step = _plan_step(conn, text + f"All duplicates are decided ({rv['auto'] + rv['user']:,} decisions), with "
+                                       "nothing waiting for you. ")
+        if step:
+            return step
         return {"title": "Every registered drive is scanned",
                 "text": text + f"All duplicates are decided ({rv['auto'] + rv['user']:,} decisions), with nothing waiting "
                         "for you. Have a look at the decisions, or spot-check a few.",
@@ -421,6 +426,33 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
             "href": "/search", "action": "Search the catalog"}
 
 
+def _plan_step(conn, text: str) -> dict | None:
+    """The next step once everything is scanned and decided: the copy plan."""
+    from archivist.plan import build as plan_build
+    if conn is None or plan_build.ready(conn):
+        return None
+    p = db.fetch_one(conn, "SELECT id, state, summary, preflight, approved_at FROM plan ORDER BY id DESC LIMIT 1")
+    if not p:
+        return {"title": "Make the copy plan",
+                "text": text + "The plan shows where every file will go in the archive, and what's left out and why. "
+                               "Nothing is copied until you approve it.",
+                "href": "/plan", "action": "Go to Plan"}
+    s = json.loads(p["summary"] or "{}")
+    size = f"{s.get('files', 0):,} files ({human_bytes(s.get('bytes', 0))})"
+    if p["state"] == "ready":
+        errors = [c for c in json.loads(p["preflight"] or "[]") if c["level"] == "error"]
+        if errors:
+            return {"title": errors[0]["title"], "text": errors[0]["text"], "href": "/plan", "action": "Open the plan"}
+        return {"title": "Look over the plan and approve it",
+                "text": text + f"It puts {size} in the archive. Browse it, check what's left out, then approve it. "
+                               "Approving copies nothing by itself.",
+                "href": "/plan", "action": "Open the plan"}
+    return {"title": "The plan is approved",
+            "text": f"{size} in the archive. Dry run is on, so nothing has been copied. Copying arrives with the next "
+                    "update of Archivist.",
+            "href": "/plan", "action": "Open the plan"}
+
+
 def status(conn, cfg) -> dict:
     alive, beat = worker_alive(conn)
     cards = drives(conn)
@@ -428,7 +460,7 @@ def status(conn, cfg) -> dict:
     active = jobs(conn, active_only=True, limit=50)
     events = db.fetch_all(conn, "SELECT id, last_ts, level, code, message, count FROM event ORDER BY last_ts DESC, id DESC LIMIT 12")
     return {
-        "dry_run": True,
+        "dry_run": bool(settings.get(conn, "dry_run")),
         "worker": {"alive": alive, "heartbeat": beat},
         "dev_mode": cfg.fake_devices is not None,
         "totals": totals(conn),

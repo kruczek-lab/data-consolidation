@@ -14,6 +14,7 @@ KINDS = {
     "backup": "Catalog backup",
     "analyze": "Finding duplicates",
     "resolve": "Deciding what to keep",
+    "plan": "Making the copy plan",
 }
 ACTIVE = ("queued", "running", "paused", "waiting_for_drive")
 

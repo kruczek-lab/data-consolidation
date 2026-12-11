@@ -685,8 +685,10 @@ Pipeline:
      files travel with their album, keeping the largest one.
    - App junk is skipped unless you opt in: `AlbumArt_{GUID}_*.jpg`,
      `AlbumArtSmall.jpg`, `desktop.ini`, `.itl`/`.xml` databases.
-7. **Tag writing** is optional and happens on destination copies only. The new
-   hash is recorded and the original kept for provenance (§4.8).
+7. **No tag writing.** Archived files are byte-for-byte the same as the copy they
+   were read from: tags are read to name folders and files, never written. *(Decided
+   in Phase 6: a file that differs from every source can't be verified against them,
+   and a wrong guess would be written into your files.)*
 8. **Playlists:** `.m3u`/`.m3u8`, `.pls`, `.wpl`, `.xspf` and iTunes XML
    playlists are parsed.
    - Each entry is matched to a cataloged file, even when it uses old Windows
@@ -695,8 +697,8 @@ Pipeline:
      lost to a FLAC, the rebuilt playlist points to the FLAC.
    - Playlists are written as relative `.m3u8` files in `Music/_Playlists/`,
      with a list of entries that couldn't be matched. Ratings and play counts
-     from iTunes XML are kept in the catalog and can optionally be written as
-     tags.
+     from iTunes XML are kept in the catalog and saved as
+     `Music/_Playlists/library-history.csv`.
 
 **As built in Phase 5, part 1 (measuring during the scan).** Step 2 runs inside the
 damage check's decode: one ffmpeg run decodes each song once and feeds the damage
@@ -858,8 +860,8 @@ Archive/
   - Example: `My Documents/My Pictures/2009/Christmas 2009/IMG_0412.JPG` →
     `Photos/2009/Christmas 2009/IMG_0412.JPG`.
 - **Other layouts:** **by date** (`{year}/{year}-{month}`, best when EXIF is
-  good) or **by origin** (`{drive}/{original path}`). The plan preview shows
-  how many photos would end up in `_Undated` under each, so you can compare.
+  good) or **by origin** (`{drive}/{original path}`). The Plan screen switches
+  between them, and the plan is made again with the one chosen.
 - **Name collisions** get ` (2)`. Companions get the same suffix, so a unit
   stays matched. Nothing is ever overwritten.
 - **The archived file's mtime** is the oldest mtime seen across all identical
@@ -881,6 +883,62 @@ Archive/
     most common spelling.
 - **Export** to CSV and HTML.
 
+**As built in Phase 6 (part 1): the plan.** Nothing is copied yet.
+
+- **Made by a job.** The first plan is made when you ask for it (Plan screen, or
+  Home's next step). After that it's made again by itself whenever what it was built
+  from changes: the scans, the duplicate search, your decisions, the Music folder's
+  templates, the photo layout, a drive's name or the plan's own rules. Each plan
+  stores that *basis*; one whose basis no longer matches is stale and can't be
+  approved.
+- **What goes in:**
+  - songs where the Music screen files them (§4.6), with their cover pictures and cue
+    sheets;
+  - libraries, apps and other items kept whole, every file as it is, unless an
+    identical item is archived instead;
+  - every other content once, at the place of the copy the rules chose (§5.7);
+    files of a folder that duplicates another go into the kept folder;
+  - damaged files with no good copy under `_Quarantine/<drive>/<original path>`;
+    possibly damaged ones in their usual place, flagged;
+  - files only partly hashed (smart mode) are unique by size, so each is included.
+- **Photos and their companions.** A photo's raw file, edit, live-photo clip, `.xmp`
+  and `.THM` go with it, even when they aren't photos themselves, and share one
+  date: the still picture's camera time when there is one (a clip's own time is
+  often the time it was re-encoded, or in UTC).
+- **Names** are made safe for NTFS and Windows: `\ / : * ? " < > |` and control
+  characters become `_`, trailing dots and spaces go, reserved names get a `_`
+  (`CON.txt` → `CON_.txt`), and a name over 255 UTF-16 units is shortened keeping its
+  extension. Names are unique ignoring capitals; a clash gets ` (2)`, shared by a
+  photo's companions; a folder named like a file gets a number too. Folders that
+  differ only in capitals are joined, keeping the first spelling.
+- **Files already in the archive stay where they are.** The ledger
+  (`archive_file`) is read first: content already archived keeps its path, a photo
+  group joins the folder it's already in, and a new file never takes the name of a
+  file in the archive, even one no drive holds any more.
+- **The no-loss check.** After the plan is worked out, every content found on a
+  source drive must be in it (maybe flagged or quarantined), or left out because a
+  better copy of the same picture or song is in it, or be an old player's file. If
+  anything else is missing, the plan carries an error and can't be approved: that
+  would be a bug, and the screen says so.
+- **Pre-flight**, in order of importance: free space with the margin (5% of the disk
+  + 10 GB, in Settings; too little blocks approval, and it's checked again when
+  approving); files not scanned yet; suggestions not decided (both copies kept
+  meanwhile); paths over 250 characters (copied as they are); names changed for
+  Windows, shortened or numbered; quarantine; flagged files; photo folders whose year
+  is estimated or missing; files that can't be copied; worse copies left out; files
+  left out on purpose; files already in the archive. The destination must be NTFS or
+  ext4 (§8.5), so FAT32's 4 GiB limit doesn't arise; names in the catalog are already
+  NFC.
+- **Approving** needs the latest plan, current, with no errors. It replaces the plan
+  approved before. A newer plan lists what changed since the approved one: files
+  **new**, **moved** (the same content at another place) and **no longer in it**.
+- **Exports:** a CSV of every file (archive path, section, size, source drive and
+  path, renamed, flagged, already archived, BLAKE3), with a byte-order mark so Excel
+  reads the names correctly, and a one-page HTML report.
+- **Speed.** On a synthetic catalog of 375,000 files (300,000 to archive), the plan
+  takes about 10 s to make here, and each screen of it (a folder, a search, a page of
+  changes) answers in under a quarter of a second; the CSV takes about 1.5 s.
+
 ### 4.8 Execute and verify
 
 - **Per-drive queues.** The drive-swap planner uses a greedy set cover:
@@ -900,9 +958,8 @@ Archive/
   A failure gets one retry, then falls back to another source, then is
   reported. Destination full means pause and notify. A crash mid-item is
   resumed safely.
-- **Modified files** (tag writing): `archive_file` keeps `orig_blake3`
-  (source bytes, for provenance) and `cur_blake3` (bytes now on disk). Verify
-  always checks `cur_blake3`.
+- **Files are never modified** (no tag writing, §4.6): an archived file's BLAKE3 is
+  its source's, so verify compares it with the catalog directly.
 - **Verify job:** re-hashes the whole archive and reports mismatches, missing
   files and unexpected files. If a mismatched file still exists on a source, it
   offers a re-copy. It can be scheduled monthly as a "scrub".
@@ -1296,6 +1353,12 @@ CREATE TABLE playlist_entry (playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL,
   content_id INTEGER, status TEXT, PRIMARY KEY (playlist_id, pos));
 
 -- ───────────── Plan, execution, verification ─────────────
+-- As built (migration 0007): plan (state ready | approved | replaced, the basis it was
+-- built from, summary, pre-flight), plan_item (one row per file the archive will hold:
+-- dest_path, the file it's read from, section, flagged, renamed, pinned), plan_folder
+-- (totals per folder, for browsing) and archive_file (the ledger: what's on the
+-- destination, with the BLAKE3 verified by reading it back). Left-out files aren't rows:
+-- they're counted in the plan's summary. The sketch below was the starting point.
 CREATE TABLE plan (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL,
   status TEXT NOT NULL,                      -- draft | approved | running | done | stale | superseded
   settings TEXT, catalog_rev INTEGER NOT NULL, totals TEXT, approved_at TEXT);
@@ -1769,7 +1832,7 @@ every drive, with nothing copied yet.
 | **3. Duplicates** | Exact groups, units, atomic items, perceptual hashing and relations, bursts and edits, folder duplicates. Duplicates overview and Folder duplicates screens (read-only, "what we found"). | Scan two overlapping drives; look at "this folder is on both" and similar photos. |
 | **4. Resolution and review** | Rule chains, confidence, explanations, review queue (desktop and phone), bulk actions, spot-checks, undo, rule settings with a diff preview. | Let it auto-resolve, check the summary, do a few minutes of review on your phone. |
 | **5. Music** | Tags, fingerprints, version separation, quality preference, optional AcoustID/MusicBrainz, organization templates, art, playlists, Music screen. | Scan a messy music drive and walk through the before→after view. |
-| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine, tag writing with hash tracking. Verify job. Mirror job to a second disk. Reports, manifest, archive README. | Turn off dry-run on a small approved plan for one drive, then run verify. |
+| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine. Verify job. Mirror job to a second disk. Reports, manifest, archive README. (No tag writing: archived files stay byte-identical to their sources.) | Turn off dry-run on a small approved plan for one drive, then run verify. |
 
 ---
 
@@ -1792,6 +1855,8 @@ every drive, with nothing copied yet.
    Lightroom catalog.
 10. HTTP on the LAN by default, with self-signed HTTPS as an option.
 11. Folder near-duplicates resolve to "best copy + union of extras".
+12. Archived files are byte-for-byte identical to their sources: tags are never
+    written (Phase 6).
 
 ---
 

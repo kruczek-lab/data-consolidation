@@ -31,7 +31,7 @@ from archivist.notify import send_ntfy
 from archivist.util import now_iso
 from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
 from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
-from archivist.web import auth, duplicates, health, music, review, views
+from archivist.web import auth, duplicates, health, music, plan as plan_views, review, views
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
@@ -372,6 +372,63 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/music/template-preview")
     def music_template_preview(body: dict = Body(...)):
         return music.template_preview(body if isinstance(body, dict) else {})
+
+    # ── plan (Phase 6: where everything goes, approved before anything is copied) ─
+    def _plan_call(fn, *args, **kw):
+        try:
+            return fn(*args, **kw)
+        except LookupError as e:
+            error(404, str(e))
+        except plan_views.PlanError as e:
+            error(409, str(e))
+
+    @app.get("/api/plan")
+    def plan_overview():
+        return plan_views.overview(conn())
+
+    @app.post("/api/plan/build")
+    def plan_build():
+        return {"job_id": _plan_call(plan_views.request_build, conn())}
+
+    @app.get("/api/plan/{pid}/browse")
+    def plan_browse(pid: int, path: str = "", offset: int = 0):
+        return _plan_call(plan_views.browse, conn(), pid, path, max(0, offset))
+
+    @app.get("/api/plan/{pid}/search")
+    def plan_search(pid: int, q: str = ""):
+        return _plan_call(plan_views.search, conn(), pid, q)
+
+    @app.get("/api/plan/{pid}/list/{kind}")
+    def plan_list(pid: int, kind: str, offset: int = 0):
+        return _plan_call(plan_views.special, conn(), pid, kind, max(0, offset))
+
+    @app.get("/api/plan/{pid}/changes/{kind}")
+    def plan_changes(pid: int, kind: str, offset: int = 0):
+        return _plan_call(plan_views.changes, conn(), pid, kind, max(0, offset))
+
+    @app.post("/api/plan/{pid}/approve")
+    def plan_approve(pid: int):
+        return _plan_call(plan_views.approve, conn(), pid)
+
+    @app.get("/api/plan/{pid}/plan.csv")
+    def plan_csv(pid: int):
+        _plan_call(plan_views._plan, conn(), pid)
+
+        def rows():
+            c = db.connect(cfg.db_path, readonly=True)
+            try:
+                yield from plan_views.export_csv(c, pid)
+            finally:
+                c.close()
+
+        return StreamingResponse(rows(),
+                                 media_type="text/csv; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="archivist-plan-{pid}.csv"'})
+
+    @app.get("/api/plan/{pid}/plan.html")
+    def plan_html(pid: int):
+        page = _plan_call(plan_views.export_html, conn(), pid)
+        return HTMLResponse(page, headers={"Content-Disposition": f'inline; filename="archivist-plan-{pid}.html"'})
 
     # ── review (Phase 4: decisions) ─────────────────────────────────────────────
     def _choice_error(e: Exception):
