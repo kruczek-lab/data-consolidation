@@ -17,7 +17,7 @@ from archivist.web.health import _cached
 NC = int(NOT_CONTENT)
 KIND_TEXT = {"folder": "Folder in several places", "atomic": "Library in several places",
              "near_photo": "Versions of the same photo", "near_video": "Versions of the same video",
-             "burst": "Burst", "edit": "Edited photo"}
+             "burst": "Burst", "edit": "Edited photo", "music": "Versions of the same song"}
 REVIEW_TEXT = {"savings": "Leaving out a copy would save space, but the rules aren't certain.",
                "conflict": "The rules disagree about which version is best.",
                "changed": "This changed since you decided: a copy was found or is gone. Please look again."}

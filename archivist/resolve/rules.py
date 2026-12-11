@@ -43,6 +43,12 @@ RULES: dict[str, dict] = {
     "resolution": {"label": "Larger picture", "help": "More pixels."},
     "camera_info": {"label": "Has camera details", "help": "Keeps the date, camera and settings."},
     "file_size": {"label": "Larger file", "help": "Usually less compression."},
+    "audio_quality": {"label": "Best sound",
+                      "help": "Genuine lossless (FLAC, Apple Lossless, WAV) first, then the highest bit rate. A file "
+                              "made from a lower-quality one counts as that lower quality: a FLAC made from an MP3 "
+                              "is no better than the MP3."},
+    "tags": {"label": "Most complete tags",
+             "help": "Title, artist, album, track number, year, genre and cover art."},
     "tiebreak": {"label": "Tie-break",
                  "help": "When everything else is equal: the drive registered first, then the path in "
                          "alphabetical order. Always last."},
@@ -64,6 +70,10 @@ CHAINS: dict[str, dict] = {
               "help": "Which version of a photo is the best. Another version is only left out when it's certainly "
                       "a worse copy of the best one; otherwise both are kept.",
               "rules": ["health", "resolution", "camera_info", "file_size"]},
+    "music": {"label": "Versions of the same song",
+              "help": "Which file of a song is the best. Another file is only left out when it's certainly the same "
+                      "recording in no better quality; remasters, live versions, edits and remixes are always kept.",
+              "rules": ["health", "audio_quality", "tags"]},
 }
 
 DROP_KINDS = {
@@ -72,7 +82,18 @@ DROP_KINDS = {
     "downscaled": {"label": "Smaller copies", "help": "The same picture at a lower resolution, like an email or web "
                                                       "export."},
     "damaged_copy": {"label": "Damaged copies", "help": "A damaged copy of a photo whose healthy copy is kept."},
+    "same_audio": {"label": "Songs with identical sound",
+                   "help": "The same song, with exactly the same sound, in another file: only the tags differ, or "
+                           "it's the same lossless sound in another format (FLAC, Apple Lossless, WAV). The copy "
+                           "with the fullest tags is kept."},
+    "transcode": {"label": "Songs in lower quality",
+                  "help": "The same recording in lower quality, like an MP3 next to the FLAC it was made from. Only "
+                          "when the sound, length and loudness match and the title, file name or album and track "
+                          "agree too. A lossless file is never left out this way without asking you."},
+    "damaged_audio": {"label": "Damaged songs",
+                      "help": "A damaged copy of a song whose healthy copy, in at least as good quality, is kept."},
 }
+MUSIC_DROP_KINDS = ("same_audio", "transcode", "damaged_audio")
 
 DEFAULT_RULES: dict = {
     "chains": {k: [{"key": r, "on": True} for r in v["rules"]] for k, v in CHAINS.items()},

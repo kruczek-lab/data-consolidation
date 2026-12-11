@@ -11,10 +11,10 @@ from archivist.util import human_bytes
 from archivist.web import health as health_views
 
 NC = int(NOT_CONTENT)
-PHOTO_KINDS = ("near_photo", "burst", "edit", "near_video")
+PHOTO_KINDS = ("near_photo", "burst", "edit", "near_video", "music")
 ROLE_WORDS = {"best": "Best", "copy": "Re-saved copy", "smaller": "Smaller copy", "lower_quality": "Lower quality",
               "damaged": "Damaged", "burst": "Burst shot", "original": "Original", "edited": "Edited",
-              "largest": "Largest copy"}
+              "largest": "Largest copy", "same_sound": "Same sound", "fake_lossless": "Lossless made from lossy"}
 LABEL_WORDS = {"identical": "Identical", "renamed": "Same files, renamed or rearranged", "near": "Nearly identical",
                "contained": "One copy has it all"}
 
@@ -52,6 +52,7 @@ def summary(conn) -> dict:
             "exact": {"groups": ex[0], "extra_copies": ex[1], "extra_bytes": ex[2]},
             "folders": groups.get("folder", {"groups": 0, "members": 0, "savings_bytes": 0, "high": 0}),
             "photos": {k: groups.get(k, {"groups": 0, "members": 0, "savings_bytes": 0, "high": 0}) for k in PHOTO_KINDS},
+            "music": groups.get("music", {"groups": 0, "members": 0, "savings_bytes": 0, "high": 0}),
             "libraries": {"items": libraries[0], "bytes": libraries[1],
                           "duplicated": groups.get("atomic", {}).get("groups", 0)},
         }
@@ -214,7 +215,8 @@ def _content_card(conn, cid: int, role: str | None) -> dict:
     c = db.fetch_one(conn,
         "SELECT c.id, c.blake3, c.size, c.health, c.checked_at, c.has_thumb, c.has_preview, c.family, "
         "coalesce(im.width, vm.width) AS w, coalesce(im.height, vm.height) AS h, im.orientation, im.jpeg_quality, "
-        "im.make, im.model, im.taken_at, im.has_exif, vm.duration_s FROM content c "
+        "im.make, im.model, im.taken_at, im.has_exif, coalesce(vm.duration_s, am.duration_s) AS duration_s, "
+        "c.has_clip FROM content c LEFT JOIN audio_meta am ON am.content_id=c.id "
         "LEFT JOIN image_meta im ON im.content_id=c.id LEFT JOIN video_meta vm ON vm.content_id=c.id WHERE c.id=?", (cid,))
     if not c:
         return {}
@@ -233,8 +235,23 @@ def _content_card(conn, cid: int, role: str | None) -> dict:
             "size": c["size"], "health": None if c["checked_at"] is None else c["health"], "width": w, "height": h,
             "jpeg_quality": c["jpeg_quality"], "camera": camera, "taken_at": c["taken_at"], "has_exif": bool(c["has_exif"]),
             "duration_s": c["duration_s"], "family": c["family"], "role": role, "role_text": ROLE_WORDS.get(role or "", role),
+            "clip": bool(c["has_clip"]), "audio": _audio_facts(conn, cid) if c["family"] == "audio" else None,
             "places": places, "copies": conn.execute("SELECT count(*) FROM file WHERE content_id=? AND (flags & ?)=0",
                                                     (cid, NC)).fetchone()[0]}
+
+
+def _audio_facts(conn, cid: int) -> dict | None:
+    """A song's sound quality and tags, as the music matching sees them."""
+    from archivist.analysis import music as AM
+    t = AM.load_tracks(conn, [cid], with_fp=False).get(cid)
+    if not t:
+        m = db.fetch_one(conn, "SELECT title, artist, album, track, date FROM audio_meta WHERE content_id=?", (cid,))
+        return {"quality": None, **(m or {})} if m else None
+    return {"quality": t.quality_words(), "lossless": t.lossless and not t.fake_lossless, "fake_lossless": t.fake_lossless,
+            "kbps": t.kbps or None, "level_db": round(t.level, 1) if t.level is not None else None,
+            "cutoff_hz": t.cutoff, "channels": t.channels, "title": t.tag("title") or None,
+            "artist": t.tag("artist") or None, "album": t.tag("album") or None, "track": t.tag("track") or None,
+            "date": t.tag("date") or None, "tags": t.tag_score(), "art": t.has_art}
 
 
 def photo_groups(conn, kind: str, offset: int, limit: int) -> dict:

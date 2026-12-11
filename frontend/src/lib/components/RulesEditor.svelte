@@ -94,7 +94,7 @@
               </span>
             </li>
           {/each}
-          {#if chain.key !== 'photo'}
+          {#if chain.key !== 'photo' && chain.key !== 'music'}
             <li class="fixed">
               <span class="small"><strong>Last: {desc.tiebreak.label}</strong><br /><span class="tiny muted">{desc.tiebreak.help}</span></span>
             </li>
@@ -109,8 +109,10 @@
         <span class="tiny muted order">{desc.auto_drop.filter((a) => draft.auto_drop[a.key]).map((a) => a.label).join(', ') || 'Nothing: everything becomes a suggestion'}</span>
       </summary>
       <p class="tiny muted">
-        Only when a version is certainly a worse copy of the best one: matched closely, with a matching name, folder or
-        camera time. Bursts and edits are never left out. Switch one off and those cases become suggestions instead.
+        Only when a version is certainly a worse copy of the best one. A photo must match closely, with a matching name,
+        folder or camera time; a song must have the same sound, length and loudness, with a matching title, file name or
+        album and track. Bursts, edits, remasters and live versions are never left out. Switch one off and those cases
+        become suggestions instead.
       </p>
       {#each desc.auto_drop as a (a.key)}
         <label class="check">

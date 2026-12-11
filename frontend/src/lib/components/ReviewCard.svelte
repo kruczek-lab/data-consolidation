@@ -18,6 +18,19 @@
 
   const isMedia = $derived(group.kind === 'near_photo' || group.kind === 'near_video' || group.kind === 'burst' || group.kind === 'edit');
   const isFolder = $derived(group.kind === 'folder');
+  const isSong = $derived(group.kind === 'music');
+  function tagLine(a) {
+    if (!a) return '';
+    const head = [a.artist, a.title].filter(Boolean).join(' – ');
+    const album = a.album ? `${a.album}${a.date ? ` (${String(a.date).slice(0, 4)})` : ''}` : '';
+    const track = a.track ? `track ${String(a.track).split('/')[0]}` : '';
+    return [head || 'No title or artist', album, track].filter(Boolean).join(' · ');
+  }
+  function songFacts(m) {
+    return [m.duration_s ? seconds(m.duration_s) : '', bytes(m.size), m.audio && !m.audio.art ? 'no cover art' : '',
+      m.audio?.channels === 1 ? 'mono' : '', m.copies > 1 ? plural(m.copies, 'identical copy', 'identical copies') : '']
+      .filter(Boolean).join(' · ');
+  }
 
   // What each switch starts at: the suggestion if there is one, else the decision.
   function initial(m) {
@@ -129,6 +142,32 @@
         </figure>
       {/each}
     </div>
+  {:else if isSong}
+    <ul class="places">
+      {#each group.members as m (m.ref)}
+        {@const p = pick[m.ref] || initial(m)}
+        <li class:dropped={p === 'drop'}>
+          <div class="row between" style="align-items:flex-start">
+            <span class="wrap" style="flex:1 1 220px">
+              <span class="num-inline">{m.number}</span>
+              <strong>{m.audio?.quality || bytes(m.size)}</strong>
+              {#if m.health === 'corrupt' || m.health === 'suspect'} <GradeBadge grade={m.health} />{/if}
+            </span>
+            {@render sw(m, p)}
+          </div>
+          <span class="small wrap">{tagLine(m.audio)}</span>
+          <span class="tiny muted num">{songFacts(m)}</span>
+          {#if m.clip}
+            <audio controls preload="none" src={previewUrl(m.hex, 'clip')}>Your browser can't play this clip.</audio>
+          {/if}
+          {#if m.archived}
+            <a class="tiny wrap" href="/browse?volume={m.archived.volume_id}&dir={m.archived.dir_id}"><strong>{m.archived.label}</strong> · {m.archived.path}</a>
+          {/if}
+          {#if m.reason}<span class="tiny reason">{m.reason}</span>{/if}
+        </li>
+      {/each}
+    </ul>
+    {#if group.members.some((m) => m.clip)}<p class="tiny muted">Each clip is 30 seconds of that file, saved as a small MP3 while checking: enough to tell whether two files are the same recording, not to judge their sound quality.</p>{/if}
   {:else}
     <ul class="places">
       {#each group.members as m (m.ref)}
@@ -326,6 +365,12 @@
   }
   .places li.dropped {
     border-left-color: var(--warn-border);
+  }
+  .places audio {
+    width: 100%;
+    max-width: 420px;
+    height: 36px;
+    margin-top: 4px;
   }
   .places li.dropped > .row > .wrap {
     color: var(--muted);

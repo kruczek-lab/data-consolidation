@@ -25,9 +25,12 @@ Review is optional and fast (keys on a computer, swipes on a phone), every choic
 undone, spot-checks show how often each rule is right, and the rules can be reordered
 in Settings with a preview of what would change. Nothing is copied yet.
 
-**Phase 5 (music) is under way.** Scans already fingerprint every song and copy
-playlists and old iTunes/Winamp library files into the catalog, so the music cleanup
-won't need the drives again.
+**Phase 5 (music) is under way.** Scans fingerprint every song and copy playlists and
+old iTunes/Winamp library files into the catalog, so the music cleanup won't need the
+drives again. The same recording is recognised by its sound across MP3, AAC, FLAC and
+WAV, whatever it's called or tagged; the best copy is kept, worse copies are left out
+only when that's certain, and remasters and live versions are always kept. Still to
+come: filing music by artist and album, and rebuilding playlists.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)

@@ -62,6 +62,29 @@ def distance(a: np.ndarray, b: np.ndarray, max_shift_s: float = 12.0, min_overla
     return best[0], best[1] / ITEMS_PER_SECOND, best[2] / ITEMS_PER_SECOND
 
 
+
+def windowed(a: np.ndarray, b: np.ndarray, shift: int, window_s: float = 5.0, search_s: float = 2.0) -> np.ndarray:
+    """The bit error rate of each ``window_s`` stretch of ``a`` against ``b``, each at its own
+    best alignment within ``search_s`` of ``shift`` (items; a[i] lines up with b[i - shift]).
+
+    A damaged file, or a rip with a skip, loses or repeats a moment and everything after it
+    moves: one alignment can't fit the whole song, but each stretch still finds its match."""
+    w = max(8, int(round(window_s * ITEMS_PER_SECOND)))
+    search = int(round(search_s * ITEMS_PER_SECOND))
+    out = []
+    for start in range(0, len(a) - w + 1, w):
+        x = a[start:start + w]
+        best = 1.0
+        for d in range(-search, search + 1):
+            j = start - shift + d
+            if j < 0 or j + w > len(b):
+                continue
+            ber = _bit_errors(x, b[j:j + w]) / (32.0 * w)
+            if ber < best:
+                best = ber
+        out.append(best)
+    return np.array(out)
+
 # ── frequency profile ──────────────────────────────────────────────────────────
 def profile(power: np.ndarray, sample_rate: int, block: int) -> bytes:
     """Average power in steps of BAND_HZ, in dB, one signed byte each."""

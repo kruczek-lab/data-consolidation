@@ -21,6 +21,7 @@
   const TABS = [
     ['folders', 'Folders'],
     ['photos', 'Similar photos'],
+    ['songs', 'Songs'],
     ['exact', 'Exact copies'],
     ['libraries', 'Libraries'],
   ];
@@ -47,6 +48,7 @@
       if (tab === 'exact') url = `/api/duplicates/exact?offset=${offset}&limit=60`;
       else if (tab === 'folders') url = `/api/duplicates/folders?offset=${offset}&limit=40`;
       else if (tab === 'photos') url = `/api/duplicates/photos?kind=${photoKind}&offset=${offset}&limit=30`;
+      else if (tab === 'songs') url = `/api/duplicates/photos?kind=music&offset=${offset}&limit=40`;
       else url = '/api/duplicates/libraries';
       const r = await api.get(url);
       list = r;
@@ -96,6 +98,7 @@
       ? {
           folders: [count(sum.folders.groups), sum.folders.groups === 1 ? 'folder in several places' : 'folders in several places'],
           photos: [count(sum.photos.near_photo.groups), sum.photos.near_photo.groups === 1 ? 'photo in several versions' : 'photos in several versions'],
+          songs: [count(sum.music?.groups ?? 0), (sum.music?.groups ?? 0) === 1 ? 'song in several files' : 'songs in several files'],
           exact: [bytes(sum.exact.extra_bytes), `in ${plural(sum.exact.extra_copies, 'extra copy', 'extra copies')}`],
           libraries: [count(sum.libraries.items), sum.libraries.items === 1 ? 'library kept whole' : 'libraries kept whole'],
         }
@@ -164,6 +167,7 @@
     {#if !items.length && !loading}
       <p class="card muted">
         {tab === 'folders' ? 'No folders found in more than one place.' : tab === 'photos' ? 'Nothing found here.' :
+          tab === 'songs' ? 'No song found in more than one file yet. Songs are matched by how they sound, so this needs drives scanned with health checks on.' :
           tab === 'exact' ? 'No exact copies found.' : 'No photo libraries, apps or repositories found.'}
         {#if st && !st.ever}They're looked for once a drive has been scanned.{/if}
       </p>
@@ -219,6 +223,34 @@
             <span class="tiny muted wrap">{g.members[0]?.places?.[0]?.label} · {g.members[0]?.places?.[0]?.path}</span>
             {#if g.decision}<span class="small decision">{g.status === 'review' ? 'Waiting for you: ' : ''}{g.decision}</span>{/if}
           </button>
+        {/each}
+      </div>
+    {:else if tab === 'songs'}
+      <p class="small muted">
+        The same recording in several files: identical sound with other tags, another format, or lower quality. Matched
+        by how they sound, so names and tags don't need to agree. Remasters, live versions and remixes are different
+        recordings and aren't listed.
+      </p>
+      <div class="stack">
+        {#each items as g (g.id)}
+          <article class="card stack" style="gap:8px">
+            <span class="small"><strong>{g.explanation}</strong></span>
+            <ul class="members">
+              {#each g.members as m}
+                <li>
+                  <span class="wrap">
+                    <span class="tiny role">{m.role_text}</span>
+                    {m.audio?.quality || bytes(m.size)}
+                    {#if m.decision === 'drop'}<span class="out tiny"> · left out</span>{:else if m.suggested === 'drop'}<span class="sugg tiny"> · suggested out</span>{/if}
+                    {#if m.health === 'corrupt' || m.health === 'suspect'}<GradeBadge grade={m.health} />{/if}
+                  </span>
+                  <span class="tiny muted wrap">{m.places?.[0]?.label} · {m.places?.[0]?.path}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if g.decision}<span class="small decision">{g.status === 'review' ? 'Waiting for you: ' : ''}{g.decision}</span>{/if}
+            <div class="row"><a class="btn small" href="/review?group={g.id}">{g.status === 'review' ? 'Decide' : 'See or change the decision'}</a></div>
+          </article>
         {/each}
       </div>
     {:else if tab === 'exact'}

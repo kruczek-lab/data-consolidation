@@ -123,9 +123,12 @@
               <h2 id="dup-h">Duplicates</h2>
               <a class="small" href="/duplicates">Open</a>
             </div>
-            <div class="hrow">
+            <div class="hrow" class:four={dp.music?.groups > 0}>
               <a href="/duplicates" class="hcell"><span class="num big-ish">{count(dp.folders.groups)}</span><span class="tiny muted">{dp.folders.groups === 1 ? 'folder' : 'folders'} in several places</span></a>
               <a href="/duplicates?tab=photos" class="hcell"><span class="num big-ish">{count(dp.photos.near_photo.groups)}</span><span class="tiny muted">{dp.photos.near_photo.groups === 1 ? 'photo' : 'photos'} in several versions</span></a>
+              {#if dp.music?.groups}
+                <a href="/duplicates?tab=songs" class="hcell"><span class="num big-ish">{count(dp.music.groups)}</span><span class="tiny muted">{dp.music.groups === 1 ? 'song' : 'songs'} in several files</span></a>
+              {/if}
               <a href="/duplicates?tab=exact" class="hcell"><span class="num big-ish bytes-cell">{bytes(dp.exact.extra_bytes)}</span><span class="tiny muted">in exact copies</span></a>
             </div>
             {#if dp.status.running}
@@ -223,6 +226,14 @@
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
+  }
+  .hrow.four {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  @media (max-width: 520px) {
+    .hrow.four {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
   .hcell {
     display: flex;

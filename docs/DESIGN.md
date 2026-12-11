@@ -717,6 +717,41 @@ sheets, iTunes `.itl`/XML and Winamp's `playlists.xml` are copied, compressed, i
 scanned again re-reads just its music; uncaptured playlists on it are read in the
 same job. The 30-second preview clip stays MP3.
 
+**As built in Phase 5, part 2 (the same recording).** `analysis/music.py` runs as the
+analyze job's *Matching songs* step and `resolve/music.py` decides, in the resolver's
+versions step. Steps 3 and 4 of the plan, with these details:
+
+- *Candidates* come from identical audio checksums and from an index of each song's
+  first two minutes of fingerprint values: encodings of one recording share many exact
+  32-bit values at one time offset, unrelated songs almost never do. The index is a
+  sorted array, built in partitions of 6 million values to bound memory; a value shared
+  by more than 48 songs (silence) is ignored, and a pair needs 4 shared values at the
+  same offset. On 20,000 synthetic fingerprints (a quarter of them noisy, shifted copies) it took
+  9 s and found every copy, with nothing spurious.
+- *Comparison* is the bit error rate over the whole song at the best alignment. Same
+  recording: at most 0.15 (encodings of one master measure about 0.002, different songs
+  0.35–0.45).
+  When one alignment can't fit (a damaged file or a rip that skips moves everything
+  after the damage), each 5-second stretch is aligned on its own; 80% of stretches must
+  match, and such a match is never "certain".
+- *Kinds* (`relation.kind`): `same_audio` (identical checksum), `transcode`,
+  `damaged_audio` and `remaster` (fingerprints match, loudness differs by 1.5 dB or
+  more; shown, never grouped). A length difference over 2.5 s, or different version
+  words in title or file name (live, remix, remaster, edit, acoustic, demo, mono, …),
+  means another version: no relation at all.
+- *Quality* is what the sound really is: genuine lossless (by bit depth and rate), then
+  bit rate capped by what the cut-off says the source was (a 320 made from a 128 counts
+  as 128, just below a genuine 128). A lossless file with a cut-off below 20.5 kHz is
+  fake lossless.
+- *Certain* (left out without asking, if its kind is allowed in Settings): bit error
+  rate at most 0.06, lengths within 1 s, loudness within 1 dB, the same channels, and
+  the same title, file name (not "Track 05") or album and track number. Identical sound
+  is certain when the lesser copy's tags are a subset of the kept one's.
+- *Safety rules* on top of the photo ones (tested on random cases): a lossless file is
+  never left out by the rules for a lossy one; a song inside an atomic item is never
+  left out; a damaged copy is only left out for a healthy one that sounds at least as
+  good, and otherwise the group is a conflict for review.
+
 ### 4.7 Plan, layout and pre-flight
 
 Archive layout (each part is configurable; defaults shown):

@@ -384,7 +384,8 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
         "SELECT count(DISTINCT c.id) FROM content c JOIN relation r ON r.kind='damaged_copy' AND (r.a=c.id OR r.b=c.id) "
         "WHERE c.health='corrupt' AND c.checked_at IS NOT NULL").fetchone()[0] if conn is not None and damaged else 0
     dup = dup_views.summary(conn) if conn is not None else None
-    found = dup and (dup["folders"]["groups"] or dup["photos"]["near_photo"]["groups"] or dup["exact"]["groups"])
+    found = dup and (dup["folders"]["groups"] or dup["photos"]["near_photo"]["groups"] or dup["exact"]["groups"]
+                     or dup["music"]["groups"])
     text = ""
     if damaged:
         text = f"{damaged:,} damaged file{'s were' if damaged != 1 else ' was'} found"

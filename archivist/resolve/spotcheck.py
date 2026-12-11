@@ -25,7 +25,7 @@ CHECKS: dict[str, dict] = {
     "library": {"label": "Libraries", "help": "Which of several identical libraries is kept.",
                 "sql": "SELECT id FROM dgroup WHERE kind='atomic' AND status='auto'", "args": (), "target": "group"},
     **{f"drop:{k}": {"label": f"{v['label']} left out", "help": v["help"],
-                     "sql": "SELECT id FROM dgroup WHERE kind IN ('near_photo','near_video') AND status='auto' "
+                     "sql": "SELECT id FROM dgroup WHERE kind IN ('near_photo','near_video','music') AND status='auto' "
                             "AND decided_by=?", "args": (k,), "target": "group"}
        for k, v in R.DROP_KINDS.items()},
     "quarantine": {"label": "Damaged files sent to quarantine",

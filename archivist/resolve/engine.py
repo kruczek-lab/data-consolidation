@@ -6,10 +6,11 @@ It works in this order, because later steps lean on earlier ones:
    are added to it, so nothing is lost; the choice only decides the folder's name and
    place.
 2. **Libraries** and other items kept whole: identical copies are kept once.
-3. **Versions of the same photo or video.** The best version is always kept. Another is
-   left out only when it's *certainly* a worse copy of the best one (a high-confidence
-   finding of a kind you allow); otherwise both are kept, and if leaving one out would
-   save enough space, you're offered the suggestion. Bursts and edits are always kept.
+3. **Versions of the same photo, video or song.** The best version is always kept.
+   Another is left out only when it's *certainly* a worse copy of the best one (a
+   high-confidence finding of a kind you allow); otherwise both are kept, and if leaving
+   one out would save enough space, you're offered the suggestion. Bursts, edits,
+   remasters and live versions are always kept (see ``resolve/music.py`` for songs).
 4. **Identical files**: which copy gives the archived file its path, name and date.
    The bytes are the same, so this never needs you.
 5. **Damaged files with no good copy** go to quarantine; suspect ones are archived and
@@ -34,11 +35,13 @@ from archivist.util import human_bytes, now_iso
 
 NC = int(NOT_CONTENT)
 SAME_PICTURE = ("resave", "downscaled", "damaged_copy")
-VERSION_KINDS = ("near_photo", "near_video")
+VERSION_KINDS = ("near_photo", "near_video", "music")
 KEPT = ("keep", "keep_flagged", "quarantine")
 HEALTH_RANK = {"healthy": 3, "unchecked": 2, "suspect": 1, "corrupt": 0}
 KIND_WORDS = {"downscaled": "a smaller copy", "resave": "a re-saved copy", "damaged_copy": "a damaged copy",
-              "reencode": "a smaller re-encoded copy"}
+              "reencode": "a smaller re-encoded copy", "same_audio": "the same song with identical sound",
+              "transcode": "the same song in lower quality", "damaged_audio": "a damaged copy of a song",
+              "remaster": "another mastering of the song"}
 CORROBORATING = ("the same name", "the same folder name", "the same camera time", "the lesser copy")
 
 
@@ -708,13 +711,7 @@ class Resolver:
             dec = decide_versions(g["kind"], pics, edges, self.rules, never_drop=never, choice=choice,
                                   partial=partial, gid=g["id"], key=g["key"])
             self.groups[g["id"]] = dec
-            best = min(dec.members.values(), key=lambda m: m.rank).ref[1]
-            for m in dec.members.values():
-                if m.decision == "drop":
-                    kept_best = best if dec.members[("content", best)].decision in KEPT else \
-                        next(x.ref[1] for x in dec.members.values() if x.decision in KEPT)
-                    self.outcomes[m.ref[1]] = ("drop", g["id"], kept_best,
-                                               "user" if m.reason_code == "user" else m.reason_code, m.reason)
+            self._drop_outcomes(dec, g["id"])
 
     def _pics(self, ids: set[int]) -> dict[int, Pic]:
         out = {}
@@ -729,14 +726,64 @@ class Resolver:
                 if r["width"] and (r["orientation"] or 1) in (5, 6, 7, 8):
                     w, h = h, w
                 out[r["id"]] = Pic(r["id"], r["health"], w or 0, h or 0, bool(r["has_exif"]), r["size"] or 0)
+        for cid, place in self._places(ids).items():
+            if cid in out:
+                out[cid].place = place
+        return out
+
+    def _places(self, ids) -> dict[int, tuple]:
+        """Each content's best copy, as (drive tier, path score): settles otherwise equal versions."""
+        out: dict[int, tuple] = {}
+        id_list = list(ids)
+        for i in range(0, len(id_list), 900):
+            chunk = id_list[i:i + 900]
             for cid, vol, path, name in self.conn.execute(
                     f"SELECT f.content_id, f.volume_id, d.path, f.name FROM file f JOIN dir d ON d.id=f.dir_id "
                     f"WHERE f.content_id IN ({','.join('?' * len(chunk))}) AND (f.flags & ?)=0", (*chunk, NC)):
-                if cid in out:
-                    place = (self.tiers.get(vol, {}).get("tier", 3), R.path_score(path)[0] + R.name_score(name)[0])
-                    if out[cid].place == (3, 0) or place > out[cid].place:
-                        out[cid].place = place
+                place = (self.tiers.get(vol, {}).get("tier", 3), R.path_score(path)[0] + R.name_score(name)[0])
+                if cid not in out or place > out[cid]:
+                    out[cid] = place
         return out
+
+    # ── 3b. versions of the same song ──────────────────────────────────────────
+    def music(self) -> None:
+        from archivist.analysis import music as AM
+        from archivist.resolve.music import decide_music
+        where = "AND g.id=?" if self.only else ""
+        args = (self.only,) if self.only else ()
+        groups = db.fetch_all(self.conn, f"SELECT g.id, g.key, g.details FROM dgroup g WHERE g.kind='music' {where}",
+                              args)
+        if not groups:
+            return
+        members = defaultdict(list)
+        for gid, cid in self.conn.execute(f"SELECT m.group_id, m.ref_id FROM dgroup_member m JOIN dgroup g "
+                                          f"ON g.id=m.group_id WHERE g.kind='music' {where}", args):
+            members[gid].append(cid)
+        ids = sorted({c for v in members.values() for c in v})
+        tracks = AM.load_tracks(self.conn, ids, with_fp=False)
+        for cid, place in self._places(ids).items():
+            if cid in tracks:
+                tracks[cid].place = place
+        for g in groups:
+            ts = [tracks.get(c) or AM.Track(c) for c in members[g["id"]]]
+            if len(ts) < 2:
+                continue
+            edges = [Edge(r["a"], r["b"], r["kind"], r["better"], r["confidence"], r.get("signals") or [])
+                     for r in json.loads(g["details"] or "{}").get("relations", [])]
+            refs = [("content", t.id) for t in ts]
+            choice, partial = self.choice_for("music", g["key"], refs)
+            dec = decide_music(ts, edges, self.rules, choice=choice, partial=partial, gid=g["id"], key=g["key"])
+            self.groups[g["id"]] = dec
+            self._drop_outcomes(dec, g["id"])
+
+    def _drop_outcomes(self, dec: Decision, gid: int) -> None:
+        best = min(dec.members.values(), key=lambda m: m.rank).ref[1]
+        for m in dec.members.values():
+            if m.decision == "drop":
+                kept_best = best if dec.members[("content", best)].decision in KEPT else \
+                    next(x.ref[1] for x in dec.members.values() if x.decision in KEPT)
+                self.outcomes[m.ref[1]] = ("drop", gid, kept_best, "user" if m.reason_code == "user" else m.reason_code,
+                                           m.reason)
 
     # ── 4. identical files ─────────────────────────────────────────────────────
     def exact(self, content_ids: list[int] | None = None, *, explain: bool = False) -> dict | None:
@@ -838,6 +885,8 @@ class Resolver:
                 self.folders()
             elif kind[0] == "atomic":
                 self.libraries()
+            elif kind[0] == "music":
+                self.music()
             else:
                 self.versions()
             return self
@@ -847,6 +896,7 @@ class Resolver:
             check()
         self.libraries()
         self.versions()
+        self.music()
         if check:
             check()
         self.exact()

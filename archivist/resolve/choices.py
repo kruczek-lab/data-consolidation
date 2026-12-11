@@ -19,7 +19,9 @@ from archivist.resolve import engine
 from archivist.util import human_bytes, now_iso
 
 NC = int(NOT_CONTENT)
-REF_TYPES = {"folder": "dir", "atomic": "atomic", "near_photo": "content", "near_video": "content"}
+REF_TYPES = {"folder": "dir", "atomic": "atomic", "near_photo": "content", "near_video": "content",
+             "music": "content"}
+SIMILAR_KINDS = ("near_photo", "near_video", "music")
 
 
 class ChoiceError(ValueError):
@@ -33,6 +35,12 @@ def group_title(conn: sqlite3.Connection, g: dict) -> str:
         row = conn.execute("SELECT a.name FROM dgroup_member m JOIN atomic_item a ON a.id=m.ref_id WHERE m.group_id=? "
                            "LIMIT 1", (g["id"],)).fetchone()
         return row[0] if row else "Library"
+    if g["kind"] == "music":
+        row = conn.execute("SELECT am.title, am.artist FROM dgroup_member m JOIN audio_meta am ON am.content_id=m.ref_id "
+                           "WHERE m.group_id=? AND am.title IS NOT NULL AND am.title <> '' ORDER BY m.rank LIMIT 1",
+                           (g["id"],)).fetchone()
+        if row:
+            return f"{row[1]} – {row[0]}" if row[1] else row[0]
     row = conn.execute("SELECT f.name FROM dgroup_member m JOIN file f ON f.content_id=m.ref_id WHERE m.group_id=? "
                        "AND (f.flags & ?)=0 ORDER BY m.rank, f.id LIMIT 1", (g["id"], NC)).fetchone()
     return row[0] if row else "Photo"
@@ -182,7 +190,7 @@ def similar(conn: sqlite3.Connection, gid: int, action: str) -> dict:
     """Groups like this one, for "apply to all similar": the same kind of suggestion, and
     (narrower) with the lesser copy in a folder of the same name."""
     g = db.fetch_one(conn, "SELECT * FROM dgroup WHERE id=?", (gid,))
-    if not g or g["kind"] not in ("near_photo", "near_video") or action not in ("accept", "keep_all"):
+    if not g or g["kind"] not in SIMILAR_KINDS or action not in ("accept", "keep_all"):
         return {"patterns": []}
     mine = _pending(conn, gid)
     if not mine:

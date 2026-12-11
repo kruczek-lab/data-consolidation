@@ -252,13 +252,16 @@
     else if (k === 's') skip();
     else if (k === 'arrowright') go(1);
     else if (k === 'arrowleft') go(-1);
-    else if (k === 'a' && isMedia(g)) openSimilar();
+    else if (k === 'a' && canSimilar(g)) openSimilar();
     else if (k === 'c' && isMedia(g)) compareAt = 0;
     else return;
     e.preventDefault();
   }
   function isMedia(x) {
     return x && (x.kind === 'near_photo' || x.kind === 'near_video');
+  }
+  function canSimilar(x) {
+    return isMedia(x) || x?.kind === 'music';
   }
 
   // Swipes on a phone: right accepts, left keeps everything.
@@ -390,7 +393,7 @@
           {#key g.id}
             <ReviewCard bind:this={card} group={g} {busy} keys={!narrow} onchoose={decide}
               oncompare={isMedia(g) ? (i) => (compareAt = i) : null}
-              onsimilar={isMedia(g) ? () => openSimilar() : null} onskip={skip} />
+              onsimilar={canSimilar(g) ? () => openSimilar() : null} onskip={skip} />
           {/key}
         </div>
         <p class="tiny muted">

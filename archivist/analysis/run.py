@@ -11,13 +11,13 @@ from __future__ import annotations
 import time
 
 from archivist import db
-from archivist.analysis import folders, photos, structure
+from archivist.analysis import folders, music, photos, structure
 from archivist.resolve import engine
 from archivist.integrity.cache import PreviewCache
 from archivist.jobs.context import JobContext
 
 STEPS = ["Looking at folder structure", "Summarising folders", "Finding duplicate folders",
-         "Fingerprinting pictures", "Comparing similar pictures", "Deciding what to keep"]
+         "Fingerprinting pictures", "Comparing similar pictures", "Matching songs", "Deciding what to keep"]
 
 
 def catalog_rev(conn) -> str:
@@ -73,11 +73,16 @@ def run_analyze(ctx: JobContext) -> str:
     with db.tx(conn):
         rel = photos.find_relations(conn, cache, check=lambda n, of: step(4, n, of))
         groups = photos.build_groups(conn)
+
+    step(5)
+    with db.tx(conn):
+        music.find_relations(conn, check=lambda n, of: step(5, n, of))
+        totals["songs"] = music.build_groups(conn)
         conn.execute("INSERT INTO meta (key, value) VALUES ('analyzed_rev', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rev,))
 
-    step(5)
-    decided = engine.resolve_all(conn, check=lambda: step(5))
+    step(6)
+    decided = engine.resolve_all(conn, check=lambda: step(6))
     ctx.report(force=True, phase="Done", seconds=round(time.monotonic() - t0, 1))
 
     parts = []
@@ -89,9 +94,11 @@ def run_analyze(ctx: JobContext) -> str:
         parts.append(f"{groups['burst']:,} burst{'s' if groups['burst'] != 1 else ''}")
     if groups.get("edit"):
         parts.append(f"{groups['edit']:,} edited photo{'s' if groups['edit'] != 1 else ''}")
+    if totals["songs"]:
+        parts.append(f"{totals['songs']:,} song{'s' if totals['songs'] != 1 else ''} in several files")
     if totals["library_groups"]:
         parts.append(f"{totals['library_groups']:,} duplicated librar{'ies' if totals['library_groups'] != 1 else 'y'}")
-    found = ("Found " + ", ".join(parts) + ".") if parts else "No duplicate folders or similar photos found yet."
+    found = ("Found " + ", ".join(parts) + ".") if parts else "No duplicate folders, similar photos or songs found yet."
     return f"{found} {engine.summary_line(decided)}"
 
 

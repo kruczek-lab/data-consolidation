@@ -438,6 +438,32 @@ re-read, and there's no hurry: do it whenever the drive is next connected.
 `archivist doctor` (and the top of Settings) reports if ffmpeg can't make fingerprints.
 Ubuntu's ffmpeg can.
 
+### The same song in several files
+
+The second part is in too: after each scan, *Looking for duplicates* has a step
+**Matching songs**. It needs no drive, only what the scan measured.
+
+- **Identical sound** (only the tags differ, or the same lossless sound as FLAC, Apple
+  Lossless and WAV): one file is kept, the one with the fullest tags.
+- **The same recording in lower quality** (an MP3 next to its FLAC, a 128 kbit/s copy
+  of a 320): the better one is kept. A lower-quality copy is only left out without
+  asking when the sound, length and loudness match *and* its title, file name or album
+  and track agree. Otherwise it's a suggestion on Review.
+- **A "FLAC" made from an MP3** counts as the MP3 it came from. It's never left out
+  without asking: you're offered it, with the space it would save.
+- **Damaged copies**: a damaged song is left out when a healthy copy sounds at least as
+  good. If the damaged one sounds better (a damaged FLAC, a healthy MP3), both are kept,
+  the damaged one goes to quarantine, and you're asked.
+- **Always kept, never grouped**: remasters (louder or quieter than the original), live
+  versions, edits, remixes and anything else whose title says it's another version, or
+  whose length differs by more than a couple of seconds.
+- Songs inside something kept whole (an app, a project, a library) are never left out.
+
+You'll find them on **Duplicates → Songs** and, when there's something to decide, on
+**Review**, with the 30-second clips to listen to. The order of preference (undamaged,
+best sound, fullest tags) and which kinds are left out without asking are in
+**Settings → Deciding what to keep**.
+
 ## 16. Running the tests on the box
 
 ```sh
