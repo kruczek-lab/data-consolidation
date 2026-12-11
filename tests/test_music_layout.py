@@ -287,6 +287,21 @@ def test_tags_from_an_old_itunes_library_and_from_itunes_folders(cat):
     assert tuple(row) == (wav, 40, 100)
 
 
+def test_a_layout_saved_by_older_rules_is_worked_out_again(cat, monkeypatch):
+    conn = cat.conn
+    layout.ensure(conn)
+    first = conn.execute("SELECT value FROM meta WHERE key='music_layout'").fetchone()[0]
+    calls = []
+    real = layout.build
+    monkeypatch.setattr(layout, "build", lambda c: calls.append(1) or real(c))
+    layout.ensure(conn)
+    assert calls == []
+    monkeypatch.setattr(layout, "RULES", layout.RULES + 1)
+    layout.ensure(conn)
+    assert calls == [1]
+    assert conn.execute("SELECT value FROM meta WHERE key='music_layout'").fetchone()[0] != first
+
+
 def test_playlist_entries_are_shown_as_plain_paths():
     assert output.readable("file:///Users/ann/Music/Nora%20Quill/03%20Tin%20Roof.flac") == \
         "/Users/ann/Music/Nora Quill/03 Tin Roof.flac"

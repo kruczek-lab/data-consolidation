@@ -711,10 +711,15 @@ def _playlist_names(conn) -> dict:
 
 
 # ── keeping it current ─────────────────────────────────────────────────────────
+# Raise this when the naming rules change, so a layout saved by older code is worked out again.
+RULES = 2
+
+
 def state_key(conn) -> str:
-    """Changes whenever something the layout depends on does."""
+    """Changes whenever something the layout depends on does, including these rules."""
     meta = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('decisions_rev', 'analyzed_rev')").fetchall())
-    return f"{meta.get('decisions_rev', '')}|{meta.get('analyzed_rev', '')}|" + json.dumps(templates(conn), sort_keys=True)
+    return (f"r{RULES}|{meta.get('decisions_rev', '')}|{meta.get('analyzed_rev', '')}|"
+            + json.dumps(templates(conn), sort_keys=True))
 
 
 def ensure(conn, *, force: bool = False) -> dict:
