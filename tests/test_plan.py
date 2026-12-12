@@ -344,7 +344,9 @@ def test_the_plan_says_how_many_archive_disks_it_needs(planned, tmp_path):
     settings.put(conn, "dest_margin_gb", 0)
     settings.put(conn, "archive_disk_gb", 1)       # disks still to add: 1 GB (else: like the last one registered)
     half = summary["new_bytes"] // 2
-    total = half + pack.own_files(summary["files"])
+    total = half                                    # a disk with room for exactly half, once its own files are kept
+    while pack.usable(conn, total, summary["files"]) < half:
+        total += half - pack.usable(conn, total, summary["files"])
     conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
                  "VALUES ('Archive 1', 'destination', 'ntfs', 1, ?, ?, ?, ?)", (total, total, total, now_iso()))
     pid = build.build_plan(conn)

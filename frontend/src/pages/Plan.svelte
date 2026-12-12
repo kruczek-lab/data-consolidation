@@ -571,8 +571,8 @@
 
       {#if c.waiting_for_destination && c.disk && !c.disk.registered}
         <p class="note warn small">
-          {#if c.disk.no > 1}Archive disk {c.disk.no - 1} is full, so copying goes on onto archive disk {c.disk.no}.{/if}
-          Plug in a blank disk and choose <strong>Use for the archive</strong> on the <a href="/drives">Drives</a> page.
+          {#if c.disk.no > 1}Archive disk {c.disk.no - 1} is done. The rest goes on archive disk {c.disk.no}:{/if}
+          plug in a blank disk and choose <strong>Use for the archive</strong> on the <a href="/drives">Drives</a> page.
           Copying goes on by itself once it's ready.
         </p>
       {:else if c.waiting_for_destination}
@@ -691,7 +691,7 @@
           <div class="row between">
             <span class="wrap">
               <strong>Disk {d.no}</strong>
-              {#if d.label}<span class="small"> “{d.label}”</span>{:else}<span class="small muted"> a blank disk, not registered yet</span>{/if}
+              {#if d.label}<span class="small"> “{d.label}”</span>{:else}<span class="small muted"> · any blank disk</span>{/if}
             </span>
             {#if !d.registered}<span class="badge neutral">Not registered</span>
             {:else if d.connected}<span class="badge good">Connected</span>

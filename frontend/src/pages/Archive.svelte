@@ -345,9 +345,10 @@
           <p class="label">Second copy</p>
           <h2>{o.unplaced.length === 1 ? `${o.unplaced[0].label} has no second copy yet` : `${o.unplaced.length} archive disks have no second copy yet`}</h2>
           <p class="small">
-            No second-copy disk has room for {o.unplaced.length === 1 ? 'it' : 'them'}. Add a blank disk of at least
-            {bytes(Math.max(...o.unplaced.map((u) => u.need)))} on the <a href="/drives">Drives</a> page
-            (<strong>Use for the second copy</strong>). Until then, keep your old drives.
+            No second-copy disk has room for {o.unplaced.length === 1 ? 'it' : 'them'}. Add a blank disk at least as big
+            as {o.unplaced.length === 1 ? 'it' : 'one of them'} ({bytes(Math.max(...o.unplaced.map((u) => u.size || u.need)))})
+            on the <a href="/drives">Drives</a> page (<strong>Use for the second copy</strong>); a disk twice that size
+            holds two. Until then, keep your old drives.
           </p>
         </section>
       {/if}

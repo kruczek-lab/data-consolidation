@@ -6,6 +6,8 @@ build/
 dist/
 dev-data/
 dev-data-music/
+dev-data-drives/
+dev-data-music-drives/
 frontend/node_modules/
 frontend/.svelte-kit/
 .pytest_cache/

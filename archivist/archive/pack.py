@@ -38,10 +38,12 @@ def alloc(size: int) -> int:
     return -(-max(size or 0, 0) // CLUSTER) * CLUSTER + ENTRY
 
 
-def own_files(n_files: int) -> int:
+def own_files(n_files: int, total: int | None = None) -> int:
     """Room kept on each disk for the archive's own files: the README, report, manifest and
-    the list of every file (catalog backups come out of the safety margin)."""
-    return 64 * 2 ** 20 + 400 * max(n_files, 0)
+    the list of every file (catalog backups come out of the safety margin). A small disk
+    keeps less: its manifest is small too."""
+    fixed = 64 * 2 ** 20 if total is None else min(64 * 2 ** 20, total // 50)
+    return fixed + 400 * max(n_files, 0)
 
 
 def margin(conn, total: int) -> int:
@@ -60,7 +62,7 @@ def new_disk_bytes(conn) -> int:
 
 
 def usable(conn, total: int, n_files: int) -> int:
-    return max(0, total - margin(conn, total) - own_files(n_files))
+    return max(0, total - margin(conn, total) - own_files(n_files, total))
 
 
 @dataclass
@@ -80,7 +82,7 @@ def spaces(conn, n_files: int) -> dict[int, Space]:
                                 "WHERE role='destination' AND set_no IS NOT NULL ORDER BY set_no"):
         total = r["fs_bytes"] or r["size_bytes"] or 0
         free = r["free_bytes"] if r["free_bytes"] is not None else total
-        keep = margin(conn, total) + own_files(n_files)
+        keep = margin(conn, total) + own_files(n_files, total)
         out[r["set_no"]] = Space(r["set_no"], max(0, free - keep), max(0, total - keep), r["id"], r["label"], total)
     return out
 

@@ -143,7 +143,8 @@ def overview(conn) -> dict:
             "has_destination": any(d["role"] == "destination" for d in ds),
             "has_mirror": has_mirror,
             "unplaced": [{"volume_id": d["volume_id"], "name": disks.name(d), "label": d["label"],
-                          "need": mirror.reserve(conn, d)} for d in mirror.unplaced(conn)] if has_mirror else [],
+                          "need": mirror.reserve(conn, d), "size": d.get("fs_bytes") or d.get("size_bytes")}
+                         for d in mirror.unplaced(conn)] if has_mirror else [],
             "due": _due(conn, cards),
             "reasons": REASONS}
 

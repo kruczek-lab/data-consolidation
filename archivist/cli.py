@@ -85,7 +85,8 @@ def cmd_dev(args) -> int:
     from archivist.worker import Worker
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     data = Path(args.data or ("./dev-data-music" if args.music else "./dev-data"))
-    fake = Path(args.fake or data / "fake-drives")
+    # Next to the data folder, not in it: Archivist never writes inside a source drive's folder.
+    fake = Path(args.fake or data.parent / f"{data.name}-drives")
     if not (fake / "devices.json").exists() or args.regenerate:
         print(f"Generating simulated drives in {fake} ...")
         if args.music:
@@ -125,6 +126,9 @@ def cmd_dev(args) -> int:
     cfg.etc_dir = data / "etc"
     cfg.ensure_dirs()
     worker = Worker(cfg)
+    if args.disk_mb:
+        from archivist import settings
+        settings.put(worker.conn, "dest_margin_gb", 0)      # 10 GB kept free would leave no room on a small disk
     if args.password:
         _set_password(cfg, args.password)
     t = threading.Thread(target=worker.run_forever, daemon=True, name="worker")
@@ -236,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("dev", help="try the app with simulated drives (worker + web in one process)")
     s.add_argument("--data", help="where the dev catalog lives (./dev-data, or ./dev-data-music with --music)")
-    s.add_argument("--fake", help="simulated drives dataset (generated if missing)")
+    s.add_argument("--fake", help="simulated drives dataset (generated if missing; default: next to --data)")
     s.add_argument("--regenerate", action="store_true")
     s.add_argument("--seed", type=int, default=1)
     s.add_argument("--scale", type=int, default=1)

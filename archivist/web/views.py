@@ -545,7 +545,7 @@ def _copy_step(conn, size: str) -> dict:
         many = (st.get("disks_total") or 1) > 1
         if disk and not disk.get("registered"):
             return {"title": f"Connect a blank disk for archive disk {no}",
-                    "text": (f"Archive disk {no - 1} is full, so the rest goes on the next one. " if no > 1 else "")
+                    "text": (f"Archive disk {no - 1} is done; the rest goes on the next one. " if no > 1 else "")
                             + "Plug in a blank disk and choose Use for the archive on the Drives page; copying goes on by "
                             f"itself. {done} so far.", "href": "/drives", "action": "Go to Drives"}
         name = f"archive disk {no} “{disk['label']}”" if many and disk.get("label") else (
