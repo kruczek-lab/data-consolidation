@@ -295,3 +295,40 @@ def test_a_job_the_worker_keeps_dying_in_is_paused_not_restarted(cfg, dataset, m
     w.conn.execute("UPDATE event SET first_ts='2000-01-01T00:00:00+00:00' WHERE code='job_recovered'")
     from_ui(w, jid, "resume")
     run_until(w, lambda: job(w.conn, jid)["state"] == "done")
+
+
+def test_a_resumed_deep_scan_counts_what_it_had_done(worker, dataset, monkeypatch):
+    """Paused or restarted, the deep scan skips files it has hashed, and its progress carries
+    on from where it was rather than starting again from zero."""
+    hw = FakeHardware(dataset.root)
+    only(hw, "wd2014")
+    vid = register_attached(worker)["wd2014"]
+    conn = worker.conn
+    inv = queue_job(conn, "inventory", vid)
+    run_until(worker, lambda: job(conn, inv)["state"] == "done")
+    eligible = conn.execute("SELECT count(*) FROM file WHERE volume_id=? AND (flags & ?)=0",
+                            (vid, int(hashing.NOT_HASHED))).fetchone()[0]
+    jid = queue_job(conn, "hash", vid)
+    real = hashing.full_read
+    reads = {"n": 0}
+
+    def pause_midway(*a, **kw):
+        reads["n"] += 1
+        if reads["n"] == 5:
+            from_ui(worker, jid, "pause")
+            time.sleep(1.5)          # hashes are saved every second or so, then the pause is honoured
+        return real(*a, **kw)
+
+    monkeypatch.setattr(hashing, "full_read", pause_midway)
+    run_until(worker, lambda: job(conn, jid)["state"] == "paused")
+    hashed = conn.execute("SELECT count(*) FROM file WHERE volume_id=? AND hash_state='full'", (vid,)).fetchone()[0]
+    assert 0 < hashed < eligible
+    monkeypatch.setattr(hashing, "full_read", real)
+    conn.execute("UPDATE job SET progress='{}' WHERE id=?", (jid,))     # only what the resumed scan reports
+    request(conn, jid, "resume")
+    run_until(worker, lambda: json.loads(job(conn, jid)["progress"]).get("files_total") is not None, timeout=10)
+    first = json.loads(job(conn, jid)["progress"])
+    assert first["files_total"] == eligible and first["files_done"] >= hashed
+    run_until(worker, lambda: job(conn, jid)["state"] == "done")
+    end = json.loads(job(conn, jid)["progress"])
+    assert end["files_done"] == end["files_total"] == eligible

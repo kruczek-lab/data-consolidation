@@ -208,16 +208,21 @@ def run_hash(ctx: JobContext) -> str:
 
     targets = _targets(conn, vol["id"], mode, retry)
     total_bytes = sum(t["size"] if t["want"] == "full" else min(t["size"], 2 * PARTIAL_SPAN) for t in targets)
-    done_bytes = 0
-    done_files = 0
+    # Picked up after a restart, the scan counts the files it had already done (they're saved
+    # as it goes and not read again), so its progress doesn't start from zero again.
+    if "targets" not in ctx.checkpoint:
+        ctx.save_checkpoint(targets=len(targets), target_bytes=total_bytes)
+    done_files = max(0, int(ctx.checkpoint["targets"]) - len(targets))
+    done_bytes = max(0, int(ctx.checkpoint.get("target_bytes", total_bytes)) - total_bytes)
+    total_bytes += done_bytes
     meter = Meter()
     found = {"corrupt": 0, "suspect": 0, "checked": 0}
     checked_now: set[bytes] = set()          # digests whose result is saved or pending in this job
     captured_now: set[bytes] = set()         # digests whose copy is saved or pending in this job
     pending_writes: list[tuple] = []
     last_commit = time.monotonic()
-    ctx.report(force=True, phase="Hashing", files_total=len(targets), bytes_total=total_bytes,
-               files_done=0, bytes_done=0, mode=mode, checks=opts is not None, checks_done=0, checks_waiting=0,
+    ctx.report(force=True, phase="Hashing", files_total=done_files + len(targets), bytes_total=total_bytes,
+               files_done=done_files, bytes_done=done_bytes, mode=mode, checks=opts is not None, checks_done=0, checks_waiting=0,
                found_corrupt=0, found_suspect=0)
 
     def flush():
@@ -435,7 +440,7 @@ def run_hash(ctx: JobContext) -> str:
             if second:
                 total_bytes += sum(t["size"] for t in second)
                 ctx.report(force=True, phase="Confirming possible duplicates", bytes_total=total_bytes,
-                           files_total=len(targets) + len(second))
+                           files_total=done_files + len(second))
                 process(second)
             flush()
             with db.tx(conn):
