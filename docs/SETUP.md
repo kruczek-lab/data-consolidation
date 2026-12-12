@@ -217,8 +217,10 @@ Then unplug it and plug it back in. In the UI it appears as a new drive: choose 
 the archive instead…** and type its name to confirm. That adds it to the writable list
 and mounts it at `/srv/archivist/dest/1`; the next archive disk you register becomes
 disk 2 at `/srv/archivist/dest/2`, and so on. You can register the others now or when
-copying asks for them. Archivist refuses to use a drive it has already cataloged as a
-source. Write each disk's number on it: copying fills them in order, and each disk's
+copying asks for them. Archivist only takes a blank disk: one with nothing on it but what
+formatting leaves (such as `System Volume Information` or `lost+found`). A new disk that
+came with the maker's software on it needs formatting first, and the button isn't offered
+for a drive with files on it. Write each disk's number on it: copying fills them in order, and each disk's
 README says which it is.
 
 **A second copy (recommended).** Once the old drives are retired, the archive disks are
