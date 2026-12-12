@@ -52,12 +52,12 @@ class FakeHardware:
 
     def add_blank_disk(self, kname: str = "sdz1", label: str = "New archive disk", size: int = 8 * 10 ** 12,
                        attached: bool = True, description: str = "An empty disk: use it for the archive to try copying",
-                       capacity: int | None = None) -> str:
-        """A new, empty NTFS disk (for the archive or its second copy). Kept in extra_devices.json.
+                       capacity: int | None = None, fstype: str = "ntfs") -> str:
+        """A new, empty disk (NTFS: for the archive or its second copy). Kept in extra_devices.json.
 
         ``capacity``: how much the disk holds, as fs_space() reports it (else the free space
         of the folder the fake lives in)."""
-        d = {"kname": kname, "drive": f"blank-{kname}", "disk_kname": kname.rstrip("0123456789"), "fstype": "ntfs",
+        d = {"kname": kname, "drive": f"blank-{kname}", "disk_kname": kname.rstrip("0123456789"), "fstype": fstype,
              "uuid": f"BLANK{kname.upper()}0000", "partuuid": f"blank-{kname}-part", "label": label, "size": size,
              "ptuuid": f"blank-{kname}-pt", "serial": f"BLANK-{kname}", "model": "Blank Disk", "vendor": "Fake",
              "tran": "usb", "rota": True, "link": {"bus": "usb", "mbps": 5000, "usb_driver": "uas"},

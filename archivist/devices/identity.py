@@ -72,6 +72,54 @@ def root_listing(mount_path: str, max_depth: int = 3, cap: int = 400) -> dict:
     return {"hash": h, "names": entries[:MAX_NAMES], "count": len(entries)}
 
 
+# What a freshly formatted disk can hold without anything of yours on it: what Windows,
+# macOS and mkfs put there, and the litter a file manager leaves behind.
+NOT_YOURS = {n.lower() for n in ("System Volume Information", "$RECYCLE.BIN", "RECYCLER", "lost+found", ".Trashes",
+                                 ".Spotlight-V100", ".fseventsd", ".TemporaryItems", "$Extend", ".DS_Store",
+                                 "desktop.ini", "Thumbs.db")}
+
+
+def contents(fp: dict) -> list[str] | None:
+    """What's at the top of a new drive besides system folders, from its listing.
+
+    [] for a blank disk; None if the drive couldn't be listed, so blank can't be told.
+    """
+    if not fp.get("listing_hash"):
+        return None
+    names = fp.get("listing_names") or []
+    out: list[str] = []
+    for n in names:
+        top, sep, _ = n.partition("/")
+        name = top + "/" if sep else top[:-1] if top.endswith("?") else top.rsplit(":", 1)[0]
+        bare = name.rstrip("/")
+        if bare.lower() in NOT_YOURS or bare.startswith(".Trash-") or name in out:
+            continue
+        out.append(name)
+    if (fp.get("listing_count") or 0) > len(names):
+        out.append("…")     # the sample stops early: a blank disk never has that much in its system folders
+    return out
+
+
+def not_blank(fp: dict, what: str) -> str:
+    """Why a new drive can't become ``what`` (an archive or second-copy disk), or '' if it's blank."""
+    found = contents(fp)
+    if found is None:
+        return (f"Archivist couldn't look inside this drive, so it can't tell whether it's blank. Only a blank disk "
+                f"can become {what}: format it (section 8 of the setup guide), then unplug it and plug it back in.")
+    if not found:
+        return ""
+    items = [f for f in found if f != "…"]
+    if not items:
+        shown = "more on it than a newly formatted disk has"
+    elif "…" in found:
+        shown = ", ".join(items[:3]) + " and more"
+    else:
+        shown = ", ".join(items[:3]) + (f" and {len(items) - 3} more" if len(items) > 3 else "")
+    return (f"This drive isn't blank: it has {shown}. Only a blank disk can become {what}, so nothing on it is "
+            f"mixed into the archive or written over. If nothing on it matters, format it (section 8 of the "
+            f"setup guide), then unplug it and plug it back in. If it holds old files, register it as a source.")
+
+
 def fingerprint(info, listing: dict) -> dict:
     return {
         "fstype": info.fstype, "fs_uuid": info.uuid, "part_uuid": info.partuuid, "fs_label": info.label,

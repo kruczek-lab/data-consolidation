@@ -339,6 +339,10 @@ class DeviceManager:
             self._upsert_row(info, "error", mount_error=f"This is your source drive “{has_data['label']}”. "
                              f"A source drive can't become {what}.")
             return
+        why = identity.not_blank(fp, what)
+        if why:
+            self._upsert_row(info, "error", mount_error=why)
+            return
         if info.fstype not in mountopts.DEST_FS:
             self._upsert_row(info, "error", mount_error=f"An archive disk must be NTFS (recommended) or ext4, "
                              f"not {info.fstype or 'unformatted'}.")

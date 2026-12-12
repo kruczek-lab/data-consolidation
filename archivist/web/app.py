@@ -33,6 +33,7 @@ from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
 from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
 from archivist.web import auth, duplicates, health, music, plan as plan_views, review, views
 from archivist.copy import control as copy_control
+from archivist.devices import identity
 from archivist.archive import control as archive_control, status as archive_status
 
 STATIC = Path(__file__).parent / "static"
@@ -247,15 +248,17 @@ def create_app(cfg: Config) -> FastAPI:
         have = {r[0] for r in c.execute("SELECT role FROM volume WHERE role IN ('destination', 'mirror')")}
         if role == "mirror" and "destination" not in have:
             error(409, "Register an archive disk first: the second copy is a copy of the archive.")
+        info = json.loads(row["info"])
+        why = identity.not_blank(info.get("fingerprint") or {}, what)
+        if why:
+            error(409, why)
         label = str(body.get("label") or "").strip()
         if not LABEL_RE.match(label):
             error(400, f"Give {what} a name of 1 to 80 characters.")
         if db.fetch_one(c, "SELECT id FROM volume WHERE label=?", (label,)):
             error(409, "Another drive already has that name.")
         if str(body.get("confirm") or "").strip() != label:
-            error(400, f"Type the name of {what} exactly to confirm. Everything else on that disk stays, "
-                       "but Archivist will write to it.")
-        info = json.loads(row["info"])
+            error(400, f"Type the name of {what} exactly to confirm: Archivist will write to it.")
         info["requested_label"] = label
         info["requested_role"] = role
         c.execute("UPDATE attached_device SET match_state='dest_requested', info=?, updated_at=? WHERE kname=?",

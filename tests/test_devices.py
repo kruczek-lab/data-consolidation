@@ -172,6 +172,33 @@ def test_different_drive_is_new():
     assert res["state"] == "new"
 
 
+def test_blank_disk_is_told_from_one_with_files(tmp_path):
+    def listed(*paths):
+        for p in paths:
+            f = tmp_path / p
+            (f if p.endswith("/") else f.parent).mkdir(parents=True, exist_ok=True)
+            if not p.endswith("/"):
+                f.write_bytes(b"x" * 3)
+        return identity.fingerprint(_Info(), identity.root_listing(str(tmp_path)))
+
+    class _Info:
+        fstype = uuid = partuuid = label = serial = model = ptuuid = ""
+        size = part_offset = part_number = disk_size = 0
+
+    # What Windows, mkfs and file managers leave on a newly formatted disk doesn't count.
+    blank = listed("System Volume Information/IndexerVolumeGuid", "$RECYCLE.BIN/S-1-5-21/desktop.ini", "lost+found/",
+                   ".Trash-1000/files/", "Thumbs.db", ".DS_Store")
+    assert identity.contents(blank) == [] and identity.not_blank(blank, "an archive disk") == ""
+    used = listed("Photos/2009/a.jpg", "notes: draft.txt", "Music/", "b.doc", "c.doc")
+    assert identity.contents(used) == ["Music/", "Photos/", "b.doc", "c.doc", "notes: draft.txt"]
+    why = identity.not_blank(used, "an archive disk")
+    assert why.startswith("This drive isn't blank: it has Music/, Photos/, b.doc and 2 more.")
+    # A listing that stopped early, or never happened, can't show a disk is blank.
+    assert identity.contents({**blank, "listing_count": len(blank["listing_names"]) + 1}) == ["…"]
+    assert identity.contents({**blank, "listing_hash": ""}) is None
+    assert "couldn't look inside" in identity.not_blank({}, "a second-copy disk")
+
+
 # ── lsblk parsing and the allowlist ────────────────────────────────────────────
 LSBLK = {"blockdevices": [
     {"name": "nvme0n1", "kname": "nvme0n1", "type": "disk", "size": 500107862016, "tran": "nvme", "rota": False,

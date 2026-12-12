@@ -92,16 +92,21 @@
         {/if}
         <div class="row">
           <button class="btn primary" disabled={busy || !label.trim()}>Register as a source</button>
-          <button type="button" class="btn quiet small" onclick={() => use('destination')}>
-            {archive.destination ? `Use as archive disk ${archive.destination + 1} instead…` : 'Use for the archive instead…'}
-          </button>
-          {#if archive.destination}
-            <button type="button" class="btn quiet small" onclick={() => use('mirror')}>
-              {archive.mirror ? `Use as second-copy disk ${archive.mirror + 1} instead…` : 'Use for the second copy instead…'}
+          {#if device.blank}
+            <button type="button" class="btn quiet small" onclick={() => use('destination')}>
+              {archive.destination ? `Use as archive disk ${archive.destination + 1} instead…` : 'Use for the archive instead…'}
             </button>
+            {#if archive.destination}
+              <button type="button" class="btn quiet small" onclick={() => use('mirror')}>
+                {archive.mirror ? `Use as second-copy disk ${archive.mirror + 1} instead…` : 'Use for the second copy instead…'}
+              </button>
+            {/if}
           {/if}
         </div>
-        <p class="tiny muted">It stays read-only either way. Registering only gives it a name so it can be scanned.</p>
+        <p class="tiny muted">
+          It stays read-only either way. Registering only gives it a name so it can be scanned.
+          {#if !device.blank}It isn't blank, so it can't be an archive disk: Archivist writes only to blank disks.{/if}
+        </p>
       </form>
     {:else}
       <form class="stack" onsubmit={destination}>

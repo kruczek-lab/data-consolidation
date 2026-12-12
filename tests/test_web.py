@@ -157,23 +157,43 @@ def test_unhealthy_drive_needs_confirmation(app, cfg, worker, dataset):
     assert c.post(f"/api/drives/{vid}/scan", json={"kind": "full", "confirm_unhealthy": True}, headers=H).status_code == 200
 
 
-def test_destination_needs_typed_confirmation(app, cfg, worker, dataset):
-    hw = FakeHardware(dataset.root)
-    for k in hw.devices:
+def test_only_a_blank_disk_becomes_an_archive_disk(app, cfg, worker, dataset):
+    hw = worker.probe.hw
+    for k in list(hw.devices):
         hw.unplug(k)
-    hw.plug(hw.by_drive("kingston"))
-    worker.tick()
-    c = logged_in(app, cfg)
-    dev = next(d for d in c.get("/api/status").json()["devices"] if d["state"] == "new")
-    r = c.post(f"/api/devices/{dev['kname']}/destination", json={"label": "Archive", "confirm": "archive"}, headers=H)
-    assert r.status_code == 400
-    r = c.post(f"/api/devices/{dev['kname']}/destination", json={"label": "Archive", "confirm": "Archive"}, headers=H)
-    assert r.status_code == 200
-    worker.tick()
-    row = db.fetch_one(worker.conn, "SELECT match_state, mount_error FROM attached_device WHERE kname=?", (dev["kname"],))
-    # A FAT32 stick is refused as a destination: NTFS or ext4 only.
-    assert row["match_state"] == "error" and "NTFS" in row["mount_error"]
+    stick = hw.by_drive("kingston")
+    hw.plug(stick)
+    fat = hw.add_blank_disk("sdw1", fstype="vfat")
 
+    def row(kname):
+        return db.fetch_one(worker.conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+
+    run_until(worker, lambda: all(row(k) and row(k)["match_state"] == "new" for k in (stick, fat)), timeout=20)
+    c = logged_in(app, cfg)
+
+    def register(kname, label, confirm=None, role="destination"):
+        return c.post(f"/api/devices/{kname}/destination", headers=H,
+                      json={"label": label, "confirm": label if confirm is None else confirm, "role": role})
+
+    # A stick with old photos on it, never scanned, is refused: only blank disks are written to.
+    devs = {d["kname"]: d for d in c.get("/api/status").json()["devices"]}
+    assert devs[fat]["blank"] and not devs[stick]["blank"]
+    r = register(stick, "Archive")
+    assert r.status_code == 409 and r.json()["error"].startswith("This drive isn't blank: it has ")
+    # The worker refuses it too, should a request ever get past the page.
+    info = json.loads(row(stick)["info"])
+    info.update(requested_label="Archive", requested_role="destination")
+    worker.conn.execute("UPDATE attached_device SET match_state='dest_requested', info=? WHERE kname=?",
+                        (json.dumps(info), stick))
+    worker.tick()
+    assert row(stick)["match_state"] == "error" and "isn't blank" in row(stick)["mount_error"]
+    assert not db.fetch_all(worker.conn, "SELECT id FROM volume WHERE role IN ('destination', 'mirror')")
+    assert not [c for c in worker.helper.calls if c[0] == "register_destination"]
+    # A blank disk needs its name typed to confirm, and must be NTFS or ext4.
+    assert register(fat, "Archive", confirm="archive").status_code == 400
+    assert register(fat, "Archive").status_code == 200
+    worker.tick()
+    assert row(fat)["match_state"] == "error" and "NTFS" in row(fat)["mount_error"]
 
 
 def test_archive_and_second_copy_disks_are_registered(app, cfg, worker, dataset):

@@ -6,7 +6,7 @@ import json
 
 from archivist import db, heartbeat, settings
 from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
-from archivist.devices import linkspeed, smart
+from archivist.devices import identity, linkspeed, smart
 from archivist.integrity.grades import CHECKER_VERSION
 from archivist.jobs.queue import KINDS
 from archivist.util import fs_name, human_bytes, parse_iso
@@ -287,6 +287,7 @@ def devices(conn) -> list[dict]:
             "encryption": r["encryption"], "explanation": info.get("explanation") or "",
             "error": r["mount_error"], "candidates": json.loads(r["match_candidates"] or "[]"),
             "top_folders": _top_level(fp.get("listing_names") or []),
+            "blank": identity.contents(fp) == [],       # only a blank disk can become an archive disk
             "first_seen": r["first_seen"],
         })
     return out
