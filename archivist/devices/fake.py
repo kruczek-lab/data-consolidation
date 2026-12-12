@@ -51,13 +51,14 @@ class FakeHardware:
         return self.root / "drives" / self.devices[kname]["drive"]
 
     def add_blank_disk(self, kname: str = "sdz1", label: str = "New archive disk", size: int = 8 * 10 ** 12,
-                       attached: bool = True) -> str:
-        """A new, empty NTFS disk (to become the destination). Kept in extra_devices.json."""
+                       attached: bool = True, description: str = "An empty disk: use it as the destination to try copying",
+                       ) -> str:
+        """A new, empty NTFS disk (to become the destination or the second copy). Kept in extra_devices.json."""
         d = {"kname": kname, "drive": f"blank-{kname}", "disk_kname": kname.rstrip("0123456789"), "fstype": "ntfs",
              "uuid": f"BLANK{kname.upper()}0000", "partuuid": f"blank-{kname}-part", "label": label, "size": size,
              "ptuuid": f"blank-{kname}-pt", "serial": f"BLANK-{kname}", "model": "Blank Disk", "vendor": "Fake",
              "tran": "usb", "rota": True, "link": {"bus": "usb", "mbps": 5000, "usb_driver": "uas"},
-             "description": "An empty disk: use it as the destination to try copying"}
+             "description": description}
         extra = self.root / "extra_devices.json"
         rows = json.loads(extra.read_text()) if extra.exists() else []
         rows = [r for r in rows if r["kname"] != kname] + [d]

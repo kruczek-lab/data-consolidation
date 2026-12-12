@@ -2,10 +2,10 @@
   import { api, toast } from '../state.svelte.js';
   import { bytes, fsName } from '../format.js';
 
-  let { device, onchange = () => {} } = $props();
+  let { device, archive = { destination: false, mirror: false }, onchange = () => {} } = $props();
   let label = $state('');
   let codepage = $state('437');
-  let mode = $state('register'); // register | destination
+  let mode = $state('register'); // register | destination | mirror
   let confirmText = $state('');
   let busy = $state(false);
   let err = $state('');
@@ -33,7 +33,9 @@
   const confirm = (c) => call(`/api/devices/${device.kname}/confirm`, { volume_id: c.volume_id }, `Recognised as “${c.label}”.`);
   const destination = (e) => {
     e.preventDefault();
-    call(`/api/devices/${device.kname}/destination`, { label, confirm: confirmText }, 'Setting it up as the destination…');
+    const role = mode === 'mirror' ? 'mirror' : 'destination';
+    call(`/api/devices/${device.kname}/destination`, { label, confirm: confirmText, role },
+      role === 'mirror' ? 'Setting it up as the second copy…' : 'Setting it up as the destination…');
   };
 </script>
 
@@ -83,26 +85,40 @@
         {/if}
         <div class="row">
           <button class="btn primary" disabled={busy || !label.trim()}>Register as a source</button>
-          <button type="button" class="btn quiet small" onclick={() => (mode = 'destination')}>Use as the destination instead…</button>
+          {#if !archive.destination}
+            <button type="button" class="btn quiet small" onclick={() => (mode = 'destination')}>Use as the destination instead…</button>
+          {:else if !archive.mirror}
+            <button type="button" class="btn quiet small" onclick={() => (mode = 'mirror')}>Use as the second copy instead…</button>
+          {/if}
         </div>
         <p class="tiny muted">It stays read-only either way. Registering only gives it a name so it can be scanned.</p>
       </form>
     {:else}
       <form class="stack" onsubmit={destination}>
-        <p class="note warn">
-          The destination is the one disk Archivist writes to: the archive and catalog backups go there. Format it as NTFS
-          first (the setup guide shows how). A drive with your old files on it can't be the destination.
-        </p>
+        {#if mode === 'mirror'}
+          <p class="note warn">
+            The second copy is kept identical to the destination, so losing either disk loses nothing. Archivist writes to
+            it. Use a blank NTFS disk at least as big as the destination (the setup guide shows how to format it). A drive
+            with your old files on it can't be the second copy.
+          </p>
+        {:else}
+          <p class="note warn">
+            The destination is the one disk Archivist writes to: the archive and catalog backups go there. Format it as NTFS
+            first (the setup guide shows how). A drive with your old files on it can't be the destination.
+          </p>
+        {/if}
         <label class="stack small" style="gap:4px">
-          <span>Name for the destination</span>
-          <input type="text" bind:value={label} placeholder="e.g. Archive 8TB" maxlength="80" required />
+          <span>Name for the {mode === 'mirror' ? 'second copy' : 'destination'}</span>
+          <input type="text" bind:value={label} placeholder={mode === 'mirror' ? 'e.g. Archive 8TB – copy' : 'e.g. Archive 8TB'} maxlength="80" required />
         </label>
         <label class="stack small" style="gap:4px">
           <span>Type the name again to confirm</span>
           <input type="text" bind:value={confirmText} maxlength="80" required />
         </label>
         <div class="row">
-          <button class="btn danger" disabled={busy || !label.trim() || confirmText !== label}>Make it the destination</button>
+          <button class="btn danger" disabled={busy || !label.trim() || confirmText !== label}>
+            {mode === 'mirror' ? 'Make it the second copy' : 'Make it the destination'}
+          </button>
           <button type="button" class="btn quiet small" onclick={() => (mode = 'register')}>Back</button>
         </div>
       </form>

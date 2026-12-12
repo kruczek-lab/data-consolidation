@@ -375,6 +375,21 @@ def _alerts(conn, cards: list[dict], devs: list[dict], worker: dict) -> list[dic
                     "text": (f"{', '.join(names[:-1])} and {names[-1]} were scanned before music fingerprints existed. "
                              "When one is plugged in, press Scan again on its page: only its music and playlists are "
                              "read." + (f" Plugged in now: {', '.join(plugged)}." if plugged else ""))})
+    out.extend(_archive_alerts(conn))
+    return out
+
+
+def _archive_alerts(conn) -> list[dict]:
+    """Files on an archive disk that the last check found missing, changed or unreadable."""
+    out = []
+    for vid, label, role, n in conn.execute(
+            "SELECT v.id, v.label, v.role, count(a.id) FROM volume v JOIN archive_file a ON a.volume_id=v.id "
+            "AND a.state='ok' AND a.problem IS NOT NULL WHERE v.role IN ('destination', 'mirror') GROUP BY v.id"):
+        fix = ("Updating the second copy copies them again from the destination." if role == "mirror" else
+               "Repair puts back a good copy from the second copy or a source drive that has the same file.")
+        out.append({"level": "error", "kind": "archive", "title": f"Archive: {label}",
+                    "text": f"The last check found {n:,} file{'s' if n != 1 else ''} that need repair. {fix}",
+                    "href": "/archive", "action": "Open the Archive page"})
     return out
 
 

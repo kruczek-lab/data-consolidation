@@ -97,11 +97,15 @@ def cmd_dev(args) -> int:
     hw = FakeHardware(fake)
     if not any(hw.is_destination(k) for k in hw.devices):
         hw.add_blank_disk(attached=False)     # unplugged at first: plug it in on the Drives page to copy onto it
+    if sum(hw.is_destination(k) for k in hw.devices) < 2:
+        hw.add_blank_disk("sdy1", label="Second blank disk", attached=False,
+                          description="An empty disk: use it as the second copy of the archive")
     cfg = load_config(getattr(args, "config", None))
     cfg.data_dir = data
     cfg.fake_devices = fake
     cfg.source_root = fake / "drives"
     cfg.dest_root = fake / "destination"
+    cfg.mirror_root = fake / "mirror"
     cfg.etc_dir = data / "etc"
     cfg.ensure_dirs()
     worker = Worker(cfg)

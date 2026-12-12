@@ -90,7 +90,8 @@
               <div class="stack" style="gap:4px">
                 <p><span class="badge {tone[a.level]}">{a.title}</span></p>
                 <p class="small">{a.text}</p>
-                {#if a.volume_id}<p class="tiny"><a href="/drives/{a.volume_id}">Open drive</a></p>{/if}
+                {#if a.volume_id}<p class="tiny"><a href="/drives/{a.volume_id}">Open drive</a></p>
+                {:else if a.href}<p class="tiny"><a href={a.href}>{a.action}</a></p>{/if}
               </div>
             {/each}
           {:else}

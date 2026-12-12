@@ -56,7 +56,7 @@ read-only and shows up as a new drive; unplug it if it's not one to scan.
 | Step | What | Why | Undo |
 |---|---|---|---|
 | 1 | Installs packages: python3, smartmontools, ntfs-3g, dosfstools, exfatprogs, cryptsetup, gddrescue, ffmpeg, flac, libjpeg-turbo-progs, and hfsprogs/libfvde-utils/apfs-fuse where packaged | Reading every filesystem read-only, health data, imaging, checking files for damage | `apt remove` them |
-| 2 | Creates the `archivist` system user, `/var/lib/archivist` (catalog), `/srv/archivist/src` and `/srv/archivist/dest` | The services run unprivileged | `userdel archivist` |
+| 2 | Creates the `archivist` system user, `/var/lib/archivist` (catalog), `/srv/archivist/src`, `/srv/archivist/dest` and `/srv/archivist/mirror` | The services run unprivileged | `userdel archivist` |
 | 3 | Installs the app into `/opt/archivist` and links `/usr/local/bin/archivist`; writes `/etc/archivist/config.toml` (kept if it exists) | | `rm -rf /opt/archivist /usr/local/bin/archivist` |
 | 4 | Records the **system disk** in `/etc/archivist/writable-disks` (by its partition-table ID and size) | So the next step can never make it read-only | Edit the file |
 | 5 | Installs the **kernel read-only rule** (`/etc/udev/rules.d/61-archivist-readonly.rules`) and a rule that keeps USB devices powered (`62-…`) | Every disk not on the list becomes read-only the moment it's plugged in | Delete both files, `sudo udevadm control --reload` |
@@ -215,6 +215,12 @@ Then unplug it and plug it back in. In the UI it appears as a new drive: choose 
 the destination instead…** and type its name to confirm. That adds it to the writable
 list and mounts it at `/srv/archivist/dest`. Archivist refuses to use a drive it has
 already cataloged as a source.
+
+**A second disk (recommended).** Once the old drives are retired, the archive is the only
+copy. A second blank disk, at least as big as the destination and formatted the same way,
+can be kept identical to it: plug it in, and on the Drives page choose **Use as the second
+copy instead…** (offered once a destination is registered). It's mounted at
+`/srv/archivist/mirror`. Keep the two disks in different places if you can.
 
 ## 9. Phone notifications (optional)
 
@@ -599,6 +605,41 @@ When it's done, Home says *The archive is complete*, and the destination holds, 
 
 To check a file yourself, compare its BLAKE3 hash (`b3sum`) with the manifest.
 
+### Looking after the archive
+
+The **Archive** page (in the menu on a computer; on a phone, linked from the Plan page and
+from Home when something needs a look) shows each archive disk: what it holds, free
+space, when it was last checked and when it's checked next.
+
+- **Checking.** Every file is read back from the disk and compared with the hash taken
+  when it was copied. It runs by itself every 30 days for each disk that's connected
+  (Settings → *Checking the archive*; 0 turns it off), or press **Check now**. It only
+  reads, so it works in dry run too. A check cut short by unplugging goes on where it
+  stopped. It also lists files on the disk that Archivist didn't put there; they're left
+  alone. A problem found sends a notification, as does a monthly check that passes.
+- **Repair.** Files that are missing, changed or unreadable are listed with where a good
+  copy is. **Repair** takes it from the second copy, or from a connected source drive
+  with the same file; each must hash to the recorded value first. The damaged file is
+  moved to `_Archivist/superseded/` (never deleted) only as the good copy takes its
+  place. If no good copy is connected, it says which drive to plug in.
+- **The second copy** is brought up to date by itself whenever both disks are connected
+  and something changed, and after copying finishes; **Update the second copy** does it
+  now. Every file is read from the destination and checked first, so damage on the
+  destination is never copied onto the second disk; it's then written, read back and
+  checked like any copy.
+- **Better copies found later.** If you scan another drive and approve a new plan, a file
+  the plan no longer keeps (a better copy is now in the archive, or the same file is
+  kept elsewhere) is moved to `_Archivist/superseded/<its old path>` when copying
+  finishes, not deleted. A file without a healthy replacement in the archive stays where
+  it is.
+- **Removing replaced files** frees their space: open *Replaced files* on the Archive
+  page and type the disk's name. Only files whose replacement passed its last check are
+  removed. This is the only way Archivist deletes anything in the archive.
+
+Repairs, the second copy and removing files write to the disks, so they wait while dry
+run is on. (After updating, run `sudo ./deploy/setup.sh`: the root helper learns to
+mount the second disk.)
+
 ## 17. Running the tests on the box
 
 ```sh
@@ -626,7 +667,9 @@ Name and scan each drive, and once *Finding duplicates* has finished the **Plan*
 make a plan for them (about 200 files, with a few renamed and some in quarantine). To try
 copying, plug in the simulated *New archive disk* on the Drives page and choose **Use as
 the destination**; the copies land in the `destination` folder next to the simulated
-drives.
+drives. Then plug in *Second blank disk* and choose **Use as the second copy** to try the
+Archive page; its copies land in the `mirror` folder. Changing or deleting a file in
+`destination` and pressing **Check now** shows what a damaged archive looks like.
 
 To try the Music screen, add `--music`. You then get three drives full of messy music
 instead: an old Windows PC with iTunes, Windows Media Player and Winamp; a laptop with
@@ -679,6 +722,11 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
     step over.
   - *Keeps hitting an error*: it's running, but each round stops at the error shown.
     Restarting won't help; the journal command above shows the details.
+- **The Archive page says files need repair.** Press **Repair**. If it says to connect a
+  drive, plug that one in and press Repair again. A file reported *changed* on both disks
+  with no source drive left has no good copy anywhere; it stays as it is and is listed.
+  If many files are reported at once, check the disk itself first (chkdsk in Windows, or
+  its SMART data) before repairing onto it.
 - **Setup stops at the catalog upgrade** ("Couldn't upgrade the catalog … migration …
   failed: …"). Each step of an upgrade is all or nothing, so the catalog is as it was
   before. The worker and web page stay stopped, because the new version can't use the

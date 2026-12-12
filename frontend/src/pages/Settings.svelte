@@ -30,7 +30,7 @@
   }
   onMount(async () => {
     await load();
-    if (location.hash === '#rules' || location.hash === '#music') {
+    if (['#rules', '#music', '#archive'].includes(location.hash)) {
       await tick();
       document.getElementById(location.hash.slice(1))?.scrollIntoView();
     }
@@ -241,6 +241,17 @@
       </div>
     </section>
 
+    <section class="card stack" id="archive" aria-labelledby="arc-h">
+      <h2 id="arc-h">Checking the archive</h2>
+      <p class="small muted">
+        Every file on the archive disks is read back and compared with the hash taken when it was copied. It runs by itself
+        this often, when the disk is connected; 0 means only when you press Check now on the Archive page.
+      </p>
+      <label class="small">Every
+        <input type="number" min="0" max="365" value={s.scrub_days} style="width:90px"
+          onchange={(e) => save({ scrub_days: Number(e.currentTarget.value) })} /> days</label>
+    </section>
+
     <section class="card stack" aria-labelledby="ntfy-h">
       <h2 id="ntfy-h">Phone notifications</h2>
       <p class="small muted">
@@ -251,7 +262,7 @@
         <span>ntfy topic address</span>
         <input type="url" value={s.ntfy_url} placeholder="https://ntfy.sh/archivist-…" onchange={(e) => save({ ntfy_url: e.currentTarget.value })} />
       </label>
-      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed'], ['copying', 'Copying needs you (swap drives, destination full or unplugged), or has finished']] as [k, text]}
+      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed'], ['copying', 'Copying needs you (swap drives, destination full or unplugged), or has finished'], ['archive', 'Checking the archive found a problem, or the monthly check passed']] as [k, text]}
         <label class="check">
           <input type="checkbox" checked={s.notify[k]} onchange={(e) => save({ notify: { ...s.notify, [k]: e.currentTarget.checked } })} />
           <span>{text}</span>

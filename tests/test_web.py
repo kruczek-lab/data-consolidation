@@ -175,6 +175,47 @@ def test_destination_needs_typed_confirmation(app, cfg, worker, dataset):
     assert row["match_state"] == "error" and "NTFS" in row["mount_error"]
 
 
+
+def test_second_copy_is_registered_after_the_destination(app, cfg, worker, dataset):
+    hw = worker.probe.hw
+    for k in list(hw.devices):
+        hw.unplug(k)
+    dest, mirror, third = hw.add_blank_disk("sdz1"), hw.add_blank_disk("sdy1"), hw.add_blank_disk("sdx1")
+
+    def state(kname):
+        row = db.fetch_one(worker.conn, "SELECT match_state FROM attached_device WHERE kname=?", (kname,))
+        return row and row["match_state"]
+
+    run_until(worker, lambda: all(state(k) == "new" for k in (dest, mirror, third)), timeout=20)
+    c = logged_in(app, cfg)
+
+    def register(kname, label, role):
+        return c.post(f"/api/devices/{kname}/destination", json={"label": label, "confirm": label, "role": role}, headers=H)
+
+    r = register(mirror, "Archive copy", "mirror")
+    assert r.status_code == 409 and "destination first" in r.json()["error"]
+    assert register(mirror, "Archive copy", "spare").status_code == 400
+    assert register(dest, "Archive", "destination").status_code == 200
+    run_until(worker, lambda: state(dest) == "destination", timeout=20)
+    assert register(third, "Archive", "mirror").status_code == 409          # the name is taken
+    assert register(mirror, "Archive copy", "mirror").status_code == 200
+    run_until(worker, lambda: state(mirror) == "mirror", timeout=20)
+    r = register(third, "Another copy", "mirror")
+    assert r.status_code == 409 and "already" in r.json()["error"]
+
+    o = c.get("/api/archive").json()
+    assert {d["role"] for d in o["disks"]} == {"destination", "mirror"} and o["has_mirror"]
+    assert all(d["connected"] for d in o["disks"])
+    drives = c.get("/api/drives").json()
+    assert {d["state"] for d in drives["devices"] if d["kname"] in (dest, mirror)} == {"destination", "mirror"}
+    vid = next(d["volume_id"] for d in o["disks"] if d["role"] == "destination")
+    # Dry run is on: checking only reads, so it's allowed; anything that writes waits.
+    assert c.post("/api/archive/mirror", headers=H).status_code == 409
+    assert c.post(f"/api/archive/{vid}/purge", json={"confirm": "Archive"}, headers=H).status_code == 409
+    assert c.post(f"/api/archive/{vid}/check", headers=H).status_code == 200
+    assert c.get("/api/archive/999/problems").status_code == 404
+
+
 def test_spa_fallback_and_api_404(app, cfg):
     set_pw(cfg)
     c = client(app)

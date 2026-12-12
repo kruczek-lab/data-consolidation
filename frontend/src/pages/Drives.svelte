@@ -30,8 +30,9 @@
   });
 
   const sources = $derived((data?.drives || []).filter((d) => d.role === 'source'));
-  const dests = $derived((data?.drives || []).filter((d) => d.role === 'destination'));
-  const pending = $derived((data?.devices || []).filter((d) => !['matched', 'destination', 'ignored'].includes(d.state)));
+  const dests = $derived((data?.drives || []).filter((d) => d.role === 'destination' || d.role === 'mirror'));
+  const archive = $derived({ destination: dests.some((d) => d.role === 'destination'), mirror: dests.some((d) => d.role === 'mirror') });
+  const pending = $derived((data?.devices || []).filter((d) => !['matched', 'destination', 'mirror', 'ignored'].includes(d.state)));
   // Partitions that hold nothing of yours (EFI, recovery): one quiet line, not a card each.
   const setAside = $derived((data?.devices || []).filter((d) => d.state === 'ignored'));
   const shown = $derived(
@@ -76,7 +77,7 @@
       <h2>Just connected</h2>
       <div class="cards">
         {#each pending as d (d.kname)}
-          <DeviceCard device={d} onchange={load} />
+          <DeviceCard device={d} {archive} onchange={load} />
         {/each}
       </div>
     </section>
@@ -107,12 +108,17 @@
 
     {#if dests.length}
       <section class="stack">
-        <h2>Destination</h2>
+        <div class="row between">
+          <h2>Archive disks</h2>
+          <a class="small" href="/archive">Check and repair them on the Archive page</a>
+        </div>
         {#each dests as d (d.id)}
           <div class="card row between">
             <div>
               <h3>{d.label}</h3>
-              <p class="small muted">{(d.fs_type || '').toUpperCase()} · {d.connected ? 'connected, writable' : 'not connected'}</p>
+              <p class="small muted">
+                {d.role === 'mirror' ? 'Second copy' : 'Destination'} · {(d.fs_type || '').toUpperCase()} · {d.connected ? 'connected, writable' : 'not connected'}
+              </p>
             </div>
             <span class="badge {d.connected ? 'good' : 'neutral'}">{d.connected ? 'Connected' : 'Not connected'}</span>
           </div>

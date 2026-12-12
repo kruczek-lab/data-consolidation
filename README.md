@@ -44,8 +44,11 @@ written, read back from the destination and checked before it counts; a file tha
 reads differently from its scan is taken from another drive, or kept in quarantine if
 no drive has a good copy. Archived files are byte-for-byte the same as their sources
 (no tags are written), and the archive gets a README, a manifest with every file's
-BLAKE3 hash, and a report of what became of every file on every drive. Still to come: a
-scheduled re-check of the whole archive, and a second copy.
+BLAKE3 hash, and a report of what became of every file on every drive. Once a month (or
+when you ask) every file in the archive is read back and checked; damaged files are
+repaired from a second copy or a source drive, and an optional second disk is kept
+identical to the archive. Better copies found later move replaced files aside, never
+deleting them until you say so.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)
@@ -78,6 +81,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
 | `archivist/analysis/` | duplicates: units and libraries, duplicate folders, similar photos and videos (catalog and preview cache only) |
 | `archivist/music/` | music: fingerprints, frequency profile, copies of playlists and player libraries, the Music folder's layout, rebuilt playlists |
+| `archivist/archive/` | after copying: checking the archive, repairs, the second copy, replaced files |
 | `archivist/plan/` | the copy plan: what goes where, safe and unique names, photo folders, pre-flight checks |
 | `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |

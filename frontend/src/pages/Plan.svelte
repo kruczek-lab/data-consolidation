@@ -606,6 +606,9 @@
           report, the manifest of every file with its BLAKE3 hash, and a list of every file on every drive and what became
           of it. You can unplug every drive.
         </p>
+        <p class="small">
+          Checking the archive, repairs and the second copy are on the <a href="/archive">Archive</a> page.
+        </p>
       {/if}
 
       <div class="row">

@@ -1040,6 +1040,79 @@ Archive/
   next step follows it, and notifications say when to swap drives, when the
   destination is full or unplugged, and when the archive is complete.
 
+**As built in Phase 6 (part 3): looking after the archive.** Code in `archivist/archive/`,
+schema in migration `0010_archive_care.sql`.
+
+- **Two archive disks.** A volume's role is `source`, `destination` or `mirror` (the
+  second copy); there is at most one of each archive role, and a mirror needs a
+  destination. A blank disk becomes the mirror the way the destination does (the Drives
+  page, the name typed twice); the root helper adds it to the writable list and mounts it
+  at `mirror_root` (`/srv/archivist/mirror`), never at the other disk's mount point. Each
+  archive disk has its own rows in `archive_file`; a mirror row's `copy_of` points at the
+  destination row it copies.
+- **What a file's row says.** `state` is `ok` (in the archive) or `superseded` (moved
+  aside). `problem` is what the last check found: `missing`, `mismatch` (with the hash it
+  read in `found`) or `unreadable`, else null; `checked_at` is when. A copy job or repair
+  that writes the file again clears it. A row with a problem never counts as archived, so
+  the next copy run writes that item again rather than trusting it.
+- **Check (`verify` job).** Empties the device's cache, then reads every `ok` row back
+  through the read-only reader (with `POSIX_FADV_DONTNEED`) and compares its BLAKE3 with
+  the one recorded when it was copied. Results are saved every 500 files with a
+  checkpoint, so a check cut short by an unplug or a restart goes on where it stopped.
+  Then it walks the disk for files the archive didn't put there (skipping the
+  filesystem's own folders, `.archivist-partial-*` files, catalog backups and logs) and
+  lists them; they're never touched. Each run is a `verify_run` row (counts and up to
+  200 example paths). It only reads, so it runs in dry run too. The worker queues one by
+  itself every `scrub_days` (default 30, 0 = never) for each connected archive disk,
+  counted from its last completed check or its first copy, when no other disk job is
+  active. A problem found notifies (`archive`); a scheduled check that passes says so too.
+- **Repair (`repair` job, destination).** For each file with a problem, it looks for a
+  good copy: the second copy's file (read and hashed first), then a connected source drive
+  with the same content (by BLAKE3), then the row's own source. Each must hash to the
+  recorded value while it's read. The damaged file is moved to
+  `_Archivist/superseded/` (reason `damaged`) only right before the verified good copy
+  takes its name, so the file is never absent and the damaged bytes are never deleted.
+  The good copy is written, read back and named the way copying does it (shared
+  `Transfer` class: partial file, batch eviction and cache flush, read back, then
+  name). Files with no good copy stay as they are and the summary says which drives to
+  connect. The archive's own generated files (README, manifest, reports) are written
+  again by a `finish` job.
+- **Second copy (`mirror` job).** Makes the mirror match the destination: every
+  destination file is read and must hash to its recorded value (otherwise that
+  destination row is marked `mismatch` and nothing is copied: damage never spreads to the
+  second copy), then written, read back and named on the mirror. It follows files the
+  destination moved aside, rewrites generated files in place (`os.replace` of a checked
+  partial file), and moves aside a mirror file that no longer matches (reason
+  `changed`). A fingerprint of the destination's rows (`meta.mirror_synced`) tells the
+  worker when the mirror is behind; with both disks connected and dry run off, it queues
+  the mirror job by itself, and the finish job queues one when copying completes.
+  Repairing the mirror is a mirror job.
+- **Better copies found later.** When copying finishes (`finish` step 2), a file the
+  approved plan no longer keeps is moved to `_Archivist/superseded/<its path>` only if a
+  healthy, kept archive file replaces it: the same content elsewhere (`duplicate`), the
+  outcome its item was dropped for (`replaced`), or for a quarantined file, its content
+  kept healthy elsewhere (`replaced`). Otherwise it stays where it is. The row keeps
+  `moved_from`, `superseded_at`, `reason` and `superseded_by`. The move is a hard link
+  then an unlink (or a rename to a free name), so a crash leaves the file under one
+  name or both, and the next run tidies up.
+- **Removing replaced files (`purge` job).** Only on request, with the disk's name typed
+  exactly. It deletes superseded rows moved aside before the request whose replacement
+  is still `ok` with no problem; the rest are kept and counted. Empty folders under
+  `_Archivist/superseded` go too.
+- **Writes.** Everything goes through `DestWriter` (new: `move`, `replace_with` for
+  partial files only, `drop_extra_name`, `remove_empty_dirs`), which refuses source
+  mounts and the other archive disk. Mirror, repair and purge refuse to run in dry run
+  (`JobStopped("dry_run")`); only one disk job (copy, finish, verify, mirror, repair,
+  purge) runs at a time.
+- **Migration with a table rebuild.** Changing the role check means rebuilding `volume`.
+  A migration whose first line is `-- archivist: rebuilds-tables` runs with foreign keys
+  off, then must pass `PRAGMA foreign_key_check` before it commits.
+- **Following it.** The Archive page shows each disk (connected, free space, files, last
+  and next check, problems, replaced files, how far behind the second copy is, the
+  running job), with Check now, Repair, Update the second copy and Remove replaced files,
+  and lists of the files that need repair (with where a good copy is, or which drive to
+  connect), files not from Archivist and replaced files. Home lists archive problems.
+
 ---
 
 ## 5. Automatic resolution (the most important feature)
@@ -1766,8 +1839,8 @@ for read errors and stalls instead.
   room left for ddrescue images of the riskiest drives.
 - **A second copy.** Once the old drives are retired, the archive is the only
   copy. A *mirror* job (Phase 6) copies the archive to a second disk with the
-  same verification, and the verify job checks both. Keep the two disks in
-  different places if you can.
+  same verification, and the verify job checks both (§4.8, part 3). Keep the two
+  disks in different places if you can.
 - **Registering it.** The first time you plug the new disk in, it's read-only
   like every other disk (§2.1). Choose *Use as destination* in the UI and type
   its label to confirm.

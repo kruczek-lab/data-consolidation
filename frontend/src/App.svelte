@@ -16,6 +16,7 @@
   import Review from './pages/Review.svelte';
   import Music from './pages/Music.svelte';
   import Plan from './pages/Plan.svelte';
+  import Archive from './pages/Archive.svelte';
 
   onMount(checkSession);
 
@@ -38,6 +39,7 @@
     if (p === '/review') return { component: Review, title: 'Review' };
     if (p === '/music') return { component: Music, title: 'Music' };
     if (p === '/plan') return { component: Plan, title: 'Plan' };
+    if (p === '/archive') return { component: Archive, title: 'Archive' };
     if (p === '/search') return { component: Search, title: 'Search' };
     if (p === '/browse') return { component: Browse, title: 'Browse' };
     if (p === '/settings') return { component: Settings, title: 'Settings' };
