@@ -107,14 +107,8 @@ def cmd_dev(args) -> int:
             if kname not in hw.devices:
                 hw.add_blank_disk(kname, label=label, attached=False,
                                   description="An empty disk: another archive disk, or part of the second copy")
-        extra = fake / "extra_devices.json"
-        rows = json.loads(extra.read_text())
-        for r in rows:
-            if r["drive"].startswith("blank-"):
-                r["capacity"] = r["size"] = args.disk_mb * 10 ** 6
-        extra.write_text(json.dumps(rows))
+        hw.resize_blank_disks(args.disk_mb * 10 ** 6)
         from archivist.safety import io as safety_io
-        hw = FakeHardware(fake)
         safety_io.fs_space = hw.fs_space        # each blank disk holds only --disk-mb
         print(f"Blank disks hold {args.disk_mb} MB each.")
     cfg = load_config(getattr(args, "config", None))

@@ -74,6 +74,16 @@ class FakeHardware:
             self._save(state)
         return kname
 
+    def resize_blank_disks(self, size: int) -> None:
+        """Make every blank disk hold ``size`` bytes (dev mode's --disk-mb)."""
+        extra = self.root / "extra_devices.json"
+        rows = json.loads(extra.read_text()) if extra.exists() else []
+        for r in rows:
+            if r["drive"].startswith("blank-"):
+                r["capacity"] = r["size"] = size
+                self.devices[r["kname"]] = r
+        extra.write_text(json.dumps(rows))
+
     def is_destination(self, kname: str) -> bool:
         """A blank disk: the destination or the mirror once registered."""
         return self.devices.get(kname, {}).get("drive", "").startswith("blank-")
