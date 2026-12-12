@@ -24,6 +24,7 @@ from archivist.backup import backup_catalog
 from archivist.catalog import log_event
 from archivist.config import Config
 from archivist.devices.manager import DeviceManager
+from archivist.heartbeat import Heartbeat
 from archivist.jobs.context import JobContext, JobStopped
 from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
@@ -80,6 +81,7 @@ class Worker:
         self.stopping = threading.Event()
         self._observer = None
         self._stall_noted: set[int] = set()
+        self.beat = Heartbeat(cfg)
 
     # ── lifecycle ───────────────────────────────────────────────────────────────
     def recover(self) -> int:
@@ -127,14 +129,16 @@ class Worker:
             log.info("udev monitor unavailable (%s); polling every %.0fs", e, self.poll)
 
     def run_forever(self) -> None:
+        self.beat.start(self.stopping)   # its own thread: it says "alive" even while a job holds the catalog
         self.recover()
         self.start_device_monitor()
         log.info("worker started")
         while not self.stopping.is_set():
             try:
                 self.tick()
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 log.exception("worker tick failed")
+                self.beat.loop_failed(e)
             self.wake.wait(self.poll)
             self.wake.clear()
         self.shutdown()
@@ -156,8 +160,7 @@ class Worker:
         self.dispatch()
         self.schedule()
         self.watch_stalls()
-        self.conn.execute("INSERT INTO meta (key, value) VALUES ('worker_heartbeat', ?) "
-                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now_iso(),))
+        self.beat.loop_done()
 
     # ── jobs ────────────────────────────────────────────────────────────────────
     def dispatch(self) -> None:

@@ -67,18 +67,20 @@ def run_analyze(ctx: JobContext) -> str:
         totals["library_groups"] = folders.atomic_groups(conn)
     del cat
 
+    # The slow steps below read and compare without holding the catalog, and write their
+    # results in short transactions of their own: a step that held it for minutes stopped
+    # everything else from writing (new drives, logins, the worker's own bookkeeping).
     step(3)
-    with db.tx(conn):
-        totals["hashed_pictures"] = photos.compute_hashes(conn, cache, check=lambda n, of: step(3, n, of))
+    totals["hashed_pictures"] = photos.compute_hashes(conn, cache, check=lambda n, of: step(3, n, of))
 
     step(4)
+    photos.find_relations(conn, cache, check=lambda n, of: step(4, n, of))
     with db.tx(conn):
-        rel = photos.find_relations(conn, cache, check=lambda n, of: step(4, n, of))
         groups = photos.build_groups(conn)
 
     step(5)
+    music.find_relations(conn, check=lambda n, of: step(5, n, of))
     with db.tx(conn):
-        music.find_relations(conn, check=lambda n, of: step(5, n, of))
         totals["songs"] = music.build_groups(conn)
         conn.execute("INSERT INTO meta (key, value) VALUES ('analyzed_rev', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rev,))

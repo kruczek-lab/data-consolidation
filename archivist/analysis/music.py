@@ -435,8 +435,8 @@ def _rel(ta: Track, tb: Track, kind: str, better: int | None, conf: str, score: 
 # ── the whole collection ───────────────────────────────────────────────────────
 def find_relations(conn: sqlite3.Connection, check=None) -> dict[str, int]:
     tracks = load_tracks(conn)
-    conn.execute(f"DELETE FROM relation WHERE kind IN ({','.join('?' * len(RELATIONS))})", RELATIONS)
     if len(tracks) < 2:
+        _save_relations(conn, [])
         return {}
     pairs: dict[tuple[int, int], int | None] = {}
     for key in ("audio_md5", "pcm_md5"):
@@ -484,14 +484,21 @@ def find_relations(conn: sqlite3.Connection, check=None) -> dict[str, int]:
         done += len(members)
         if check:
             check(done, len(tracks))
-    conn.executemany("INSERT OR REPLACE INTO relation (a, b, kind, better, confidence, score, details) "
-                     "VALUES (?,?,?,?,?,?,?)",
-                     [(r["a"], r["b"], r["kind"], r["better"], r["confidence"], r["score"], json.dumps(r["details"]))
-                      for r in found])
+    _save_relations(conn, found)
     counts: dict[str, int] = defaultdict(int)
     for r in found:
         counts[r["kind"]] += 1
     return dict(counts)
+
+
+def _save_relations(conn: sqlite3.Connection, found: list[dict]) -> None:
+    """The comparing above only reads; the catalog is held just for swapping in the results."""
+    with db.tx(conn):
+        conn.execute(f"DELETE FROM relation WHERE kind IN ({','.join('?' * len(RELATIONS))})", RELATIONS)
+        conn.executemany("INSERT OR REPLACE INTO relation (a, b, kind, better, confidence, score, details) "
+                         "VALUES (?,?,?,?,?,?,?)",
+                         [(r["a"], r["b"], r["kind"], r["better"], r["confidence"], r["score"], json.dumps(r["details"]))
+                          for r in found])
 
 
 def build_groups(conn: sqlite3.Connection) -> int:

@@ -671,6 +671,14 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
   killed, which job was running, and how big the catalog is. It only reads. If the worker
   is killed four times within two hours during the same job, that job is paused (Home and
   Jobs say so) instead of being started again; press Resume once the cause is fixed.
+- **Home says the background worker isn't running, is busy, or keeps hitting an error.**
+  - *Isn't running*: the worker process is gone. `sudo systemctl restart archivist-worker`;
+    if it comes back, `sudo journalctl -u archivist-worker -n 40` shows why.
+  - *Is busy*: it's running, but a long step (usually finding duplicates) is using the
+    catalog. New drives and scans wait for that step. Don't restart it: that starts the
+    step over.
+  - *Keeps hitting an error*: it's running, but each round stops at the error shown.
+    Restarting won't help; the journal command above shows the details.
 - **Setup stops at the catalog upgrade** ("Couldn't upgrade the catalog … migration …
   failed: …"). Each step of an upgrade is all or nothing, so the catalog is as it was
   before. The worker and web page stay stopped, because the new version can't use the

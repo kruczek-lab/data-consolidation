@@ -332,3 +332,60 @@ def test_a_resumed_deep_scan_counts_what_it_had_done(worker, dataset, monkeypatc
     run_until(worker, lambda: job(conn, jid)["state"] == "done")
     end = json.loads(job(conn, jid)["progress"])
     assert end["files_done"] == end["files_total"] == eligible
+
+
+def test_a_busy_worker_is_not_reported_as_stopped(cfg, dataset, monkeypatch):
+    """While a long step holds the catalog, the page says busy, not "isn't running"."""
+    from archivist import heartbeat
+    from archivist.web import views
+    monkeypatch.setattr(heartbeat, "EVERY_S", 0.1)
+    monkeypatch.setattr(heartbeat, "FRESH_S", 1.5)
+    monkeypatch.setattr(heartbeat, "STUCK_S", 2.5)
+    assert not heartbeat.read(cfg)["alive"]
+    assert views._worker_alert(None, heartbeat.read(cfg))["title"] == "The background worker isn't running"
+
+    w = Worker(cfg, poll=0.05, notifier=Notes())
+    w.conn.execute("PRAGMA busy_timeout=300")
+    stalls = w.watch_stalls
+
+    def writes():        # each round writes something, as starting a job or a new drive does
+        stalls()
+        w.conn.execute("UPDATE meta SET value=value WHERE key='catalog_rev'")
+    monkeypatch.setattr(w, "watch_stalls", writes)
+    t = threading.Thread(target=w.run_forever, daemon=True)
+    t.start()
+    other = db.connect(cfg.db_path)
+    try:
+        deadline = time.monotonic() + 10
+        while not heartbeat.read(cfg)["loop_at"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        st = heartbeat.read(cfg)
+        assert st["alive"] and not st["stuck"] and views._worker_alert(other, st) is None
+
+        other.execute("BEGIN IMMEDIATE")               # a job holding the catalog for a long step
+        time.sleep(4.5)
+        st = heartbeat.read(cfg)
+        assert st["alive"] and st["stuck"] and "locked" in (st["error"] or ""), st
+        alert = views._worker_alert(other, st)
+        assert alert["title"] == "The background worker is busy" and alert["level"] == "warn"
+        other.execute("ROLLBACK")
+
+        deadline = time.monotonic() + 5
+        while heartbeat.read(cfg)["stuck"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not heartbeat.read(cfg)["stuck"] and heartbeat.read(cfg)["error"] is None
+
+        # A round that fails for another reason is shown as an error, with the reason.
+        def broken():
+            raise ValueError("no such column: x")
+        monkeypatch.setattr(w, "watch_stalls", broken)
+        time.sleep(4)
+        alert = views._worker_alert(other, heartbeat.read(cfg))
+        assert alert["title"] == "The background worker keeps hitting an error"
+        assert "no such column: x" in alert["text"]
+    finally:
+        w.stopping.set()
+        w.wake.set()
+        t.join(10)
+    time.sleep(1.7)
+    assert not heartbeat.read(cfg)["alive"]

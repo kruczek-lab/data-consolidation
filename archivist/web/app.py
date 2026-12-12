@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
-from archivist import __version__, db, settings
+from archivist import __version__, db, heartbeat, settings
 from archivist.config import Config
 from archivist.jobs.queue import queue_job, request as job_request
 from archivist.notify import send_ntfy
@@ -686,7 +686,7 @@ def create_app(cfg: Config) -> FastAPI:
                     jobs_now = views.jobs(c, active_only=True, limit=50)
                     dev_rev = c.execute("SELECT count(*), coalesce(max(updated_at), '') FROM attached_device").fetchone()
                     ev = c.execute("SELECT coalesce(max(id), 0), coalesce(max(last_ts), '') FROM event").fetchone()
-                    alive, _ = views.worker_alive(c)
+                    alive = heartbeat.read(cfg)["alive"]
                     payload = {"jobs": jobs_now, "devices": list(dev_rev), "events": list(ev), "worker_alive": alive,
                                "dry_run": bool(settings.get(c, "dry_run"))}
                     if payload != last:

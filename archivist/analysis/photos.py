@@ -105,11 +105,14 @@ def compute_hashes(conn: sqlite3.Connection, cache: PreviewCache, check=None) ->
 
 
 def _save_hashes(conn: sqlite3.Connection, batch: list[tuple]) -> None:
-    for what, ph, dh, cid in batch:
-        if what == "video":
-            conn.execute("UPDATE video_meta SET phash=? WHERE content_id=?", (ph, cid))
-        elif conn.execute("UPDATE image_meta SET phash=?, dhash=? WHERE content_id=?", (ph, dh, cid)).rowcount == 0:
-            conn.execute("INSERT INTO image_meta (content_id, phash, dhash) VALUES (?,?,?)", (cid, ph, dh))
+    """Saved batch by batch (each its own short transaction): the pictures are decoded
+    without holding the catalog, and a run cut short keeps what it had done."""
+    with db.tx(conn):
+        for what, ph, dh, cid in batch:
+            if what == "video":
+                conn.execute("UPDATE video_meta SET phash=? WHERE content_id=?", (ph, cid))
+            elif conn.execute("UPDATE image_meta SET phash=?, dhash=? WHERE content_id=?", (ph, dh, cid)).rowcount == 0:
+                conn.execute("INSERT INTO image_meta (content_id, phash, dhash) VALUES (?,?,?)", (cid, ph, dh))
 
 
 # ── 2. candidates ──────────────────────────────────────────────────────────────
@@ -431,7 +434,6 @@ def find_relations(conn: sqlite3.Connection, cache: PreviewCache, check=None) ->
     if check:
         check(0, len(pairs))
 
-    conn.execute("DELETE FROM relation WHERE kind <> 'reencode'")
     found: list[tuple] = []
     counts: dict[str, int] = defaultdict(int)
     for n, (a, b) in enumerate(sorted(pairs)):
@@ -443,15 +445,22 @@ def find_relations(conn: sqlite3.Connection, cache: PreviewCache, check=None) ->
                       json.dumps({"signals": rel["signals"]})))
         if check and n % 200 == 0:
             check(n, len(pairs))
-    conn.executemany("INSERT OR REPLACE INTO relation (a, b, kind, better, confidence, score, details) "
-                     "VALUES (?,?,?,?,?,?,?)", found)
-    counts.update(_video_relations(conn))
+    videos = _video_relations(conn)
+    # Everything above only reads; the catalog is held just for swapping in the results.
+    with db.tx(conn):
+        conn.execute("DELETE FROM relation WHERE kind <> 'reencode'")
+        conn.executemany("INSERT OR REPLACE INTO relation (a, b, kind, better, confidence, score, details) "
+                         "VALUES (?,?,?,?,?,?,?)", found)
+        conn.execute("DELETE FROM relation WHERE kind='reencode'")
+        conn.executemany("INSERT OR REPLACE INTO relation (a, b, kind, better, confidence, score, details) "
+                         "VALUES (?,?,?,?,?,?,?)", videos)
+    if videos:
+        counts["reencode"] = len(videos)
     return dict(counts)
 
 
-def _video_relations(conn: sqlite3.Connection) -> dict[str, int]:
+def _video_relations(conn: sqlite3.Connection) -> list[tuple]:
     """Videos re-encoded or shrunk for sharing: same length, same opening picture."""
-    conn.execute("DELETE FROM relation WHERE kind='reencode'")
     vids = db.fetch_all(conn, "SELECT c.id, c.size, vm.duration_s, vm.width, vm.height, vm.phash FROM content c "
                               "JOIN video_meta vm ON vm.content_id=c.id WHERE vm.phash IS NOT NULL AND vm.duration_s > 1")
     vids.sort(key=lambda v: v["duration_s"])
@@ -471,9 +480,7 @@ def _video_relations(conn: sqlite3.Connection) -> dict[str, int]:
             found.append((a, b, "reencode", better, "medium", None, json.dumps({"signals": [
                 f"both {round(x['duration_s'])} s long with the same opening picture",
                 f"{x['width']}×{x['height']} and {y['width']}×{y['height']}"]})))
-    conn.executemany("INSERT OR REPLACE INTO relation (a, b, kind, better, confidence, score, details) "
-                     "VALUES (?,?,?,?,?,?,?)", found)
-    return {"reencode": len(found)} if found else {}
+    return found
 
 
 SAME_PICTURE = ("resave", "downscaled", "damaged_copy")

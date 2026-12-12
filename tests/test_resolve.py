@@ -91,7 +91,10 @@ def test_versions_never_lose_anything(case):
             e = next(e for e in edges if {e.a, e.b} == {i, best} and e.kind in engine.SAME_PICTURE + ("reencode",))
             assert e.confidence == "high" and e.better == best and rules["auto_drop"].get(e.kind)
             assert RANK[by[best].health] >= RANK[by[i].health]
-            assert d.status != "review" or d.review_reason == "changed"
+            # A copy left out by the rules isn't itself up for review; the group is only when another
+            # copy still waits for you (a likely but not certain re-save) or after a change.
+            waiting = any(m.suggested == "drop" and m.decision != "drop" for m in members.values())
+            assert d.status != "review" or d.review_reason == "changed" or (d.review_reason == "savings" and waiting)
     else:
         # Your choice wins wherever the safety rules allow it.
         for ref, want in choice.items():

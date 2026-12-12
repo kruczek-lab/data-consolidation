@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from datetime import datetime, timezone
 
-from archivist import db, settings
+from archivist import db, heartbeat, settings
 from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
 from archivist.devices import linkspeed, smart
 from archivist.integrity.grades import CHECKER_VERSION
@@ -55,10 +53,6 @@ def _short_date(iso: str | None) -> str:
     return t.astimezone().strftime("%-d %b %Y") if t else ""
 
 
-def worker_alive(conn: sqlite3.Connection) -> tuple[bool, str | None]:
-    row = conn.execute("SELECT value FROM meta WHERE key='worker_heartbeat'").fetchone()
-    t = parse_iso(row[0]) if row else None
-    return bool(t and (datetime.now(timezone.utc) - t).total_seconds() < 30), row[0] if row else None
 
 
 # ── jobs ───────────────────────────────────────────────────────────────────────
@@ -303,11 +297,34 @@ def totals(conn) -> dict:
     }
 
 
-def _alerts(conn, cards: list[dict], devs: list[dict], alive: bool) -> list[dict]:
+def _worker_alert(conn, worker: dict) -> dict | None:
+    if not worker["alive"]:
+        return {"level": "error", "kind": "worker", "title": "The background worker isn't running",
+                "text": "Scans won't start or continue until it is. On the server: sudo systemctl restart archivist-worker. "
+                        "If it keeps coming back, send the end of: sudo journalctl -u archivist-worker -n 40"}
+    if not worker["stuck"]:
+        return None
+    err = worker["error"] or ""
+    if err and "locked" not in err:
+        return {"level": "error", "kind": "worker", "title": "The background worker keeps hitting an error",
+                "text": f"It's running, but each round stops at: {err}. Restarting won't help; "
+                        "send the end of: sudo journalctl -u archivist-worker -n 40"}
+    busy = conn.execute("SELECT kind, progress FROM job WHERE state='running' "
+                        "ORDER BY volume_id IS NOT NULL, id LIMIT 1").fetchone()
+    what = f"“{KINDS.get(busy[0], busy[0])}”" if busy else "a long step"
+    if busy:
+        phase = json.loads(busy[1] or "{}").get("phase")
+        what += f" ({phase})" if phase else ""
+    return {"level": "warn", "kind": "worker", "title": "The background worker is busy",
+            "text": f"{what} is using the catalog. Newly plugged-in drives and new scans wait until that step is "
+                    "done. There's no need to restart it: that would start the step over."}
+
+
+def _alerts(conn, cards: list[dict], devs: list[dict], worker: dict) -> list[dict]:
     out = []
-    if not alive:
-        out.append({"level": "error", "kind": "worker", "title": "The background worker isn't running",
-                    "text": "Scans won't start or continue until it is. On the server: sudo systemctl restart archivist-worker"})
+    w = _worker_alert(conn, worker)
+    if w:
+        out.append(w)
     for d in devs:
         name = d["label"] or d["model"] or d["kname"]
         if d["state"] == "new":
@@ -507,14 +524,14 @@ def _copy_step(conn, size: str) -> dict:
 
 
 def status(conn, cfg) -> dict:
-    alive, beat = worker_alive(conn)
+    worker = heartbeat.read(cfg)
     cards = drives(conn)
     devs = devices(conn)
     active = jobs(conn, active_only=True, limit=50)
     events = db.fetch_all(conn, "SELECT id, last_ts, level, code, message, count FROM event ORDER BY last_ts DESC, id DESC LIMIT 12")
     return {
         "dry_run": bool(settings.get(conn, "dry_run")),
-        "worker": {"alive": alive, "heartbeat": beat},
+        "worker": worker,
         "dev_mode": cfg.fake_devices is not None,
         "totals": totals(conn),
         "health": health_views.counts(conn),
@@ -522,7 +539,7 @@ def status(conn, cfg) -> dict:
         "review": review_views.summary(conn),
         "music": _music(conn),
         "next_step": next_step(cards, devs, active, conn),
-        "alerts": _alerts(conn, cards, devs, alive),
+        "alerts": _alerts(conn, cards, devs, worker),
         "active_jobs": active,
         "devices": [d for d in devs if d["state"] not in ("matched", "destination", "ignored")],
         "activity": events,

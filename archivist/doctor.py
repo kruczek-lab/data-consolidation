@@ -219,9 +219,15 @@ class Doctor:
     def worker_running(self) -> Check | None:
         if not self.conn:
             return None
-        row = self.conn.execute("SELECT value FROM meta WHERE key='worker_heartbeat'").fetchone()
-        t = parse_iso(row[0]) if row else None
-        if t and (datetime.now(timezone.utc) - t).total_seconds() < 30:
+        from archivist import heartbeat
+        w = heartbeat.read(self.cfg)
+        if w["alive"] and w["stuck"] and w["error"] and "locked" not in w["error"]:
+            return Check("worker", "fail", "Background worker keeps hitting an error", w["error"],
+                         "journalctl -u archivist-worker -n 40")
+        if w["alive"] and w["stuck"]:
+            return Check("worker", "warn", "Background worker busy", "A long step is using the catalog; it carries "
+                         "on by itself.")
+        if w["alive"]:
             return Check("worker", "ok", "Background worker running", "Scans continue even with the browser closed.")
         return Check("worker", "fail", "Background worker not running", "Scans won't start or continue.",
                      "sudo systemctl restart archivist-worker, then check: journalctl -u archivist-worker")
