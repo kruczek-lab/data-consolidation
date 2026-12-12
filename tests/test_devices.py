@@ -315,3 +315,12 @@ def test_disk_images_the_system_uses_are_not_offered(tmp_path):
     mgr.refresh()
     # A real drive mounted elsewhere still says so; a system disk image doesn't appear at all.
     assert _states(conn) == {"sdc1": "error"}
+
+
+def test_blkid_names_lose_their_escaping():
+    """``blkid -o export`` writes ``LABEL=Backup\\ Plus``: the drive is called "Backup Plus"."""
+    from archivist.helper.service import blkid_value
+    assert blkid_value(r"Backup\ Plus") == "Backup Plus"
+    assert blkid_value(r"Tom\'s \$stuff \<2009\>") == "Tom's $stuff <2009>"
+    assert blkid_value(r"C:\\Data") == "C:\\Data"
+    assert blkid_value("NO NAME") == "NO NAME"

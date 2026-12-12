@@ -65,6 +65,7 @@ body {
   font-family: var(--font);
   font-size: 16px;
   line-height: 1.5;
+  overflow-wrap: break-word;      /* a long path or file name breaks rather than running out of its box */
 }
 a { color: var(--accent); }
 a:hover { color: var(--accent-ink); }
@@ -117,7 +118,8 @@ textarea { padding: 10px 12px; min-height: 120px; font-family: var(--mono); font
 input[type='checkbox'], input[type='radio'] { width: 18px; height: 18px; accent-color: var(--accent); }
 label.check { display: flex; gap: 10px; align-items: flex-start; min-height: 44px; padding-top: 10px; cursor: pointer; }
 
-.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 650; border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+/* Short badges stay on one line; a long one (a drive's health) wraps inside its card instead of spilling out. */
+.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 650; line-height: 1.35; border-radius: 14px; padding: 3px 10px; max-width: 100%; }
 .badge.good { color: var(--good); background: var(--good-bg); }
 .badge.warn { color: var(--warn); background: var(--warn-bg); }
 .badge.bad { color: var(--bad); background: var(--bad-bg); }

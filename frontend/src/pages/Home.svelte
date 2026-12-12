@@ -259,14 +259,17 @@
     color: var(--ink);
     text-decoration: none;
     min-height: 44px;
+    min-width: 0;
+    container-type: inline-size;
   }
   .big-ish {
     font-size: 22px;
     font-weight: 650;
   }
   .bytes-cell {
-    white-space: nowrap;
-    font-size: clamp(16px, 4.6vw, 22px);
+    /* "16.4 MB" or "1.2 TB" in a narrow tile: smaller type, and the unit can go on the next line. */
+    font-size: clamp(15px, 24cqi, 22px);
+    line-height: 1.2;
   }
   .bad-text {
     color: var(--bad);

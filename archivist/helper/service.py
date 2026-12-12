@@ -45,6 +45,13 @@ def default_runner(cmd: list[str]) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=f"{cmd[0]} isn't installed")
 
 
+
+def blkid_value(value: str) -> str:
+    """A value from ``blkid -o export``, which puts a backslash before spaces and shell
+    characters (``LABEL=Backup\\ Plus``): without them."""
+    return re.sub(r"\\(.)", r"\1", value)
+
+
 @dataclass
 class MountEntry:
     source: str
@@ -226,7 +233,7 @@ class HelperService:
         for line in (res.stdout or "").splitlines():
             key, _, value = line.partition("=")
             if key in ("TYPE", "UUID", "LABEL", "PART_ENTRY_UUID", "PART_ENTRY_TYPE", "PTUUID"):
-                blkid[key] = value
+                blkid[key] = blkid_value(value)
         return {"detected": signatures.detect(data), "entropy": round(signatures.entropy(data), 3),
                 "head_b64": base64.b64encode(data[:4096]).decode(), "blkid": blkid}
 

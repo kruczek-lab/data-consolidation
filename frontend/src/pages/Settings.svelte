@@ -293,4 +293,7 @@
     min-width: 72px;
     justify-content: center;
   }
+  .check-row > div {
+    min-width: 0;       /* so a long folder path wraps instead of widening the row */
+  }
 </style>
