@@ -115,8 +115,8 @@ def not_blank(fp: dict, what: str) -> str:
         shown = ", ".join(items[:3]) + " and more"
     else:
         shown = ", ".join(items[:3]) + (f" and {len(items) - 3} more" if len(items) > 3 else "")
-    return (f"This drive isn't blank: it has {shown}. Only a blank disk can become {what}, so nothing on it is "
-            f"mixed into the archive or written over. If nothing on it matters, format it (section 8 of the "
+    return (f"This drive isn't blank: it has {shown}. Only a blank disk can become {what}, so old files never "
+            f"get mixed in with the archive. If nothing on it matters, format it (section 8 of the "
             f"setup guide), then unplug it and plug it back in. If it holds old files, register it as a source.")
 
 
