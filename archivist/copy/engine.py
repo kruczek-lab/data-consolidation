@@ -158,6 +158,7 @@ def dest_present(conn, writer: DestWriter, vid: int | None = None) -> bool:
     if not dest or os.path.realpath(dest["mount_path"]) != writer.root:
         return False
     try:
+        writer.check_mounted()
         os.listdir(writer.root)
     except OSError:
         return False
@@ -501,7 +502,10 @@ class Copier:
                     h.update(chunk)
                     n += len(chunk)
                 got = h.digest()
-            except FileNotFoundError:
+            except FileNotFoundError as e:
+                # Gone because the disk was unplugged (its mount folder empties) isn't a bad copy.
+                if not dest_present(self.conn, self.writer, self.dest["volume_id"] if self.dest else None):
+                    raise dest_failure(self.ctx, self.writer, e, "Reading back", self.dest) from None
                 got, n = None, -1
             except OSError as e:
                 raise dest_failure(self.ctx, self.writer, e, "Reading back", self.dest) from None

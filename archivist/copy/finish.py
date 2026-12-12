@@ -38,7 +38,7 @@ from blake3 import blake3
 from archivist import db, settings
 from archivist.archive import disks as archive_disks, pack, supersede
 from archivist.catalog import Flags, log_event
-from archivist.copy.engine import approved_plan, disk_needed, open_destination
+from archivist.copy.engine import approved_plan, dest_failure, disk_needed, open_destination
 from archivist.jobs.context import JobContext, JobStopped
 from archivist.music import output as music_output
 from archivist.music.layout import PLAYLISTS
@@ -73,11 +73,6 @@ class Out:
                                 (self.dest["volume_id"], path)).fetchone()
         return bool(row) and row[0] == "generated"
 
-    def _who(self) -> str:
-        if self.dest.get("role") == "mirror":
-            return archive_disks.name(self.dest)
-        return f"archive disk {self.dest.get('set_no') or 1} “{self.dest['label']}”"
-
     def put(self, path: str, data: bytes) -> str:
         folder, _, name = path.rpartition("/")
         n = 2
@@ -91,10 +86,10 @@ class Out:
             for chunk in self.writer.read_chunks(path):
                 h.update(chunk)
         except OSError as e:
-            who = self._who()
-            if e.errno == 28:
-                raise JobStopped("destination_full", f"{who[0].upper()}{who[1:]} is full.") from None
-            raise JobStopped("destination_errors", f"Writing {path} on {who} failed: {e.strerror or e}.") from None
+            # Full, unplugged (waits for the disk) or failing.
+            if self.dest.get("role") == "mirror":
+                raise archive_disks.failure(self.ctx, self.dest, self.writer, e, f"Writing {path}") from None
+            raise dest_failure(self.ctx, self.writer, e, f"Writing {path}", self.dest) from None
         digest = blake3(data).digest()
         if h.digest() != digest:
             raise JobStopped("destination_errors", f"{path} didn't read back the same as it was written. "

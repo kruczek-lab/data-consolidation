@@ -357,6 +357,64 @@ def test_unplugged_destination_waits_and_carries_on(fresh, monkeypatch):
     assert control.status(conn)["finished"]
 
 
+def test_unplugged_while_reading_back_waits_for_the_disk(fresh, monkeypatch):
+    """Copies that vanish because the disk went away aren't bad copies: copying waits for it."""
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    monkeypatch.setattr(engine, "BATCH_FILES", 5)
+    monkeypatch.setattr(engine, "RECHECK_DELAY", 0.05)
+    real = safe_io.DestWriter.read_chunks
+    reads = {"n": 0}
+
+    def read_chunks(self, path, chunk=CHUNK):
+        if PARTIAL_PREFIX in str(path):
+            reads["n"] += 1
+            if reads["n"] == 7:
+                hw.unplug(kname)        # the cable comes out while a batch is being read back
+        return real(self, path, chunk)
+
+    monkeypatch.setattr(safe_io.DestWriter, "read_chunks", read_chunks)
+    control.start(conn)
+    run_until(w, lambda: control.status(conn)["waiting_for_destination"], timeout=60)
+    assert not control.status(conn)["paused"]
+    assert not conn.execute("SELECT count(*) FROM event WHERE code IN ('verify_failed', 'copy_destination_errors')"
+                            ).fetchone()[0]
+    assert not hw.dest_dir.exists()
+    hw.plug(kname)
+    _wait_idle(w)
+    _check_archive(w, hw)
+    assert control.status(conn)["finished"]
+
+
+def test_unplugged_while_writing_the_readme_waits_for_the_disk(fresh, monkeypatch):
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    monkeypatch.setattr(engine, "RECHECK_DELAY", 0.05)
+    real = safe_io.DestWriter.write_atomic
+    calls = {"n": 0}
+
+    def write_atomic(self, path, data, *a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            hw.unplug(kname)            # the cable comes out while the disk's own files are written
+        return real(self, path, data, *a, **kw)
+
+    monkeypatch.setattr(safe_io.DestWriter, "write_atomic", write_atomic)
+    control.start(conn)
+
+    def finish_job():
+        return db.fetch_one(conn, "SELECT * FROM job WHERE kind='finish' ORDER BY id DESC LIMIT 1")
+
+    run_until(w, lambda: (finish_job() or {}).get("state") in ("waiting_for_drive", "paused", "failed"), timeout=60)
+    job = finish_job()
+    assert job["state"] == "waiting_for_drive" and job["pause_reason"] == "destination", job
+    assert not hw.dest_dir.exists()
+    hw.plug(kname)
+    _wait_idle(w)
+    _check_archive(w, hw)
+    assert control.status(conn)["finished"]
+
+
 def _corrupt_readback(monkeypatch, limit, seen):
     real = safe_io.DestWriter.read_chunks
 

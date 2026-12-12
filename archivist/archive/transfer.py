@@ -177,7 +177,10 @@ class Transfer:
                         h.update(chunk)
                         n += len(chunk)
                     ok = h.digest() == p.expect and n == p.size
-                except FileNotFoundError:
+                except FileNotFoundError as e:
+                    # Gone because the disk was unplugged (its mount folder empties) isn't a bad copy.
+                    if not disks.still_there(self.conn, self.disk, self.writer):
+                        raise disks.failure(self.ctx, self.disk, self.writer, e, "Reading back") from None
                     ok = False
                 except OSError as e:
                     raise disks.failure(self.ctx, self.disk, self.writer, e, "Reading back") from None
@@ -202,7 +205,16 @@ class Transfer:
             raise
         self._name(good)
         for p in again:
-            self.write(p)          # once more; a second bad read-back counts towards stopping the job
+            # Once more; a second bad read-back counts towards stopping the job. If its bytes can't
+            # be read right now, it waits for the next run: the error is about this file, not the
+            # one whose write started this read-back, so it mustn't reach that caller.
+            try:
+                self.write(p)
+            except (ReadFailed, NotSame) as e:
+                why = "couldn't be read" if isinstance(e, ReadFailed) else "no longer reads as recorded"
+                log_event(self.conn, "warn", "copy_again_failed", f"{p.shown} didn't read back from "
+                          f"{disks.name(self.disk)} the same as it was written, and copying it again failed: "
+                          f"where it comes from {why}. It's tried again next time.", job_id=self.ctx.job_id)
 
     def _name(self, good: list[Piece]) -> None:
         named: list[tuple[Piece, str]] = []
