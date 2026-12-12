@@ -23,11 +23,13 @@ def run_purge(ctx: JobContext) -> str:
     writer = disks.writer_for(ctx, d)
     vid = d["volume_id"]
     before = ctx.params.get("before") or now_iso()
+    # What replaced a file may be on another disk of the same set (another archive disk).
     rows = db.fetch_all(conn, "SELECT a.id, a.dest_path, a.size, b.id AS by_id, b.state AS by_state, b.problem AS by_problem "
-                              "FROM archive_file a LEFT JOIN archive_file b ON b.id=a.superseded_by AND b.volume_id=a.volume_id "
+                              "FROM archive_file a LEFT JOIN archive_file b ON b.id=a.superseded_by AND b.volume_id IN "
+                              "(SELECT id FROM volume WHERE role=?) "
                               "WHERE a.volume_id=? AND a.state='superseded' AND a.superseded_at <= ? "
                               "AND substr(a.dest_path, 1, ?) = ? ORDER BY a.dest_path",
-                        (vid, before, len(disks.SUPERSEDED) + 1, disks.SUPERSEDED + "/"))
+                        (d["role"], vid, before, len(disks.SUPERSEDED) + 1, disks.SUPERSEDED + "/"))
     removed = removed_bytes = kept = 0
     ctx.report(force=True, phase="Removing replaced files", files_total=len(rows), files_done=0, disk=d["label"])
     batch: list[int] = []

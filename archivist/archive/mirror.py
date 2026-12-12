@@ -382,6 +382,11 @@ def _follow(conn, dvid: int, mvid: int) -> None:
             if m is None or bytes(m["blake3"]) != bytes(d["blake3"]):
                 continue
             by = by_copy.get(d["superseded_by"]) if d["superseded_by"] is not None else None
+            if by is None and d["superseded_by"] is not None:
+                # Replaced by a file on another archive disk: its copy is on whichever disk holds that one's copy.
+                by = db.fetch_one(conn, "SELECT id FROM archive_file WHERE copy_of=? AND volume_id IN "
+                                        "(SELECT id FROM volume WHERE role='mirror') ORDER BY id DESC LIMIT 1",
+                                  (d["superseded_by"],))
             want = {"state": d["state"], "reason": d["reason"], "superseded_at": d["superseded_at"],
                     "superseded_by": by["id"] if by else None}
             if any(m[k] != v for k, v in want.items()):

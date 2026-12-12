@@ -97,3 +97,61 @@ def test_a_repair_finds_good_copies_on_the_other_archive_disks(tmp_path):
     assert [(what, path) for what, path, _fid in now] == [
         ("the second copy “Copy”", str(tmp_path / "m" / "Files/a.txt").encode()),
         ("archive disk 2 “destination 2”", str(tmp_path / "d2" / "_Archivist/superseded/Files/b.txt").encode())]
+
+
+def test_a_replaced_file_can_be_removed_when_its_replacement_is_on_another_archive_disk(cfg, tmp_path):
+    """A later plan can put a file's replacement on another archive disk (copying fills them in
+    order): removing replaced files must accept a healthy replacement anywhere in the set."""
+    from archivist import settings
+    from archivist.archive.purge import run_purge
+    from archivist.jobs.context import JobContext
+    from archivist.jobs.queue import queue_job
+
+    conn = db.open_catalog(cfg.db_path)
+    a1, a2 = _disk(conn, "destination", 1, TB), _disk(conn, "destination", 2, TB)
+    root = tmp_path / "dest-1"
+    (root / "_Archivist" / "superseded" / "Files").mkdir(parents=True)
+    conn.execute("INSERT INTO attached_device (kname, dev_path, info, match_state, volume_id, mount_path, first_seen, "
+                 "updated_at) VALUES ('sdb1', '/dev/sdb1', '{}', 'destination', ?, ?, 'now', 'now')", (a1, str(root)))
+
+    def row(vid, path, state="ok", by=None, problem=None):
+        return conn.execute("INSERT INTO archive_file (volume_id, dest_path, blake3, size, kind, copied_at, verified_at, "
+                            "state, superseded_by, superseded_at, problem) VALUES (?, ?, ?, 10, 'copy', 'now', 'now', ?, "
+                            "?, '2026-01-01T00:00:00', ?)",
+                            (vid, path, bytes([len(path)]) * 32, state, by, problem)).lastrowid
+
+    elsewhere = row(a2, "Files/a.txt")                              # the replacement, on archive disk 2
+    damaged = row(a2, "Files/b.txt", problem="mismatch")            # one that read back wrong
+    old = {}
+    for name, by in (("a.txt", elsewhere), ("b.txt", damaged), ("c.txt", 999999)):
+        path = f"_Archivist/superseded/Files/{name}"
+        (root / path).write_bytes(b"old " + name.encode())
+        old[name] = row(a1, path, "superseded", by=by)
+    settings.put(conn, "dry_run", False)
+    jid = queue_job(conn, "purge", a1, params={"before": "2026-06-01T00:00:00"})
+    ctx = JobContext(conn, db.fetch_one(conn, "SELECT * FROM job WHERE id=?", (jid,)), cfg, None)
+    text = run_purge(ctx)
+    assert text.startswith("Removed 1 replaced file") and "Kept 2" in text, text
+    assert sorted(p.name for p in (root / "_Archivist" / "superseded" / "Files").iterdir()) == ["b.txt", "c.txt"]
+    assert not db.fetch_one(conn, "SELECT 1 FROM archive_file WHERE id=?", (old["a.txt"],))
+    conn.close()
+
+
+def test_the_second_copy_follows_a_replacement_on_another_archive_disk(tmp_path):
+    conn = _conn(tmp_path)
+    a1, a2 = _disk(conn, "destination", 1, TB), _disk(conn, "destination", 2, TB)
+    m1, m2 = _disk(conn, "mirror", 1, TB), _disk(conn, "mirror", 2, TB)
+
+    def row(vid, path, blake, state="ok", by=None, copy_of=None):
+        return conn.execute("INSERT INTO archive_file (volume_id, dest_path, blake3, size, kind, copied_at, verified_at, "
+                            "state, superseded_by, superseded_at, reason, copy_of) VALUES (?, ?, ?, 10, 'copy', 'now', "
+                            "'now', ?, ?, ?, ?, ?)", (vid, path, blake, state, by, "now" if by else None,
+                                                      "changed" if by else None, copy_of)).lastrowid
+
+    new = row(a2, "Files/a.txt", b"\x02" * 32)                     # the new version, on archive disk 2
+    old = row(a1, "_Archivist/superseded/Files/a.txt", b"\x01" * 32, "superseded", by=new)
+    new_copy = row(m2, "Files/a.txt", b"\x02" * 32, copy_of=new)
+    old_copy = row(m1, "Files/a.txt", b"\x01" * 32, copy_of=old)
+    mirror._follow(conn, a1, m1)
+    r = db.fetch_one(conn, "SELECT state, superseded_by FROM archive_file WHERE id=?", (old_copy,))
+    assert r == {"state": "superseded", "superseded_by": new_copy}
