@@ -35,20 +35,25 @@ from old iTunes libraries saved alongside.
 
 **The copy plan and copying (Phase 6).** The **Plan** screen shows where every file
 will go (photos by year and folder, music by artist and album, everything else in its
-own folders), what's left out and why, names changed for Windows, and whether the
-destination has room. A no-loss check confirms every file found is either in the plan
-or left out for a reason. You approve the plan; it's made again by itself when scans or
-decisions change. **Start copying** switches dry run off and copies the plan drive by
-drive, telling you which drive to plug in next. Every file is hashed as it's read,
-written, read back from the destination and checked before it counts; a file that
-reads differently from its scan is taken from another drive, or kept in quarantine if
-no drive has a good copy. Archived files are byte-for-byte the same as their sources
-(no tags are written), and the archive gets a README, a manifest with every file's
-BLAKE3 hash, and a report of what became of every file on every drive. Once a month (or
-when you ask) every file in the archive is read back and checked; damaged files are
-repaired from a second copy or a source drive, and an optional second disk is kept
-identical to the archive. Better copies found later move replaced files aside, never
-deleting them until you say so.
+own folders), what's left out and why, names changed for Windows, and how many archive
+disks it needs. The archive can span several blank disks of any size: they fill in
+order (music, then photos, then everything else), folders stay together where they fit,
+and the Plan screen shows what goes on each disk. A no-loss check confirms every file
+found is either in the plan or left out for a reason. You approve the plan; it's made
+again by itself when scans or decisions change. **Start copying** switches dry run off
+and copies the plan one archive disk at a time and drive by drive, telling you which
+drive or disk to plug in next. Every file is hashed as it's read, written, read back
+from the archive disk and checked before it counts; a file that reads differently from
+its scan is taken from another drive, or kept in quarantine if no drive has a good copy.
+Archived files are byte-for-byte the same as their sources (no tags are written), and
+every archive disk gets a README saying what's on it and on the others, a manifest of
+the whole archive with every file's BLAKE3 hash and disk, and a report of what became of
+every file on every drive. Once a month (or when you ask) every file in the archive is
+read back and checked; damaged files are repaired from the second copy, another archive
+disk or a source drive. An optional second copy keeps every archive disk's files on a
+second set of disks (one the same size per archive disk, or a bigger one holding
+several). Better copies found later move replaced files aside, never deleting them until
+you say so.
 
 - Design: [docs/DESIGN.md](docs/DESIGN.md)
 - Setup guide: [docs/SETUP.md](docs/SETUP.md)
@@ -69,6 +74,7 @@ To try it anywhere, with simulated drives and nothing real touched:
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/archivist dev --password demo-password     # http://127.0.0.1:8470
+.venv/bin/archivist dev --password demo-password --disk-mb 12   # small blank disks: the archive spans several
 ```
 
 ## Layout
@@ -76,12 +82,12 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 | Path | What |
 |---|---|
 | `archivist/safety/` | the only code that reads sources (read-only) or writes files (confined) |
-| `archivist/helper/` | the small root helper: read-only mounts, SMART, destination allowlist |
+| `archivist/helper/` | the small root helper: read-only mounts, SMART, the archive disks' allowlist |
 | `archivist/devices/` | probing drives, link speed, SMART verdicts, identity, attach/detach |
 | `archivist/scan/` | inventory walk, hashing (BLAKE3), junk/system-drive rules, per-drive totals |
 | `archivist/analysis/` | duplicates: units and libraries, duplicate folders, similar photos and videos (catalog and preview cache only) |
 | `archivist/music/` | music: fingerprints, frequency profile, copies of playlists and player libraries, the Music folder's layout, rebuilt playlists |
-| `archivist/archive/` | after copying: checking the archive, repairs, the second copy, replaced files |
+| `archivist/archive/` | the archive disks: packing them, checking, repairs, the second copy, replaced files |
 | `archivist/plan/` | the copy plan: what goes where, safe and unique names, photo folders, pre-flight checks |
 | `archivist/integrity/` | damage checks (JPEG, HEIC/PNG/TIFF, RAW, video, audio, documents), the read-once check runner, previews |
 | `archivist/worker.py`, `archivist/jobs/` | durable background jobs, resume after unplug or reboot |

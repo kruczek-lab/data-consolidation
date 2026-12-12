@@ -920,9 +920,10 @@ Archive/
   better copy of the same picture or song is in it, or be an old player's file. If
   anything else is missing, the plan carries an error and can't be approved: that
   would be a bug, and the screen says so.
-- **Pre-flight**, in order of importance: free space with the margin (5% of the disk
-  + 10 GB, in Settings; too little blocks approval, and it's checked again when
-  approving); files not scanned yet; suggestions not decided (both copies kept
+- **Pre-flight**, in order of importance: how many archive disks the plan needs, and how
+  many more to register (each keeps a margin of 5% of the disk + 10 GB free, in
+  Settings; see *Several archive disks* below); files bigger than a whole disk; files
+  not scanned yet; suggestions not decided (both copies kept
   meanwhile); paths over 250 characters (copied as they are); names changed for
   Windows, shortened or numbered; quarantine; flagged files; photo folders whose year
   is estimated or missing; files that can't be copied; worse copies left out; files
@@ -956,8 +957,8 @@ Archive/
   5. mark verified in a ledger row.
 
   A failure gets one retry, then falls back to another source, then is
-  reported. Destination full means pause and notify. A crash mid-item is
-  resumed safely.
+  reported. A full archive disk sends the rest to the next disk. A crash mid-item
+  is resumed safely.
 - **Files are never modified** (no tag writing, §4.6): an archived file's BLAKE3 is
   its source's, so verify compares it with the catalog directly.
 - **Verify job:** re-hashes the whole archive and reports mismatches, missing
@@ -1016,9 +1017,9 @@ Archive/
   `_Quarantine/<drive>/<original path>` and recorded, never dropped. A copy that
   doesn't read back right is removed and written again once; three such failures in a
   job stop it (`destination_errors`), since the destination may be failing. No space
-  (`ENOSPC`, or less than the margin left) pauses copying (`destination_full`) until
-  you resume. An unplugged destination makes the jobs wait and go on by themselves
-  when it's back. The writer remembers the disk its folder was on, and won't write once
+  (`ENOSPC`, or less than the margin left) sends what's left to the next archive disk
+  (see *Several archive disks* below; before that, it paused copying). An unplugged
+  destination makes the jobs wait and go on by themselves when it's back. The writer remembers the disk its folder was on, and won't write once
   that folder isn't on it any more, so nothing lands on the system disk in an empty
   mount folder.
 - **Names on the destination.** A file already at the planned name is kept: if its
@@ -1043,9 +1044,10 @@ Archive/
 **As built in Phase 6 (part 3): looking after the archive.** Code in `archivist/archive/`,
 schema in migration `0010_archive_care.sql`.
 
-- **Two archive disks.** A volume's role is `source`, `destination` or `mirror` (the
-  second copy); there is at most one of each archive role, and a mirror needs a
-  destination. A blank disk becomes the mirror the way the destination does (the Drives
+- **Archive disks and the second copy.** A volume's role is `source`, `destination` (an
+  archive disk) or `mirror` (a second-copy disk); since migration 0011 there can be
+  several of each (see *Several archive disks* below), and a mirror needs an archive
+  disk first. A blank disk becomes the mirror the way the destination does (the Drives
   page, the name typed twice); the root helper adds it to the writable list and mounts it
   at `mirror_root` (`/srv/archivist/mirror`), never at the other disk's mount point. Each
   archive disk has its own rows in `archive_file`; a mirror row's `copy_of` points at the
@@ -1112,6 +1114,85 @@ schema in migration `0010_archive_care.sql`.
   running job), with Check now, Repair, Update the second copy and Remove replaced files,
   and lists of the files that need repair (with where a good copy is, or which drive to
   connect), files not from Archivist and replaced files. Home lists archive problems.
+
+**As built: several archive disks.** Code in `archivist/archive/pack.py` and throughout
+`copy/` and `archive/`; schema in migration `0011_disk_sets.sql`. For 3–6 TB of sources
+and a drawer of 1 TB disks: the archive spans as many blank disks as it needs, of any
+sizes, and the second copy is a set of its own.
+
+- **Numbered disks.** `volume.set_no` numbers each role's disks from 1; registering
+  another blank disk gives it the next number. The root helper mounts archive disk *N*
+  at `dest_root/N` and second-copy disk *N* at `mirror_root/N` (`SLOT_RE`, 1–9999); a
+  disk mounted at the old single mount point is moved to its number, and `setup.sh`
+  unmounts the old mounts on update. The writer for one disk refuses every source mount
+  and every other archive disk's mount.
+- **One namespace.** `dest_path` stays one namespace across the archive disks: each path
+  is on exactly one disk, so copying every disk's folders into one place gives the whole
+  archive with nothing overwritten. Files already in the archive (on any disk) stay
+  where they are; the plan records which disk each is on (`plan_item.disk_no`).
+- **Packing (`pack.py`).** Disks fill forward in archive order: `Music`, `Photos`,
+  `Files`, `_Quarantine`, each in folder order (casefolded path parts). A folder that
+  fits on the current disk goes whole. One that doesn't fit and is at most 5% of a disk
+  moves whole to the next disk with room; a bigger one is split at its child folders,
+  recursively, never inside a folder's own files (an atomic item, like a photo library,
+  is one file here). Each disk keeps the margin (`dest_margin_percent` +
+  `dest_margin_gb`) plus room for its own files (64 MiB, or 2% of a small disk, plus
+  400 B per file in the archive). A file's room is its size rounded up to 4 KiB plus
+  1 KiB. Registered disks count with the free space seen when they were last connected
+  (`volume.free_bytes`, `fs_bytes`); disks not registered yet count at
+  `archive_disk_gb`, or (0) the size of the last disk registered, or 1000 GB. A file
+  bigger than any disk can hold gets no disk, is listed (pre-flight warning, not
+  blocking) and fails when copying reaches it. A million items pack in about 7 s.
+- **The plan.** `summary.disks` describes each disk: files, bytes, new files and bytes,
+  and for each top folder the first and last folder under it this plan puts there
+  (*Photos/ 1998 … 2013*, or *all of it*). The Plan page adds each disk's name, whether
+  it's registered and connected, and how far copying to it has got. The registered
+  disks and the size settings are part of an unapproved plan's basis, so registering a
+  disk packs it again; an approved plan is never made stale by them.
+- **Copying, one disk at a time.** The current disk is the lowest `disk_no` with items
+  left (`cover.current_disk`). The drive-swap planner gives out only that disk's items,
+  and copy jobs wait (`destination`) until that disk is registered and connected. The
+  first copy job on a disk packs what's left again with the disk's real free space
+  (`fit_disk`, once per plan, disk and volume). When the disk turns out to be full
+  (free space would drop below the margin, or `ENOSPC`), the copier repacks the rest
+  from the next disk on, keeping the files written and waiting to be read back
+  (`Copier.move_on`; event `disk_full`), and carries on: nothing pauses. When copying
+  moves past a disk, a `finish` job for that disk is queued (job volume = the disk), so
+  its own files are written while the next disk fills.
+- **Each disk's own files.** `README.txt` (archive disk *N* of *M*; what's on this disk
+  and on the others, by top folder and range; how to merge them), the manifest of the
+  whole archive with an `archive_disk` column, `every-file.csv.gz` with the disk of each
+  archived file, and `report.html` for the whole set with a table of the disks. The
+  quarantine page goes on the disk holding `_Quarantine` and links only its own files;
+  playlists go on the disk with most of the music. These are `disks.OWN_FILES`: one of
+  each on every disk, never copied from disk to disk. `meta.disk_files:<vid>` holds the
+  archive's mark when they were written (`finish.set_mark`); the worker queues a
+  `finish` job with `refresh` for a connected disk whose mark is out of date (after a
+  repair moved files aside, say), when copying isn't active and dry run is off. The
+  *Copying finished* notification only comes once nothing is left.
+- **The second copy as a set.** Each archive disk's copy sits whole on one second-copy
+  disk (`volume.copy_on`), so a lost disk of either set is replaced by one disk of the
+  other. `mirror.assign` gives each archive disk without one the first second-copy disk
+  with room for everything that archive disk can hold (its size less the margin, or what
+  it holds if more); a second-copy disk may use half its own margin, since disks sold as
+  the same size differ by a few MB. So equal disks pair up, and a disk twice the size
+  holds two archive disks' copies. An archive disk no second-copy disk has room for is
+  listed on the Archive page with the size to add. A mirror job copies from whichever of
+  its archive disks are connected (waiting otherwise), follows each one's ledger
+  (`_follow`), and writes the second-copy disk's own README and the whole manifest. The
+  fingerprint per archive disk is `meta.mirror_synced:<vid>` (and `…_at`); the worker
+  queues a mirror job when a connected second-copy disk is behind a connected archive
+  disk it holds.
+- **Repairs across the set.** A good copy is looked for on every other disk of both
+  roles (the second copy first, then other archive disks, where the same bytes may have
+  been kept or moved aside), then on source drives; a disk that has it but isn't
+  connected is named in *connect …*.
+- **Checks.** Each disk is checked by itself when connected and due. The Archive page
+  says which disk's check is due next, and with several disks suggests about 90 days
+  between checks for disks kept unplugged.
+- **Dev mode.** `archivist dev --disk-mb N` makes the simulated blank disks N MB each
+  (via `FakeHardware.fs_space`) and sets the GB margin to 0, so the split can be tried
+  in the browser; the test suite does the same with a fake capacity.
 
 ---
 
@@ -1835,15 +1916,20 @@ for read errors and stalls instead.
     - paths kept under 250 characters, so Explorer can open everything.
 
     The plan's pre-flight check shows each change (§4.7).
-- **Size.** For 2–4 TB of sources, a 6–8 TB disk holds the whole archive, with
-  room left for ddrescue images of the riskiest drives.
+- **Size.** One disk big enough for everything (for 2–4 TB of sources, a 6–8 TB
+  disk, with room left for ddrescue images of the riskiest drives), or several
+  smaller blank disks of any sizes: the archive is packed across them in order
+  (§4.8, *Several archive disks*). Only blank disks: a disk that already holds
+  files of yours is a source, never an archive disk.
 - **A second copy.** Once the old drives are retired, the archive is the only
-  copy. A *mirror* job (Phase 6) copies the archive to a second disk with the
-  same verification, and the verify job checks both (§4.8, part 3). Keep the two
-  disks in different places if you can.
-- **Registering it.** The first time you plug the new disk in, it's read-only
-  like every other disk (§2.1). Choose *Use as destination* in the UI and type
-  its label to confirm.
+  copy. A *mirror* job copies each archive disk whole onto a disk of the second
+  copy with the same verification, and the verify job checks every disk (§4.8,
+  part 3). A second-copy disk the same size as an archive disk holds one; a disk
+  twice the size holds two. Keep the two sets in different places if you can.
+- **Registering it.** The first time you plug a new disk in, it's read-only like
+  every other disk (§2.1). Choose *Use for the archive* (or *Use for the second
+  copy*) in the UI and type its name to confirm. It gets the next number in its
+  set.
 
 ---
 
@@ -1970,7 +2056,7 @@ every drive, with nothing copied yet.
 | **3. Duplicates** | Exact groups, units, atomic items, perceptual hashing and relations, bursts and edits, folder duplicates. Duplicates overview and Folder duplicates screens (read-only, "what we found"). | Scan two overlapping drives; look at "this folder is on both" and similar photos. |
 | **4. Resolution and review** | Rule chains, confidence, explanations, review queue (desktop and phone), bulk actions, spot-checks, undo, rule settings with a diff preview. | Let it auto-resolve, check the summary, do a few minutes of review on your phone. |
 | **5. Music** | Tags, fingerprints, version separation, quality preference, optional AcoustID/MusicBrainz, organization templates, art, playlists, Music screen. | Scan a messy music drive and walk through the before→after view. |
-| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine. Verify job. Mirror job to a second disk. Reports, manifest, archive README. (No tag writing: archived files stay byte-identical to their sources.) | Turn off dry-run on a small approved plan for one drive, then run verify. |
+| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine. Verify job. Mirror job to a second copy. Reports, manifest, archive README. The archive split across several blank disks, and a second copy made of disks of any size. (No tag writing: archived files stay byte-identical to their sources.) | Turn off dry-run on a small approved plan for one drive, then run verify. |
 
 ---
 
@@ -1995,6 +2081,10 @@ every drive, with nothing copied yet.
 11. Folder near-duplicates resolve to "best copy + union of extras".
 12. Archived files are byte-for-byte identical to their sources: tags are never
     written (Phase 6).
+13. The archive can span several blank disks, filled in order (music, photos, then
+    everything else), with folders kept whole where they fit. The second copy is
+    not tied to the archive disks' sizes: each archive disk's copy goes whole onto
+    one second-copy disk with room.
 
 ---
 

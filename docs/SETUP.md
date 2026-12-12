@@ -3,7 +3,7 @@
 This guide covers installing Archivist on the dedicated Linux PC, what the setup script
 changes and why, how to check the read-only protection yourself, and the jobs you do by
 hand for now: unlocking encrypted drives, imaging failing drives, and formatting the
-destination.
+archive disks.
 
 Phase 1 status: drives, health, scanning, catalog and search work. Nothing is ever
 copied yet; dry run is locked on.
@@ -101,8 +101,8 @@ The protection comes in layers, and any one of them would stop a write:
 4. **Single code path.** The app reads source files through one read-only code path. A
    test fails if any other code writes files.
 
-The only disks that can be written are the system disk and a destination you registered
-by typing its name.
+The only disks that can be written are the system disk and the archive disks you
+registered by typing their names.
 
 ## 5. Filesystems and encrypted drives
 
@@ -150,13 +150,13 @@ make an image with ddrescue. It reads the drive once, start to finish, and leave
 damaged spots until last. From then on, everything uses the image and the drive can
 rest.
 
-The image needs as much free space as the whole drive. The destination drive is a good
-place for it. Use the drive's device name in place of `sdX`, which the drive's page in
-the UI shows:
+The image needs as much free space as the whole drive. An archive disk with room is a
+good place for it (archive disk 1 is mounted at `/srv/archivist/dest/1`). Use the
+drive's device name in place of `sdX`, which the drive's page in the UI shows:
 
 ```sh
-sudo mkdir -p /srv/archivist/dest/_Archivist/images
-cd /srv/archivist/dest/_Archivist/images
+sudo mkdir -p /srv/archivist/dest/1/_Archivist/images
+cd /srv/archivist/dest/1/_Archivist/images
 sudo ddrescue -d -n  /dev/sdX maxtor160.img maxtor160.map   # pass 1: everything easy, fast
 sudo ddrescue -d -r3 /dev/sdX maxtor160.img maxtor160.map   # pass 2: retry the bad spots 3 times
 ```
@@ -191,9 +191,11 @@ If a drive keeps disconnecting on USB 3, check the kernel log with `dmesg`. Repe
 Disconnects under load can also come from too little power: a powered hub or dock fixes
 that.
 
-## 8. The destination drive (needed from Phase 6, and for off-PC catalog backups)
+## 8. The archive disks (needed from Phase 6, and for off-PC catalog backups)
 
-Format it as **NTFS** with a **GPT** partition table. Macs can then read it, Windows can
+The archive goes onto blank disks: one big enough for everything, or several smaller
+ones (any sizes; the Plan page says how many it needs once it's made). Format each as
+**NTFS** with a **GPT** partition table. Macs can then read it, Windows can
 read and write it, and the archive can't be changed by accident from a Mac.
 
 - **Easiest: format it on a Windows PC.** Open Disk Management, initialize the disk as
@@ -211,16 +213,26 @@ read and write it, and the archive can't be changed by accident from a Mac.
   sudo udevadm control --start-exec-queue
   ```
 
-Then unplug it and plug it back in. In the UI it appears as a new drive: choose **Use as
-the destination instead…** and type its name to confirm. That adds it to the writable
-list and mounts it at `/srv/archivist/dest`. Archivist refuses to use a drive it has
-already cataloged as a source.
+Then unplug it and plug it back in. In the UI it appears as a new drive: choose **Use for
+the archive instead…** and type its name to confirm. That adds it to the writable list
+and mounts it at `/srv/archivist/dest/1`; the next archive disk you register becomes
+disk 2 at `/srv/archivist/dest/2`, and so on. You can register the others now or when
+copying asks for them. Archivist refuses to use a drive it has already cataloged as a
+source. Write each disk's number on it: copying fills them in order, and each disk's
+README says which it is.
 
-**A second disk (recommended).** Once the old drives are retired, the archive is the only
-copy. A second blank disk, at least as big as the destination and formatted the same way,
-can be kept identical to it: plug it in, and on the Drives page choose **Use as the second
-copy instead…** (offered once a destination is registered). It's mounted at
-`/srv/archivist/mirror`. Keep the two disks in different places if you can.
+**A second copy (recommended).** Once the old drives are retired, the archive disks are
+the only copy. The second copy is a set of blank disks of its own, formatted the same
+way: plug one in, and on the Drives page choose **Use for the second copy instead…**
+(offered once an archive disk is registered). Each archive disk's copy goes whole onto
+one second-copy disk: a disk the same size as an archive disk holds one, a disk twice
+the size holds two. They're mounted at `/srv/archivist/mirror/1`, `/2`, and so on. Keep
+the two sets in different places if you can; until the second copy is made, keep your
+old drives.
+
+An earlier version mounted a single archive disk at `/srv/archivist/dest` itself (and
+the second copy at `/srv/archivist/mirror`). The setup script unmounts those when you
+update; the disks are mounted again at their numbers the next time they're seen.
 
 ## 9. Phone notifications (optional)
 
@@ -509,7 +521,7 @@ compilations) with examples that update as you type.
 
 ## 16. The copy plan and copying (Phase 6)
 
-Phase 6 copies everything that's kept onto the destination drive and checks every copy.
+Phase 6 copies everything that's kept onto the archive disks and checks every copy.
 The **Plan** screen shows where every file will go, what's left out and why, and lets
 you approve it; then **Start copying** copies it (see *Copying* below).
 
@@ -536,10 +548,19 @@ Each file is archived once. Identical copies come from the place the rules chose
   or space goes, `CON.txt` becomes `CON_.txt`. Two files that would get the same name
   (ignoring capitals) get ` (2)`. Very long paths are copied as they are, with a
   warning. The CSV lists every original name.
+- **Archive disks.** The plan packs the archive onto disks, filled in order: music
+  first, then photos, then everything else, each in folder order. A folder that fits on
+  a disk goes there whole; a big one is split between folders, never inside one, and the
+  folders simply continue on the next disk, so nothing clashes when you copy them all
+  into one place later. Each disk keeps 5% of its size plus 10 GB free (Settings). The
+  card lists each disk with what goes on it (for example *Photos/ 1998 … 2013*), and
+  whether it's registered and connected. Disks not registered yet are counted at the size
+  of the last one you registered (or set it in **Settings → Archive disk size**); you can
+  register them now or when copying asks. A file bigger than a whole disk is listed and
+  left out; it can't be split.
 - **Before copying** lists what's worth knowing, most important first. Red items block
-  approval: not enough space on the destination (with a margin of 5% of the disk plus
-  10 GB, changeable in Settings), or Archivist's own no-loss check finding a file that's
-  neither in the plan nor left out for a reason. That would be a bug: please tell me.
+  approval: Archivist's own no-loss check finding a file that's neither in the plan nor
+  left out for a reason. That would be a bug: please tell me.
 - **Browse** the archive folder by folder, or search it. **Worth a look** lists files in
   quarantine, flagged as possibly damaged, renamed, with long paths, or already in the
   archive. **Left out** says what isn't copied and why: worse copies, system clutter,
@@ -559,11 +580,14 @@ new file never takes their name.
 
 ### Copying
 
-With a plan approved and the destination registered and plugged in, the Plan page shows
+With a plan approved and archive disk 1 registered and plugged in, the Plan page shows
 **Copy and check**. **Start copying** asks once more, then switches dry run off: it's the
-only way dry run goes off. (After updating, run `sudo ./deploy/setup.sh` as usual: the
-root helper gains one command, emptying the destination's cache before copies are
-checked.)
+only way dry run goes off.
+
+- **One archive disk at a time.** Copying fills archive disk 1 first, then asks for
+  disk 2 (plug it in, or register a blank one on the Drives page), and so on. When a disk
+  is done its README, manifest and report are written, so you can put it away. If a disk
+  turns out to hold a little less than planned, what's left simply goes on the next one.
 
 - **Drive by drive.** The Plan page lists the drives still needed, in order: the one that
   can give the most first, drives in poor health last. Plug them in as you like: each
@@ -573,60 +597,66 @@ checked.)
   memory card) ask which is which when plugged in again, on the Drives page.
 - **Every file is checked.** It's hashed while it's read from the old drive and must
   match its scan; it's written under a temporary name (`.archivist-partial-…`), read back
-  from the destination once the cache is emptied, and only then given its name and
+  from the archive disk once the cache is emptied, and only then given its name and
   counted. A file that reads differently from its scan is taken from another drive; if
   no drive has a good copy, what was read goes to `_Quarantine`, never thrown away. A
   read error is tried again, then another drive is used.
-- **Nothing is replaced.** If a file is already at a name on the destination (copied by
+- **Nothing is replaced.** If a file is already at a name on an archive disk (copied by
   hand earlier, say), identical bytes are simply recorded; anything else stays as it is
   and the new file gets ` (2)`.
 - **Pause and resume** whenever you like; copying goes on where it stopped. Unplugging a
-  drive or the destination pauses it too, and it goes on by itself when the drive is
-  back; nothing half-written ever counts. If the destination fills up (or would go below
-  the margin in Settings), copying pauses: make room, then **Resume**. If copies keep
-  reading back wrong, copying stops and asks you to check the destination (chkdsk in
-  Windows) first.
+  drive or the archive disk pauses it too, and it goes on by itself when the disk is
+  back; nothing half-written ever counts. If copies keep reading back wrong, copying
+  stops and asks you to check the archive disk (chkdsk in Windows) first.
 - **Dry run back on** (Settings → Safety) pauses copying after the current file.
   Approving a newer plan needs copying paused; after that, press Start copying again.
 - **Files that need a look** on the Plan page lists anything that couldn't be copied or
   went to quarantine, with the reason.
 
-When it's done, Home says *The archive is complete*, and the destination holds, beside
-`Photos`, `Music`, `Files` and `_Quarantine`:
+When it's done, Home says *The archive is complete*, and each archive disk holds its part
+of `Photos`, `Music`, `Files` and `_Quarantine`, and:
 
 | File | What |
 |---|---|
-| `README.txt` | what's where, readable without Archivist |
-| `_Archivist/report.html` | totals per drive, and everything that went wrong |
-| `_Archivist/manifest.csv.gz` | every file in the archive: size, BLAKE3 hash, the drive and path it came from |
+| `README.txt` | which disk this is, what's on it and on the other disks, readable without Archivist |
+| `_Archivist/report.html` | the archive disks, totals per drive, and everything that went wrong |
+| `_Archivist/manifest.csv.gz` | every file in the whole archive: size, BLAKE3 hash, the archive disk it's on, the drive and path it came from |
 | `_Archivist/every-file.csv.gz` | every file on every drive and what became of it |
-| `_Quarantine/QUARANTINE.html` | the damaged files and why |
-| `Music/_Playlists/` | the rebuilt playlists and `library-history.csv` |
+| `_Quarantine/QUARANTINE.html` | the damaged files and why (on the disk that holds them) |
+| `Music/_Playlists/` | the rebuilt playlists and `library-history.csv` (on the disk with the music) |
 
-To check a file yourself, compare its BLAKE3 hash (`b3sum`) with the manifest.
+To check a file yourself, compare its BLAKE3 hash (`b3sum`) with the manifest. These
+files are written again by themselves when they fall out of date (after a repair, say)
+the next time the disk is connected.
 
 ### Looking after the archive
 
 The **Archive** page (in the menu on a computer; on a phone, linked from the Plan page and
-from Home when something needs a look) shows each archive disk: what it holds, free
-space, when it was last checked and when it's checked next.
+from Home when something needs a look) shows each archive disk and second-copy disk:
+what it holds, free space, when it was last checked and when it's checked next, and at
+the top, which disk's check is due next.
 
 - **Checking.** Every file is read back from the disk and compared with the hash taken
   when it was copied. It runs by itself every 30 days for each disk that's connected
-  (Settings → *Checking the archive*; 0 turns it off), or press **Check now**. It only
+  (Settings → *Checking the archive*; 0 turns it off), or press **Check now**. With
+  several disks kept unplugged in a drawer, checking each every 90 days or so is plenty:
+  plug in the one the Archive page says is due. It only
   reads, so it works in dry run too. A check cut short by unplugging goes on where it
   stopped. It also lists files on the disk that Archivist didn't put there; they're left
   alone. A problem found sends a notification, as does a monthly check that passes.
 - **Repair.** Files that are missing, changed or unreadable are listed with where a good
-  copy is. **Repair** takes it from the second copy, or from a connected source drive
-  with the same file; each must hash to the recorded value first. The damaged file is
+  copy is. **Repair** takes it from the second copy, another archive disk that has the
+  same file, or a connected source drive; each must hash to the recorded value first. The damaged file is
   moved to `_Archivist/superseded/` (never deleted) only as the good copy takes its
   place. If no good copy is connected, it says which drive to plug in.
-- **The second copy** is brought up to date by itself whenever both disks are connected
-  and something changed, and after copying finishes; **Update the second copy** does it
-  now. Every file is read from the destination and checked first, so damage on the
-  destination is never copied onto the second disk; it's then written, read back and
-  checked like any copy.
+- **The second copy** is brought up to date by itself whenever a second-copy disk is
+  connected with one of the archive disks it holds and something changed, and after
+  copying finishes; **Update it** does it now. Each archive disk's copy sits whole on one
+  second-copy disk (the card says which), every file at the same place. Every file is
+  read from its archive disk and checked first, so damage there is never copied on; it's
+  then written, read back and checked like any copy. Each second-copy disk gets its own
+  README and the whole archive's manifest. If no second-copy disk has room for an archive
+  disk, the page says so and how big a disk to add.
 - **Better copies found later.** If you scan another drive and approve a new plan, a file
   the plan no longer keeps (a better copy is now in the archive, or the same file is
   kept elsewhere) is moved to `_Archivist/superseded/<its old path>` when copying
@@ -665,11 +695,17 @@ and unplug them from the Drives page. It runs on any computer and touches nothin
 Add `--host 0.0.0.0` to reach it from a phone.
 Name and scan each drive, and once *Finding duplicates* has finished the **Plan** page can
 make a plan for them (about 200 files, with a few renamed and some in quarantine). To try
-copying, plug in the simulated *New archive disk* on the Drives page and choose **Use as
-the destination**; the copies land in the `destination` folder next to the simulated
-drives. Then plug in *Second blank disk* and choose **Use as the second copy** to try the
+copying, plug in the simulated *New archive disk* on the Drives page and choose **Use for
+the archive**; the copies land in the `destination` folder next to the simulated drives.
+Then plug in *Second blank disk* and choose **Use for the second copy** to try the
 Archive page; its copies land in the `mirror` folder. Changing or deleting a file in
 `destination` and pressing **Check now** shows what a damaged archive looks like.
+
+To try an archive split across several disks, add `--disk-mb 12`: the blank disks then
+hold 12 MB each (and two more blank disks are added), so the plan needs three of them.
+Register the first, make the plan, approve it and start copying; when disk 1 is done the
+Plan page asks for the next, and its copies land in `destination-2`. The simulated
+drives are kept next to the data folder, in `./dev-data-drives`.
 
 To try the Music screen, add `--music`. You then get three drives full of messy music
 instead: an old Windows PC with iTunes, Windows Media Player and Winamp; a laptop with
