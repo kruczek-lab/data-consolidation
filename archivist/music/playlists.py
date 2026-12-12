@@ -431,19 +431,21 @@ def _norm(s: str) -> str:
 
 # ── reading everything captured ────────────────────────────────────────────────
 def read_all(conn, check=None) -> dict:
-    """Read every captured playlist and iTunes library again, and look for their songs."""
-    conn.execute("DELETE FROM playlist_entry")
-    conn.execute("DELETE FROM playlist")
-    conn.execute("DELETE FROM library_track")
+    """Read every captured playlist and iTunes library again, and look for their songs.
+
+    Reading and matching only read the catalog; what they found is written at the end, in
+    one short transaction."""
+    out = _Out()
+    totals = {"playlists": 0, "entries": 0, "found": 0, "libraries": 0, "unreadable": 0}
     sources = conn.execute(
         "SELECT k.content_id, k.kind, min(f.id) FROM captured k JOIN file f ON f.content_id=k.content_id "
         "AND (f.flags & ?)=0 WHERE k.kind IN ('playlist','itunes_xml','winamp_list') GROUP BY k.content_id "
         "ORDER BY k.content_id", (NC,)).fetchall()
     if not sources:
+        out.write(conn)
         return {"playlists": 0, "entries": 0, "found": 0, "libraries": 0}
     finder = Finder(conn)
     names = _winamp_titles(conn, [s for s in sources if s[1] == "winamp_list"])
-    totals = {"playlists": 0, "entries": 0, "found": 0, "libraries": 0, "unreadable": 0}
     for i, (cid, kind, fid) in enumerate(sources):
         if check:
             check(i, len(sources))
@@ -456,14 +458,13 @@ def read_all(conn, check=None) -> dict:
             continue
         vol, name, ext, dpath, dir_id = f
         if kind == "itunes_xml":
-            _read_itunes(conn, cid, fid, vol, data, finder, totals)
+            _read_itunes(out, cid, fid, vol, data, finder, totals)
             continue
         stem = name.rsplit(".", 1)[0] if "." in name[1:] else name
         try:
             parsed = parse(data, ext)
         except Unreadable as e:
-            conn.execute("INSERT INTO playlist (content_id, file_id, format, name, error) VALUES (?,?,?,?,?)",
-                         (cid, fid, FORMATS.get(ext.lower(), ext.lower()), stem, str(e)))
+            out.broken.append((cid, fid, FORMATS.get(ext.lower(), ext.lower()), stem, str(e)))
             totals["unreadable"] += 1
             continue
         title = names.get((dir_id, name.casefold())) or parsed.title or stem
@@ -472,8 +473,36 @@ def read_all(conn, check=None) -> dict:
         for pos, e in enumerate(parsed.entries):
             hit = finder.find(e.raw, volume_id=vol, base=base, artist=e.artist, title=e.title)
             rows.append((pos, e.raw[:1000], e.hint[:300] or None, hit.content_id, hit.how, hit.status))
-        _save(conn, cid, fid, "", parsed.format, title, False, rows, totals)
+        _save(out, cid, fid, "", parsed.format, title, False, rows, totals)
+    out.write(conn)
     return totals
+
+
+class _Out:
+    """What read_all found, written in one go at the end."""
+
+    def __init__(self):
+        self.broken: list[tuple] = []          # playlists that couldn't be read
+        self.lists: list[tuple] = []           # (playlist row, its entries)
+        self.tracks: list[tuple] = []          # iTunes library tracks
+
+    def write(self, conn) -> None:
+        from archivist import db
+        with db.tx(conn):
+            conn.execute("DELETE FROM playlist_entry")
+            conn.execute("DELETE FROM playlist")
+            conn.execute("DELETE FROM library_track")
+            conn.executemany("INSERT INTO playlist (content_id, file_id, format, name, error) VALUES (?,?,?,?,?)",
+                             self.broken)
+            conn.executemany(
+                "INSERT OR REPLACE INTO library_track (library_id, track_id, location, content_id, how, name, artist, "
+                "album_artist, album, year, genre, disc, discs, track, tracks, compilation, rating, play_count, "
+                "skip_count, date_added, last_played) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", self.tracks)
+            for row, entries in self.lists:
+                pid = conn.execute("INSERT INTO playlist (content_id, file_id, list_key, format, name, smart, n_entries) "
+                                   "VALUES (?,?,?,?,?,?,?)", row).lastrowid
+                conn.executemany("INSERT INTO playlist_entry (playlist_id, pos, raw, hint, content_id, how, status) "
+                                 "VALUES (?,?,?,?,?,?,?)", [(pid, *r) for r in entries])
 
 
 def _winamp_titles(conn, lists) -> dict[tuple, str]:
@@ -490,22 +519,18 @@ def _winamp_titles(conn, lists) -> dict[tuple, str]:
     return out
 
 
-def _save(conn, cid, fid, key, fmt, name, smart, rows, totals) -> None:
-    pid = conn.execute("INSERT INTO playlist (content_id, file_id, list_key, format, name, smart, n_entries) "
-                       "VALUES (?,?,?,?,?,?,?)", (cid, fid, key, fmt, name[:200], int(smart), len(rows))).lastrowid
-    conn.executemany("INSERT INTO playlist_entry (playlist_id, pos, raw, hint, content_id, how, status) "
-                     "VALUES (?,?,?,?,?,?,?)", [(pid, *r) for r in rows])
+def _save(out: _Out, cid, fid, key, fmt, name, smart, rows, totals) -> None:
+    out.lists.append(((cid, fid, key, fmt, name[:200], int(smart), len(rows)), rows))
     totals["playlists"] += 1
     totals["entries"] += len(rows)
     totals["found"] += sum(1 for r in rows if r[5] in ("found", "ambiguous"))
 
 
-def _read_itunes(conn, cid, fid, vol, data, finder: Finder, totals) -> None:
+def _read_itunes(out: _Out, cid, fid, vol, data, finder: Finder, totals) -> None:
     try:
         tracks, lists = parse_itunes(data)
     except Unreadable as e:
-        conn.execute("INSERT INTO playlist (content_id, file_id, format, name, error) VALUES (?,?,?,?,?)",
-                     (cid, fid, "itunes", "iTunes library", str(e)))
+        out.broken.append((cid, fid, "itunes", "iTunes library", str(e)))
         totals["unreadable"] += 1
         return
     totals["libraries"] += 1
@@ -518,10 +543,7 @@ def _read_itunes(conn, cid, fid, vol, data, finder: Finder, totals) -> None:
         rows.append((cid, t.track_id, t.location[:1000], hit.content_id, hit.how, t.name, t.artist, t.album_artist,
                      t.album, t.year, t.genre, t.disc, t.discs, t.track, t.tracks, int(t.compilation), t.rating,
                      t.play_count, t.skip_count, t.date_added, t.last_played))
-    conn.executemany(
-        "INSERT OR REPLACE INTO library_track (library_id, track_id, location, content_id, how, name, artist, "
-        "album_artist, album, year, genre, disc, discs, track, tracks, compilation, rating, play_count, skip_count, "
-        "date_added, last_played) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    out.tracks.extend(rows)
     for pl in lists:
         entries = []
         for pos, tid in enumerate(pl.track_ids):
@@ -529,4 +551,4 @@ def _read_itunes(conn, cid, fid, vol, data, finder: Finder, totals) -> None:
             raw = t.location if t else f"(song {tid}, not in the library)"
             hint = " - ".join(x for x in ((t.artist, t.name) if t else ()) if x)
             entries.append((pos, raw[:1000], hint[:300] or None, hit.content_id, hit.how, hit.status))
-        _save(conn, cid, fid, pl.key, "itunes", pl.name, pl.smart, entries, totals)
+        _save(out, cid, fid, pl.key, "itunes", pl.name, pl.smart, entries, totals)

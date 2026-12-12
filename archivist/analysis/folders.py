@@ -356,10 +356,8 @@ def find_groups(conn: sqlite3.Connection, cat: Catalog, check=None) -> int:
     for x in list(parent):
         groups[find(x)].append(x)
 
-    conn.execute("DELETE FROM dgroup_member WHERE group_id IN (SELECT id FROM dgroup WHERE kind='folder')")
-    conn.execute("DELETE FROM dgroup WHERE kind='folder'")
     now = now_iso()
-    made = 0
+    rows: list[tuple[tuple, list[tuple]]] = []      # written at the end, in one short transaction
     ordered = [sorted((cat.dirs[i] for i in members), key=lambda d: (-d.sum_bytes, cat.volumes.get(d.volume_id, ""), d.path))
                for members in groups.values()]
     # Titles: the folder's name, or with its parent's when several groups would share it ("2009/Photos").
@@ -436,16 +434,19 @@ def find_groups(conn: sqlite3.Connection, cat: Catalog, check=None) -> int:
             text = f"“{name}” ({human_bytes(lead.sum_bytes)}) is {where}, nearly identical"
             text += (": " + "; ".join(notes) + ".") if notes else "."
         key = "|".join(sorted(f"{d.volume_id}:{d.path}" for d in dirs))
-        gid = conn.execute(
-            "INSERT INTO dgroup (kind, key, label, n_members, size_bytes, savings_bytes, confidence, explanation, "
-            "details, updated_at) VALUES ('folder',?,?,?,?,?,?,?,?,?)",
-            (key, label, len(dirs), lead.sum_bytes, savings, "medium" if label == "near" else "high", text,
-             json.dumps({"name": name, "union_files": len(union), "union_bytes": union_bytes}), now)).lastrowid
-        conn.executemany("INSERT INTO dgroup_member (group_id, ref_type, ref_id, role, details) VALUES (?, 'dir', ?, ?, ?)",
-                         [(gid, d.id, "largest" if i == 0 else "copy", json.dumps(details_by[d.id]))
-                          for i, d in enumerate(dirs)])
-        made += 1
-    return made
+        rows.append(((key, label, len(dirs), lead.sum_bytes, savings, "medium" if label == "near" else "high", text,
+                      json.dumps({"name": name, "union_files": len(union), "union_bytes": union_bytes}), now),
+                     [(d.id, "largest" if i == 0 else "copy", json.dumps(details_by[d.id])) for i, d in enumerate(dirs)]))
+    with db.tx(conn):
+        conn.execute("DELETE FROM dgroup_member WHERE group_id IN (SELECT id FROM dgroup WHERE kind='folder')")
+        conn.execute("DELETE FROM dgroup WHERE kind='folder'")
+        for group, members in rows:
+            gid = conn.execute(
+                "INSERT INTO dgroup (kind, key, label, n_members, size_bytes, savings_bytes, confidence, explanation, "
+                "details, updated_at) VALUES ('folder',?,?,?,?,?,?,?,?,?)", group).lastrowid
+            conn.executemany("INSERT INTO dgroup_member (group_id, ref_type, ref_id, role, details) "
+                             "VALUES (?, 'dir', ?, ?, ?)", [(gid, *m) for m in members])
+    return len(rows)
 
 
 def atomic_groups(conn: sqlite3.Connection) -> int:

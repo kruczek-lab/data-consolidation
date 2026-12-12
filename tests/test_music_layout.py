@@ -293,7 +293,7 @@ def test_a_layout_saved_by_older_rules_is_worked_out_again(cat, monkeypatch):
     first = conn.execute("SELECT value FROM meta WHERE key='music_layout'").fetchone()[0]
     calls = []
     real = layout.build
-    monkeypatch.setattr(layout, "build", lambda c: calls.append(1) or real(c))
+    monkeypatch.setattr(layout, "build", lambda c, **kw: calls.append(1) or real(c, **kw))
     layout.ensure(conn)
     assert calls == []
     monkeypatch.setattr(layout, "RULES", layout.RULES + 1)

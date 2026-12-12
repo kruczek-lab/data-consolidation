@@ -23,6 +23,7 @@ from archivist.catalog import NOT_CONTENT
 from archivist.util import EXT_KIND
 
 NC = int(NOT_CONTENT)
+CHUNK = 5000          # rows written per transaction
 
 ATOMIC_SUFFIXES = {
     ".photoslibrary": "photos_library", ".photolibrary": "photos_library", ".aplibrary": "photos_library",
@@ -94,34 +95,38 @@ def find_atomic_items(conn: sqlite3.Connection, volume_id: int) -> int:
     for dir_id, name in conn.execute("SELECT dir_id, name FROM file WHERE volume_id=?", (volume_id,)):
         files_in[dir_id].add(name.lower())
 
-    conn.execute("UPDATE file SET atomic_item_id=NULL WHERE volume_id=?", (volume_id,))
-    conn.execute("UPDATE dir SET atomic_item_id=NULL WHERE volume_id=?", (volume_id,))
-    conn.execute("DELETE FROM atomic_item WHERE volume_id=?", (volume_id,))
-    inside: dict[int, int] = {}                 # dir id -> atomic item id
-    found = 0
+    # Worked out first, then written in one short transaction: on a big drive the working out
+    # takes a while, and the catalog stays free meanwhile.
+    inside: dict[int, int] = {}                 # dir id -> the item's root dir id
+    roots: list[tuple[dict, str]] = []
     for d in dirs:                              # top-down: the outermost item wins
         if d["parent_id"] in inside:
             inside[d["id"]] = inside[d["parent_id"]]
             continue
         kind = _atomic_kind(d, {c["name"].lower() for c in children[d["id"]]}, files_in[d["id"]])
         if kind and d["parent_id"] is not None:
+            inside[d["id"]] = d["id"]
+            roots.append((d, kind))
+    by_root: dict[int, list[int]] = defaultdict(list)
+    for dir_id, root in inside.items():
+        by_root[root].append(dir_id)
+    with db.tx(conn):
+        conn.execute("UPDATE file SET atomic_item_id=NULL WHERE volume_id=? AND atomic_item_id IS NOT NULL", (volume_id,))
+        conn.execute("UPDATE dir SET atomic_item_id=NULL WHERE volume_id=? AND atomic_item_id IS NOT NULL", (volume_id,))
+        conn.execute("DELETE FROM atomic_item WHERE volume_id=?", (volume_id,))
+        for d, kind in roots:
             aid = conn.execute("INSERT INTO atomic_item (volume_id, root_dir_id, kind, name) VALUES (?,?,?,?)",
                                (volume_id, d["id"], kind, d["name"])).lastrowid
-            inside[d["id"]] = aid
-            found += 1
-    by_item: dict[int, list[int]] = defaultdict(list)
-    for dir_id, aid in inside.items():
-        by_item[aid].append(dir_id)
-    for aid, dir_ids in by_item.items():
-        for i in range(0, len(dir_ids), 500):
-            chunk = dir_ids[i:i + 500]
-            marks = ",".join("?" * len(chunk))
-            conn.execute(f"UPDATE dir SET atomic_item_id=? WHERE id IN ({marks})", (aid, *chunk))
-            conn.execute(f"UPDATE file SET atomic_item_id=? WHERE dir_id IN ({marks})", (aid, *chunk))
-        n, size = conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM file WHERE atomic_item_id=? AND (flags & ?)=0",
-                               (aid, NC)).fetchone()
-        conn.execute("UPDATE atomic_item SET n_files=?, n_bytes=? WHERE id=?", (n, size, aid))
-    return found
+            dir_ids = by_root[d["id"]]
+            for i in range(0, len(dir_ids), 500):
+                chunk = dir_ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(f"UPDATE dir SET atomic_item_id=? WHERE id IN ({marks})", (aid, *chunk))
+                conn.execute(f"UPDATE file SET atomic_item_id=? WHERE dir_id IN ({marks})", (aid, *chunk))
+            n, size = conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM file WHERE atomic_item_id=? "
+                                   "AND (flags & ?)=0", (aid, NC)).fetchone()
+            conn.execute("UPDATE atomic_item SET n_files=?, n_bytes=? WHERE id=?", (n, size, aid))
+    return len(roots)
 
 
 # ── units ──────────────────────────────────────────────────────────────────────
@@ -130,9 +135,6 @@ def find_units(conn: sqlite3.Connection, volume_id: int) -> int:
         "SELECT f.id, f.dir_id, f.name, f.ext, f.content_id, vm.duration_s, vm.live_photo_id FROM file f "
         "LEFT JOIN video_meta vm ON vm.content_id=f.content_id "
         "WHERE f.volume_id=? AND (f.flags & ?)=0 AND f.atomic_item_id IS NULL", (volume_id, NC))
-    conn.execute("UPDATE file SET unit_id=NULL WHERE volume_id=?", (volume_id,))
-    conn.execute("DELETE FROM unit_member WHERE unit_id IN (SELECT id FROM unit WHERE volume_id=?)", (volume_id,))
-    conn.execute("DELETE FROM unit WHERE volume_id=?", (volume_id,))
     groups: dict[tuple[int, str], list[tuple[dict, str]]] = defaultdict(list)
     for r in rows:
         stem, ext = _stem_ext(r["name"])
@@ -144,7 +146,7 @@ def find_units(conn: sqlite3.Connection, volume_id: int) -> int:
             groups[(r["dir_id"], (m.group(1) + m.group(2)).lower())].append((r, "edited"))
             continue
         groups[(r["dir_id"], stem.lower())].append((r, ext))
-    made = 0
+    units: list[tuple[int, str, str, list[tuple[dict, str]]]] = []
     seen: set[int] = set()
     for (dir_id, stem), members in groups.items():
         exts = [e for _, e in members]
@@ -175,20 +177,25 @@ def find_units(conn: sqlite3.Connection, volume_id: int) -> int:
         roles = [(m, role) for m, role in roles if m["id"] not in seen]
         if len(roles) < 2 or len(exts) < 2:
             continue
-        uid = conn.execute("INSERT INTO unit (volume_id, dir_id, kind, stem) VALUES (?,?,?,?)",
-                           (volume_id, dir_id, kind, stem)).lastrowid
-        for m, role in roles:
-            seen.add(m["id"])
-            conn.execute("INSERT OR IGNORE INTO unit_member (unit_id, file_id, role) VALUES (?,?,?)", (uid, m["id"], role))
-            conn.execute("UPDATE file SET unit_id=? WHERE id=?", (uid, m["id"]))
-        made += 1
-    return made
+        seen.update(m["id"] for m, _ in roles)
+        units.append((dir_id, kind, stem, roles))
+    with db.tx(conn):
+        conn.execute("UPDATE file SET unit_id=NULL WHERE volume_id=? AND unit_id IS NOT NULL", (volume_id,))
+        conn.execute("DELETE FROM unit_member WHERE unit_id IN (SELECT id FROM unit WHERE volume_id=?)", (volume_id,))
+        conn.execute("DELETE FROM unit WHERE volume_id=?", (volume_id,))
+        for dir_id, kind, stem, roles in units:
+            uid = conn.execute("INSERT INTO unit (volume_id, dir_id, kind, stem) VALUES (?,?,?,?)",
+                               (volume_id, dir_id, kind, stem)).lastrowid
+            conn.executemany("INSERT OR IGNORE INTO unit_member (unit_id, file_id, role) VALUES (?,?,?)",
+                             [(uid, m["id"], role) for m, role in roles])
+            conn.executemany("UPDATE file SET unit_id=? WHERE id=?", [(uid, m["id"]) for m, _ in roles])
+    return len(units)
 
 
 # ── categories ─────────────────────────────────────────────────────────────────
 def categorise(conn: sqlite3.Connection, volume_id: int) -> dict[str, int]:
     rows = conn.execute(
-        "SELECT f.id, f.kind, f.ext, f.unit_id, f.atomic_item_id, d.path, "
+        "SELECT f.id, f.kind, f.ext, f.unit_id, f.atomic_item_id, d.path, f.category, "
         "im.make, im.model, im.taken_at_source, vm.make, vm.model, vm.live_photo_id, "
         "am.artist, am.album, am.title, am.album_artist "
         "FROM file f JOIN dir d ON d.id=f.dir_id "
@@ -199,7 +206,7 @@ def categorise(conn: sqlite3.Connection, volume_id: int) -> dict[str, int]:
     unit_kinds = dict(conn.execute("SELECT id, kind FROM unit WHERE volume_id=?", (volume_id,)).fetchall())
     updates: list[tuple[str, int]] = []
     counts: dict[str, int] = defaultdict(int)
-    for (fid, kind, ext, unit_id, atomic, path, imake, imodel, isrc, vmake, vmodel, live_id,
+    for (fid, kind, ext, unit_id, atomic, path, before, imake, imodel, isrc, vmake, vmodel, live_id,
          artist, album, title, album_artist) in rows:
         parts = [p.lower() for p in (path or "").split("/") if p]
         cat = "files"
@@ -215,6 +222,11 @@ def categorise(conn: sqlite3.Connection, volume_id: int) -> dict[str, int]:
                     and (artist or album or title or album_artist or any(p in MUSIC_DIRS for p in parts)):
                 cat = "music"
         counts[cat] += 1
-        updates.append((cat, fid))
-    conn.executemany("UPDATE file SET category=? WHERE id=?", updates)
+        if cat != before:
+            updates.append((cat, fid))
+    # Only what changed, a few thousand at a time, so a first run on a big drive doesn't hold
+    # the catalog for long.
+    for i in range(0, len(updates), CHUNK):
+        with db.tx(conn):
+            conn.executemany("UPDATE file SET category=? WHERE id=?", updates[i:i + CHUNK])
     return dict(counts)

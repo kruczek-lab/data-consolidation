@@ -3,6 +3,7 @@ generator's ground truth (``Dataset.duplicates``)."""
 
 import json
 import random
+import sqlite3
 
 import pytest
 
@@ -270,3 +271,65 @@ def test_contained_folder_is_described(analysed):
     assert g["explanation"].startswith("Everything in “Lake 2011” on “wd2014”"), g["explanation"]
     assert "also in “Lake 2011” on “lacie”, which has 5 more files" in g["explanation"], g["explanation"]
     assert g["confidence"] == "high"
+
+
+def test_finding_duplicates_leaves_the_catalog_free_while_it_works(worker, dataset, monkeypatch):
+    """Each step works things out without holding the catalog: other writers (the worker
+    starting a job, a login) only ever wait a moment. Holding it for minutes made the worker
+    look stopped and blocked everything else."""
+    import threading
+    import time
+    from archivist.analysis import folders as F, photos as P, structure as S
+    from archivist.music import layout as L, playlists as PL
+    from archivist.plan import build
+    from tests.test_scan_e2e import scan_everything
+
+    scan_everything(worker, dataset)
+    run_until(worker, lambda: jobs_idle(worker.conn) and not worker.threads and build.ready(worker.conn) is None,
+              timeout=300)
+
+    # The expensive part of each step takes a while this time.
+    slowed: list[str] = []
+
+    def slow(mod, name):
+        real = getattr(mod, name)
+        state = {"first": True}
+
+        def wrapper(*a, **kw):
+            if state["first"]:
+                state["first"] = False
+                slowed.append(name)
+                time.sleep(1.0)
+            return real(*a, **kw)
+        monkeypatch.setattr(mod, name, wrapper)
+    for mod, name in ((S, "_atomic_kind"), (F, "_pair_kind"), (P, "classify"), (PL, "parse"), (L, "_buckets")):
+        slow(mod, name)
+
+    failures: list[str] = []
+    stop = threading.Event()
+
+    def writer():
+        c = db.connect(worker.cfg.db_path)
+        c.execute("PRAGMA busy_timeout=400")
+        while not stop.is_set():
+            try:
+                c.execute("UPDATE meta SET value=value WHERE key='catalog_rev'")
+            except sqlite3.OperationalError as e:
+                failures.append(str(e))
+            time.sleep(0.05)
+        c.close()
+
+    db.bump_catalog_rev(worker.conn)            # the catalog changed: look for duplicates again
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    try:
+        run_until(worker, lambda: db.fetch_one(worker.conn, "SELECT 1 FROM job WHERE kind='analyze' AND id > 1 "
+                                                            "AND state='running'") is not None, timeout=30)
+        run_until(worker, lambda: jobs_idle(worker.conn) and not worker.threads, timeout=300)
+    finally:
+        stop.set()
+        t.join(5)
+    job = db.fetch_one(worker.conn, "SELECT state, error FROM job WHERE kind='analyze' ORDER BY id DESC LIMIT 1")
+    assert job["state"] == "done", job
+    assert {"_atomic_kind", "_pair_kind", "classify", "_buckets"} <= set(slowed), slowed   # no playlists here
+    assert not failures, failures[:3]

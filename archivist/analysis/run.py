@@ -47,11 +47,13 @@ def run_analyze(ctx: JobContext) -> str:
 
     step(0)
     units = atomic = 0
+    # Each step below works things out without holding the catalog, then writes the result
+    # in short transactions of its own. A step that held it for minutes stopped everything
+    # else from writing meanwhile: starting jobs, new drives, logging in.
     for vid in volumes:
-        with db.tx(conn):
-            atomic += structure.find_atomic_items(conn, vid)
-            units += structure.find_units(conn, vid)
-            structure.categorise(conn, vid)
+        atomic += structure.find_atomic_items(conn, vid)
+        units += structure.find_units(conn, vid)
+        structure.categorise(conn, vid)
         ctx.check_stop()
     totals.update(atomic_items=atomic, units=units)
 
@@ -62,14 +64,11 @@ def run_analyze(ctx: JobContext) -> str:
         cat.save(conn, min_files=3)
 
     step(2)
+    totals["folder_groups"] = folders.find_groups(conn, cat, check=lambda: step(2))
     with db.tx(conn):
-        totals["folder_groups"] = folders.find_groups(conn, cat, check=lambda: step(2))
         totals["library_groups"] = folders.atomic_groups(conn)
     del cat
 
-    # The slow steps below read and compare without holding the catalog, and write their
-    # results in short transactions of their own: a step that held it for minutes stopped
-    # everything else from writing (new drives, logins, the worker's own bookkeeping).
     step(3)
     totals["hashed_pictures"] = photos.compute_hashes(conn, cache, check=lambda n, of: step(3, n, of))
 
@@ -86,8 +85,7 @@ def run_analyze(ctx: JobContext) -> str:
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rev,))
 
     step(6)
-    with db.tx(conn):
-        lists = playlists.read_all(conn, check=lambda n, of: step(6, n, of))
+    lists = playlists.read_all(conn, check=lambda n, of: step(6, n, of))
 
     step(7)
     decided = engine.resolve_all(conn, check=lambda: step(7))

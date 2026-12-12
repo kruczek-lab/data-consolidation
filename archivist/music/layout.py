@@ -381,8 +381,12 @@ def _cue_names(conn, dir_ids: set[int]) -> dict[int, list[tuple]]:
 
 
 # ── the layout ─────────────────────────────────────────────────────────────────
-def build(conn) -> dict:
-    """Work out where every archived song goes and write it to the catalog. Returns a summary."""
+def build(conn, *, meta_key: str | None = None) -> dict:
+    """Work out where every archived song goes and write it to the catalog. Returns a summary.
+
+    The working out only reads; the catalog is held just for writing the result (with
+    ``meta_key``, the saved layout's key is written in the same transaction)."""
+    from archivist import db
     tpl = templates(conn)
     songs = _load_songs(conn)
     itunes = _itunes_tags(conn)
@@ -495,18 +499,8 @@ def build(conn) -> dict:
     taken = {(s.folder + "/" + s.out).casefold() for s in placed}
     extras = _number_extras(extras, taken)
 
-    conn.execute("DELETE FROM music_place")
-    conn.executemany(
-        "INSERT INTO music_place (content_id, file_id, folder, name, album_key, status, tags_from, artist, "
-        "album_artist, album, year, disc, discs, track, title, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [(s.cid, s.fid, s.folder, s.out, s.key, s.status, s.tags_from, s.artist or None, s.folder_artist or None,
-          s.album or None, s.year, s.disc, s.discs, s.track, s.title or None, "; ".join(s.notes) or None)
-         for s in placed])
-    conn.execute("DELETE FROM music_extra")
-    conn.executemany("INSERT OR IGNORE INTO music_extra (content_id, file_id, role, folder, name, note) "
-                     "VALUES (?,?,?,?,?,?)", extras)
-    lists = _playlist_names(conn)
-    return {
+    list_names, lists = _playlist_names(conn)
+    summary = {
         "songs": len(placed),
         "albums": sum(1 for k in albums if buckets[k][0].status == "album"),
         "compilations": sum(1 for k in albums if buckets[k][0].status == "compilation"),
@@ -522,6 +516,23 @@ def build(conn) -> dict:
         "bytes": sum(s.size for s in placed),
         **lists,
     }
+    with db.tx(conn):
+        conn.execute("DELETE FROM music_place")
+        conn.executemany(
+            "INSERT INTO music_place (content_id, file_id, folder, name, album_key, status, tags_from, artist, "
+            "album_artist, album, year, disc, discs, track, title, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(s.cid, s.fid, s.folder, s.out, s.key, s.status, s.tags_from, s.artist or None, s.folder_artist or None,
+              s.album or None, s.year, s.disc, s.discs, s.track, s.title or None, "; ".join(s.notes) or None)
+             for s in placed])
+        conn.execute("DELETE FROM music_extra")
+        conn.executemany("INSERT OR IGNORE INTO music_extra (content_id, file_id, role, folder, name, note) "
+                         "VALUES (?,?,?,?,?,?)", extras)
+        conn.execute("UPDATE playlist SET out_name=NULL, same_as=NULL WHERE out_name IS NOT NULL OR same_as IS NOT NULL")
+        conn.executemany("UPDATE playlist SET out_name=?, same_as=? WHERE id=?", list_names)
+        if meta_key is not None:
+            conn.execute("INSERT INTO meta (key, value) VALUES ('music_layout', ?) ON CONFLICT(key) "
+                         "DO UPDATE SET value=excluded.value", (json.dumps({"key": meta_key, "summary": summary}),))
+    return summary
 
 
 def _most_common(values: list, prefer_low: bool = False):
@@ -674,7 +685,7 @@ def kept_content(conn) -> dict[int, int]:
     return out
 
 
-def _playlist_names(conn) -> dict:
+def _playlist_names(conn) -> tuple[list[tuple], dict]:
     """Each readable playlist's file name in Music/_Playlists/. A playlist with the same name
     and the same songs as another (from a second drive, or an older copy of the library)
     is written once."""
@@ -705,9 +716,7 @@ def _playlist_names(conn) -> dict:
         names.add(out.casefold())
         updates.append((out, None, pid))
         written += 1
-    conn.execute("UPDATE playlist SET out_name=NULL, same_as=NULL")
-    conn.executemany("UPDATE playlist SET out_name=?, same_as=? WHERE id=?", updates)
-    return {"playlists": written}
+    return updates, {"playlists": written}
 
 
 # ── keeping it current ─────────────────────────────────────────────────────────
@@ -724,7 +733,6 @@ def state_key(conn) -> str:
 
 def ensure(conn, *, force: bool = False) -> dict:
     """The layout's summary, rebuilt first if anything changed since it was worked out."""
-    from archivist import db
     key = state_key(conn)
     row = conn.execute("SELECT value FROM meta WHERE key='music_layout'").fetchone()
     if row and not force:
@@ -734,11 +742,7 @@ def ensure(conn, *, force: bool = False) -> dict:
                 return saved["summary"]
         except (ValueError, KeyError, TypeError):
             pass
-    with db.tx(conn):
-        summary = build(conn)
-        conn.execute("INSERT INTO meta (key, value) VALUES ('music_layout', ?) ON CONFLICT(key) "
-                     "DO UPDATE SET value=excluded.value", (json.dumps({"key": key, "summary": summary}),))
-    return summary
+    return build(conn, meta_key=key)
 
 
 def _n(n: int, one: str, many: str | None = None) -> str:
