@@ -671,6 +671,18 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
   killed, which job was running, and how big the catalog is. It only reads. If the worker
   is killed four times within two hours during the same job, that job is paused (Home and
   Jobs say so) instead of being started again; press Resume once the cause is fixed.
+- **Setup stops at the catalog upgrade** ("Couldn't upgrade the catalog … migration …
+  failed: …"). Each step of an upgrade is all or nothing, so the catalog is as it was
+  before. The worker and web page stay stopped, because the new version can't use the
+  old catalog. What the end of the message means:
+  - *database is locked*: something else had the catalog open for more than five
+    minutes. Run the setup script again; it stops the worker and web page first.
+  - *readonly database* or *unable to open database file*: a catalog file belongs to
+    the wrong account. Setup gives the catalog files back to `archivist`, so running it
+    again usually fixes this; `ls -l /var/lib/archivist` shows who owns what.
+  - *database or disk is full*: free some space on the internal SSD (`df -h /var/lib`).
+  - Anything else: leave the catalog as it is, keep the message, and get help with it.
+    Older copies of the catalog are in `/var/lib/archivist/backups`.
 - **Forgot the password.** Run `sudo archivist set-password`. Everyone is logged out.
 - **An account called archivist.** Archivist's services run as a user named
   `archivist`. If that's also the account you log in with (the name chosen while

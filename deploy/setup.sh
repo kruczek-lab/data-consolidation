@@ -83,6 +83,13 @@ note "source drives appear under $SRV/src (read-only); the destination under $SR
 # ── 3. Archivist itself ──────────────────────────────────────────────────────────
 bold "3/9 Installing Archivist into $PREFIX"
 [[ -f "$REPO/archivist/web/static/index.html" ]] || die "The web UI build is missing from the repository (archivist/web/static)."
+# Stop the worker and the web page while their code is replaced and the catalog upgraded,
+# so nothing half-old uses the catalog meanwhile. Jobs pause and carry on after step 7.
+for svc in archivist-worker archivist-web; do
+  if systemctl is-active --quiet "$svc" 2>/dev/null; then
+    systemctl stop "$svc" && note "stopped $svc for the update"
+  fi
+done
 python3 -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install -q --upgrade pip
 "$PREFIX/venv/bin/pip" install -q --upgrade "$REPO"
@@ -191,7 +198,14 @@ fi
 bold "7/9 Installing and starting the services"
 install -m 0644 "$REPO"/deploy/systemd/archivist-*.service /etc/systemd/system/
 systemctl daemon-reload
-sudo -u "$SVC_USER" "$PREFIX/venv/bin/archivist" init | sed 's/^/   /'
+# The catalog belongs to the service user; a copy opened as root (by hand) can leave a
+# file it can't write, and then the upgrade below fails.
+while IFS= read -r f; do
+  chown "$SVC_USER:$SVC_USER" "$f" && note "gave $f back to $SVC_USER (it belonged to someone else)"
+done < <(find "$DATA" -maxdepth 1 -name 'catalog.db*' ! -user "$SVC_USER" 2>/dev/null)
+if ! sudo -u "$SVC_USER" "$PREFIX/venv/bin/archivist" init 2>&1 | sed 's/^/   /'; then
+  die "The catalog couldn't be upgraded; the reason is on the line above. Nothing in it was changed, and the worker and web page stay stopped until it can be. See \"Setup stops at the catalog upgrade\" in docs/SETUP.md."
+fi
 for svc in archivist-helper archivist-worker archivist-web; do
   systemctl enable "$svc" >/dev/null 2>&1
   systemctl restart "$svc"

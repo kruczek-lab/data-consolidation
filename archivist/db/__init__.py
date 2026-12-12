@@ -67,20 +67,56 @@ def schema_version(conn: sqlite3.Connection) -> int:
     return row[0] or 0
 
 
+MIGRATE_WAIT_MS = 300_000   # an upgrade waits up to 5 minutes for others to finish writing
+
+
+def _statements(sql: str) -> Iterator[str]:
+    """Split a migration into single statements (comments and triggers kept whole)."""
+    buf = ""
+    for piece in sql.split(";"):
+        buf += piece + ";"
+        if sqlite3.complete_statement(buf):
+            if buf.strip(" \t\r\n;"):
+                yield buf
+            buf = ""
+    rest = buf[:-1]
+    if "".join(line.split("--", 1)[0] for line in rest.splitlines()).strip():
+        raise ValueError("a statement is missing its closing semicolon")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
-    """Apply pending migrations. Each one runs in its own transaction."""
+    """Apply pending migrations. Each one runs in its own transaction.
+
+    The version is read again after the write lock is taken, so when two processes upgrade
+    at once (setup and a service starting), the second waits and then skips what the first
+    applied instead of failing on it.
+    """
     with _migrate_lock:
         current = schema_version(conn)
-        for version, name, sql in _migrations():
-            if version <= current:
-                continue
-            try:
-                conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nINSERT INTO schema_version (version) VALUES ({version});\nCOMMIT;")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise RuntimeError(f"migration {name} failed") from None
-            current = version
+        pending = [m for m in _migrations() if m[0] > current]
+        if not pending:
+            return current
+        wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout={MIGRATE_WAIT_MS}")
+        try:
+            for version, name, sql in pending:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    current = schema_version(conn)
+                    if version <= current:
+                        conn.execute("ROLLBACK")
+                        continue
+                    for stmt in _statements(sql):
+                        conn.execute(stmt)
+                    conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
+                    conn.execute("COMMIT")
+                except Exception as e:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise RuntimeError(f"migration {name} failed: {e}") from None
+                current = version
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={int(wait)}")
         return current
 
 

@@ -7,6 +7,7 @@ import getpass
 import json
 import logging
 import signal
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -191,7 +192,11 @@ def cmd_init(args) -> int:
     cfg = _cfg(args)
     _as_service_user(cfg)
     cfg.ensure_dirs()
-    conn = db.open_catalog(cfg.db_path)
+    try:
+        conn = db.open_catalog(cfg.db_path)
+    except (RuntimeError, sqlite3.Error) as e:
+        print(f"Couldn't upgrade the catalog at {cfg.db_path}: {e}", file=sys.stderr)
+        return 1
     print(f"Catalog ready at {cfg.db_path} (schema version {db.schema_version(conn)})")
     return 0
 
