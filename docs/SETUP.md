@@ -666,6 +666,11 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
 - **The web page won't load from the phone.** Check that both devices are on the same
   network. Run `sudo systemctl status archivist-web`, and `sudo ufw status` if you use
   ufw.
+- **"Out of memory: Killed process … (archivist)" on the console.** Run
+  `sudo ./deploy/memory-report.sh` from the repository folder: it shows which service was
+  killed, which job was running, and how big the catalog is. It only reads. If the worker
+  is killed four times within two hours during the same job, that job is paused (Home and
+  Jobs say so) instead of being started again; press Resume once the cause is fixed.
 - **Forgot the password.** Run `sudo archivist set-password`. Everyone is logged out.
 - **An account called archivist.** Archivist's services run as a user named
   `archivist`. If that's also the account you log in with (the name chosen while

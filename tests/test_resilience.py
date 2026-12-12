@@ -13,6 +13,7 @@ from archivist.devices.fake import FakeHardware
 from archivist.jobs import context as jobctx
 from archivist.jobs.queue import queue_job, request
 from archivist.scan import hashing
+from archivist import worker as worker_mod
 from archivist.worker import Worker
 from tests.conftest import Notes, jobs_idle, register_attached, run_until
 
@@ -268,3 +269,29 @@ def test_smart_mode_confirms_matches_on_reconnect(worker, dataset):
     run_until(worker, lambda: db.fetch_one(conn, "SELECT hash_state FROM file WHERE id=?", (iso["id"],))["hash_state"] == "full")
     iso = db.fetch_one(conn, "SELECT * FROM file WHERE id=?", (iso["id"],))
     assert iso["content_id"] == lap_iso["content_id"]
+
+
+def test_a_job_the_worker_keeps_dying_in_is_paused_not_restarted(cfg, dataset, monkeypatch):
+    """Killed again and again mid-job (out of memory, say): after a few restarts within two
+    hours, the job is paused with an explanation instead of being started yet again."""
+    hw = FakeHardware(dataset.root)
+    only(hw, "wd2014")
+    w = Worker(cfg, poll=0.05, notifier=Notes())
+    vid = register_attached(w)["wd2014"]
+    jid = queue_job(w.conn, "inventory", vid)
+    for n in range(1, worker_mod.CRASH_LIMIT):
+        w.conn.execute("UPDATE job SET state='running' WHERE id=?", (jid,))
+        assert w.recover() == 1
+        assert job(w.conn, jid)["state"] == "queued", n
+    w.conn.execute("UPDATE job SET state='running' WHERE id=?", (jid,))
+    w.recover()
+    j = job(w.conn, jid)
+    assert (j["state"], j["pause_reason"]) == ("paused", "crashed")
+    msg = w.conn.execute("SELECT message FROM event WHERE code='job_crash_loop'").fetchone()[0]
+    assert "wd2014" in msg and "memory" in msg
+    run_until(w, lambda: True)
+    assert job(w.conn, jid)["state"] == "paused"
+    # Resume is yours to press; restarts long ago don't count against it.
+    w.conn.execute("UPDATE event SET first_ts='2000-01-01T00:00:00+00:00' WHERE code='job_recovered'")
+    from_ui(w, jid, "resume")
+    run_until(w, lambda: job(w.conn, jid)["state"] == "done")

@@ -17,7 +17,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from archivist import db, settings
 from archivist.backup import backup_catalog
@@ -46,6 +46,10 @@ def run_backup(ctx: JobContext) -> str:
 
 
 CATALOG_JOBS = ("analyze", "resolve", "plan")
+CRASH_LIMIT = 4               # restarts mid-job within the window before the job is paused instead
+CRASH_WINDOW_S = 2 * 3600
+JOB_NOUNS = {"inventory": "scan", "hash": "scan", "analyze": "search for duplicates", "resolve": "deciding what to keep",
+             "plan": "copy plan", "copy": "copying", "finish": "finishing the archive", "backup": "catalog backup"}
 COPY_JOBS = ("copy", "finish")
 JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze,
              "resolve": run_resolve, "plan": run_plan, "copy": run_copy, "finish": run_finish}
@@ -84,8 +88,25 @@ class Worker:
             clear_staging(self.cfg)            # copies of files from checks that were cut short
         except OSError as e:
             log.warning("couldn't clear the staging folder: %s", e)
-        rows = db.fetch_all(self.conn, "SELECT id, volume_id FROM job WHERE state='running'")
+        rows = db.fetch_all(self.conn, "SELECT j.id, j.kind, j.volume_id, v.label FROM job j "
+                                       "LEFT JOIN volume v ON v.id=j.volume_id WHERE j.state='running'")
+        since = (datetime.now(timezone.utc) - timedelta(seconds=CRASH_WINDOW_S)).isoformat(timespec="seconds")
         for r in rows:
+            before = self.conn.execute("SELECT count(*) FROM event WHERE code='job_recovered' AND job_id=? "
+                                       "AND first_ts>?", (r["id"], since)).fetchone()[0]
+            if before + 1 >= CRASH_LIMIT:
+                # The worker keeps dying during this job (most likely the PC running out of memory):
+                # starting it again would only do the same, so it waits for you instead.
+                self.conn.execute("UPDATE job SET state='paused', pause_reason='crashed', requested=NULL WHERE id=?",
+                                  (r["id"],))
+                what = JOB_NOUNS.get(r["kind"], r["kind"])
+                of = f" of “{r['label']}”" if r["label"] else ""
+                text = (f"Archivist stopped unexpectedly {before + 1} times in {CRASH_WINDOW_S // 3600} hours during the "
+                        f"{what}{of}, so it's paused rather than started again. This usually means the PC ran out of "
+                        "memory. Press Resume to try again, and please report it.")
+                log_event(self.conn, "error", "job_crash_loop", text, job_id=r["id"], volume_id=r["volume_id"])
+                self.notify("drive_errors", f"{r['label'] or 'Archivist'}: {what} paused", text)
+                continue
             self.conn.execute("UPDATE job SET state='queued', pause_reason='restart', requested=NULL WHERE id=?", (r["id"],))
             log_event(self.conn, "info", "job_recovered", "Picking up a scan that was interrupted by a restart.",
                       job_id=r["id"], volume_id=r["volume_id"])

@@ -34,6 +34,8 @@ PAUSE_LABELS = {
     "io_errors": "Paused because the drive returned several read errors in a row. It may be failing.",
     "restart": "Resuming after a restart.",
     "shutdown": "Paused while the service was stopping. It resumes on its own.",
+    "crashed": "Paused because Archivist stopped unexpectedly several times while doing this, most likely for lack "
+               "of memory. Press Resume to try again, and please report it.",
 }
 COPY_PAUSE_LABELS = {
     "drive_disconnected": "The drive was unplugged. Plug it back in and copying goes on where it left off.",
@@ -362,6 +364,10 @@ def next_step(cards: list[dict], devs: list[dict], active: list[dict], conn=None
             return {"title": f"“{c['label']}” is returning read errors",
                     "text": "Its scan is paused. Imaging the drive with ddrescue first is the safest way to get everything off it.",
                     "href": f"/drives/{c['id']}", "action": "Open drive"}
+    crashed = next((j for j in active if j["state"] == "paused" and j.get("pause_reason") == "crashed"), None)
+    if crashed:
+        return {"title": "Archivist kept stopping, so a job is paused",
+                "text": PAUSE_LABELS["crashed"], "href": "/jobs", "action": "Open Jobs"}
     running = [j for j in active if j["state"] == "running"]
     waiting = [c for c in sources if c["job"] and c["job"]["state"] == "waiting_for_drive"
                and c["job"]["kind"] not in ("copy", "finish")]     # copying says which drive it wants next

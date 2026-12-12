@@ -18,6 +18,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+from collections import deque
 
 from archivist.integrity.grades import CORRUPT, DECODED, STRUCTURE, SUSPECT, UNCHECKED, Result
 from archivist.integrity.images import make_previews
@@ -33,11 +35,98 @@ CUT_OFF = re.compile(r"moov atom not found|stream ends prematurely|truncat|parti
                      r"Invalid data found|Packet corrupt|error reading header|End of file", re.I)
 
 
-def _run(cmd: list[str], timeout: float, binary: bool = False) -> subprocess.CompletedProcess:
+# What's kept of a tool's output. A damaged file can make ffmpeg print millions of error
+# lines, and these checks run inside the worker, so nothing here grows with the file.
+OUT_LIMIT = 64 << 20          # output kept whole (ffprobe's report, a preview frame, a 30-second clip)
+PROGRESS_KEEP = 64 << 10      # of ffmpeg's progress stream, only the end is needed
+ERR_HEAD, ERR_TAIL = 400, 50  # error lines kept, first and last; the rest are only counted
+LINE_MAX = 2000               # characters kept of one line
+
+
+class Ran(subprocess.CompletedProcess):
+    """A finished run, with ``err_lines``: how many lines it printed on stderr, kept or not."""
+    err_lines = 0
+
+
+class Errors(list):
+    """Error lines kept from a run; ``total`` is how many there were in all."""
+
+    def __init__(self, lines=(), total: int = 0):
+        super().__init__(lines)
+        self.total = max(total, len(self))
+
+    def append(self, line: str) -> None:
+        super().append(line)
+        self.total += 1
+
+
+def _count(errs: list) -> int:
+    return getattr(errs, "total", len(errs))
+
+
+def _drain_out(pipe, keep: bytearray, limit: int, tail: bool) -> None:
+    while chunk := pipe.read(1 << 16):
+        if tail:
+            keep += chunk
+            if len(keep) > limit:
+                del keep[:len(keep) - limit]
+        elif len(keep) < limit:
+            keep += chunk[:limit - len(keep)]
+
+
+def _drain_err(pipe, head: list, tail: deque, count: list) -> None:
+    def take(line: bytes) -> None:
+        line = line.strip()
+        if line:
+            count[0] += 1
+            text = line[:LINE_MAX].decode("utf-8", "replace")
+            if len(head) < ERR_HEAD:
+                head.append(text)
+            else:
+                tail.append(text)
+
+    rest = b""
+    while chunk := pipe.read(1 << 16):
+        *lines, rest = (rest + chunk.replace(b"\r", b"\n")).split(b"\n")
+        for line in lines:
+            take(line)
+        if len(rest) > LINE_MAX * 4:        # a line that never ends
+            take(rest)
+            rest = b""
+    take(rest)
+
+
+def _run(cmd: list[str], timeout: float, binary: bool = False, progress: bool = False) -> Ran:
+    """Run a tool, keeping its output within limits (``progress``: stdout is ffmpeg's progress
+    stream, of which only the end is kept)."""
+    p = subprocess.Popen(unprivileged(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, head, tail, count = bytearray(), [], deque(maxlen=ERR_TAIL), [0]
+    readers = [threading.Thread(target=_drain_out, args=(p.stdout, out, PROGRESS_KEEP if progress else OUT_LIMIT,
+                                                         progress), daemon=True),
+               threading.Thread(target=_drain_err, args=(p.stderr, head, tail, count), daemon=True)]
+    for t in readers:
+        t.start()
+    timed_out = False
     try:
-        return subprocess.run(unprivileged(cmd), capture_output=True, timeout=timeout, text=not binary)
+        p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, -9, stdout=b"" if binary else "", stderr="timed out")
+        timed_out = True
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        for t in readers:
+            t.join()
+        p.stdout.close()
+        p.stderr.close()
+    if timed_out:
+        r = Ran(cmd, -9, stdout=b"" if binary else "", stderr="timed out")
+        r.err_lines = 1
+        return r
+    r = Ran(cmd, p.returncode, stdout=bytes(out) if binary else out.decode("utf-8", "replace"),
+            stderr="\n".join([*head, *tail]))
+    r.err_lines = count[0]
+    return r
 
 
 SHORT_VIDEO_S = 60      # videos up to this long are always decoded in full
@@ -115,19 +204,20 @@ def _hms(seconds: float | None) -> str:
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
-def _errors(stderr: str) -> list[str]:
-    return [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+def _errors(r: subprocess.CompletedProcess) -> Errors:
+    lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+    return Errors(lines, getattr(r, "err_lines", 0))
 
 
-def _decode(path: str, before: list[str], after: list[str], timeout: float) -> tuple[list[str], float | None]:
+def _decode(path: str, before: list[str], after: list[str], timeout: float) -> tuple[Errors, float | None]:
     """Run ffmpeg to the null muxer; returns (error lines, last timestamp reached in seconds)."""
     cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", *before, "-i", path, *after,
            "-f", "null", "-", "-progress", "pipe:1", "-nostats"]
-    r = _run(cmd, timeout)
+    r = _run(cmd, timeout, progress=True)
     reached = None
     for m in re.finditer(r"out_time_us=(\d+)", r.stdout or ""):
         reached = int(m.group(1)) / 1e6
-    errs = _errors(r.stderr)
+    errs = _errors(r)
     if r.returncode == -9:
         errs.append("timed out")
     return errs, reached
@@ -183,7 +273,7 @@ def check_video(path: str, ext: str, full_decode: bool = False, want_previews: b
     elif any(CUT_OFF.search(e) for e in errs):
         r.add("DAMAGED", f"Damaged: {_clean(errs[0], path)}.", CORRUPT)
     elif errs:
-        r.add("READ_PROBLEMS", f"{len(errs)} problems while reading the file; parts of it may not play.", SUSPECT)
+        r.add("READ_PROBLEMS", f"{_count(errs):,} problems while reading the file; parts of it may not play.", SUSPECT)
     full = full_decode or (duration or 0) <= SHORT_VIDEO_S
     r.level = DECODED if full else STRUCTURE
     if video and r.grade != CORRUPT:
@@ -196,10 +286,10 @@ def check_video(path: str, ext: str, full_decode: bool = False, want_previews: b
                         ("last seconds", ["-sseof", "-10"], ["-map", "0:v:0"])]
         for name, before, after in segments:
             seg_errs, _ = _decode(path, before, after, timeout if full else 300)
-            if len(seg_errs) >= 10 and full:
-                r.add("GLITCHES", f"{len(seg_errs)} picture errors while playing it: parts will break up.", CORRUPT)
+            if _count(seg_errs) >= 10 and full:
+                r.add("GLITCHES", f"{_count(seg_errs):,} picture errors while playing it: parts will break up.", CORRUPT)
             elif seg_errs:
-                r.add("GLITCHES", f"Picture errors in the {name} ({len(seg_errs)} reported).", SUSPECT)
+                r.add("GLITCHES", f"Picture errors in the {name} ({_count(seg_errs):,} reported).", SUSPECT)
     if not any(x.grade != "healthy" for x in r.reasons):
         r.note("OK", "Read the whole file and decoded every frame; no damage found." if full
                else "Read the whole file and decoded its start, middle and end; no damage found.")
@@ -221,6 +311,8 @@ def check_video(path: str, ext: str, full_decode: bool = False, want_previews: b
 MUSIC_VERSION = 1
 SAMPLE_BLOCK = 4096         # the frequency profile and level use every 8th block of this many samples
 SAMPLE_EVERY = 8
+MAX_BLOCKS = 8192           # blocks measured at most: in a longer recording they're spread further apart
+CHUNK_BLOCKS = 256          # blocks worked on at a time
 
 
 _CHROMAPRINT: bool | None = None
@@ -235,8 +327,39 @@ def has_chromaprint() -> bool:
     return _CHROMAPRINT
 
 
-def _decode_and_measure(path: str, lossless: bool, sample_rate: int | None, timeout: float
-                        ) -> tuple[list[str], float | None, dict | None]:
+def _sample_every(duration: float | None, sample_rate: int | None) -> int:
+    """Use every 8th block, or fewer in a long recording, so about MAX_BLOCKS are sampled at most.
+    Anything under about an hour and a half at CD quality is measured exactly as before."""
+    if not duration or not sample_rate:
+        return SAMPLE_EVERY
+    blocks = duration * sample_rate / SAMPLE_BLOCK
+    return SAMPLE_EVERY * max(1, -(-int(blocks) // (SAMPLE_EVERY * MAX_BLOCKS)))
+
+
+def _power(smp_out: str):
+    """The average power spectrum of the sampled blocks, worked out a few at a time: the
+    memory it needs doesn't grow with the length of the recording. (Mean power, block count.)"""
+    import numpy as np
+
+    n = os.path.getsize(smp_out) // (4 * SAMPLE_BLOCK)
+    if not n:
+        return None, 0
+    blocks = np.memmap(smp_out, dtype="<f4", mode="r", shape=(n, SAMPLE_BLOCK))
+    stride = -(-n // MAX_BLOCKS)          # when the length wasn't known up front
+    window = np.hanning(SAMPLE_BLOCK)
+    total, used = np.zeros(SAMPLE_BLOCK // 2 + 1), 0
+    try:
+        for start in range(0, n, stride * CHUNK_BLOCKS):
+            part = np.asarray(blocks[start:start + stride * CHUNK_BLOCKS:stride], dtype=np.float64)
+            total += (np.abs(np.fft.rfft(part * window, axis=1)) ** 2).sum(axis=0)
+            used += len(part)
+    finally:
+        del blocks
+    return total / used, n
+
+
+def _decode_and_measure(path: str, lossless: bool, sample_rate: int | None, timeout: float,
+                        duration: float | None = None) -> tuple[list[str], float | None, dict | None]:
     """The damage check's full decode, also making the fingerprint, a sparse sample of the
     sound (for the frequency profile and level) and, for lossless files, an MD5 of the
     decoded samples. Returns (error lines, seconds decoded, measurements or None)."""
@@ -247,7 +370,7 @@ def _decode_and_measure(path: str, lossless: bool, sample_rate: int | None, time
         fp_out, smp_out, pcm_out = (os.path.join(tmp, n) for n in ("fp", "smp", "pcm"))
         fingerprint = has_chromaprint()
         sample = (f"aformat=sample_fmts=flt:channel_layouts=mono,asetnsamples=n={SAMPLE_BLOCK}:p=0,"
-                  f"aselect='not(mod(n\\,{SAMPLE_EVERY}))'[smp]")
+                  f"aselect='not(mod(n\\,{_sample_every(duration, sample_rate)}))'[smp]")
         graph = (f"[0:a:0]asplit=2[c][s];[c]aformat=sample_fmts=s16:channel_layouts=mono[fp];[s]{sample}"
                  if fingerprint else f"[0:a:0]{sample}")
         cmd = [FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-i", path, "-filter_complex", graph,
@@ -258,27 +381,24 @@ def _decode_and_measure(path: str, lossless: bool, sample_rate: int | None, time
         if lossless:
             cmd += ["-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "md5", pcm_out]
         cmd += ["-progress", "pipe:1", "-nostats"]
-        r = _run(cmd, timeout)
+        r = _run(cmd, timeout, progress=True)
         reached = None
         for m in re.finditer(r"out_time_us=(\d+)", r.stdout or ""):
             reached = int(m.group(1)) / 1e6
-        errs = _errors(r.stderr)
+        errs = _errors(r)
         if r.returncode != 0:
             return errs + (["timed out"] if r.returncode == -9 else []), reached, None
         try:
             items = np.fromfile(fp_out, dtype="<u4") if fingerprint else np.zeros(0, dtype="<u4")
-            samples = np.fromfile(smp_out, dtype="<f4")
+            power, n = _power(smp_out) if sample_rate else (None, 0)
             pcm = open(pcm_out).read().strip().removeprefix("MD5=") if lossless else None
         except (OSError, ValueError):
             return errs, reached, None
-    n = len(samples) // SAMPLE_BLOCK
     music = {"version": MUSIC_VERSION, "decoded_s": reached, "sample_rate": sample_rate, "pcm_md5": pcm or None,
              "audio_md5": None,
              "fp_items": int(len(items)), "fp": fpm.pack(items) if len(items) else None,
              "level_db": None, "cutoff_hz": None, "profile": None}
     if n and sample_rate:
-        blocks = samples[:n * SAMPLE_BLOCK].reshape(n, SAMPLE_BLOCK).astype(np.float64)
-        power = np.mean(np.abs(np.fft.rfft(blocks * np.hanning(SAMPLE_BLOCK), axis=1)) ** 2, axis=0)
         freqs = np.fft.rfftfreq(SAMPLE_BLOCK, 1.0 / sample_rate)
         # Below 15 kHz only, so a lossy encoder's cut-off doesn't change the level.
         low = float(power[freqs < 15000].sum())
@@ -325,7 +445,8 @@ def check_audio(path: str, ext: str, want_clip: bool = True) -> Result:
         return r.add("DRM", "Copy-protected (an iTunes purchase): it can be archived, but only Apple's apps can play it.",
                      UNCHECKED)
     timeout = max(300.0, (duration or 0) * 2)
-    errs, reached, music = _decode_and_measure(path, bool(r.meta["lossless"]), r.meta["sample_rate"], timeout)
+    errs, reached, music = _decode_and_measure(path, bool(r.meta["lossless"]), r.meta["sample_rate"], timeout,
+                                               duration)
     if music is None or errs:
         # Anything unusual: the damage verdict comes from the plain decode, exactly as before.
         errs, reached = _decode(path, [], ["-map", "0:a:0"], timeout)
@@ -338,10 +459,10 @@ def check_audio(path: str, ext: str, want_clip: bool = True) -> Result:
         r.add("TRUNCATED", f"Ends early: the last {max(1, round(missing * 100))}% of the recording is missing.", CORRUPT)
     elif duration and reached is not None and reached < duration - max(2.0, 0.03 * duration):
         r.add("TRUNCATED", f"Incomplete: it plays only {_hms(reached)} of {_hms(duration)}.", CORRUPT)
-    elif len(errs) >= 10:
-        r.add("DECODE_ERRORS", f"{len(errs)} decoding errors: it will skip or crackle.", CORRUPT)
+    elif _count(errs) >= 10:
+        r.add("DECODE_ERRORS", f"{_count(errs):,} decoding errors: it will skip or crackle.", CORRUPT)
     elif errs:
-        r.add("GLITCHES", f"{len(errs)} small glitch{'es' if len(errs) > 1 else ''} while decoding (may be audible).", SUSPECT)
+        r.add("GLITCHES", f"{_count(errs)} small glitch{'es' if _count(errs) > 1 else ''} while decoding (may be audible).", SUSPECT)
     if r.meta["codec"] == "flac" and FLAC:
         t = _run([FLAC, "-t", "-s", "-w", path], max(300.0, (duration or 0)))
         msg = ((t.stderr or "") + (t.stdout or "")).lower()
