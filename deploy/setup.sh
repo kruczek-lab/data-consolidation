@@ -86,9 +86,9 @@ bold "3/9 Installing Archivist into $PREFIX"
 # Stop the worker and the web page while their code is replaced and the catalog upgraded,
 # so nothing half-old uses the catalog meanwhile. Jobs pause and carry on after step 7.
 for svc in archivist-worker archivist-web; do
-  if systemctl is-active --quiet "$svc" 2>/dev/null; then
-    systemctl stop "$svc" && note "stopped $svc for the update"
-  fi
+  case "$(systemctl is-active "$svc" 2>/dev/null || true)" in   # "activating" while it restarts
+    active|activating|reloading) systemctl stop "$svc" && note "stopped $svc for the update" ;;
+  esac
 done
 python3 -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install -q --upgrade pip
