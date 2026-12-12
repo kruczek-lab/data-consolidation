@@ -1,17 +1,16 @@
 """Pre-flight checks: what to know, or fix, before the plan is approved.
 
-Each check has a level: ``error`` stops the plan from being approved (there isn't room
-for it), ``warn`` is worth a look, ``info`` is for the record. Every one says in plain
+Each check has a level: ``error`` stops the plan from being approved, ``warn`` is worth a look, ``info`` is for the record. Every one says in plain
 words what it means and what to do.
 """
 
 from __future__ import annotations
 
-import os
 import sqlite3
 
 from archivist import settings
 from archivist.catalog import NOT_CONTENT
+from archivist.safety import io as safety_io
 from archivist.util import human_bytes
 
 NC = int(NOT_CONTENT)
@@ -25,10 +24,9 @@ def _n(n: int, one: str, many: str | None = None) -> str:
 def free_space(path: str) -> tuple[int, int] | None:
     """(free bytes, size in bytes) of the filesystem at ``path``."""
     try:
-        st = os.statvfs(path)
+        return safety_io.fs_space(path)
     except OSError:
         return None
-    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
 
 
 def margin(conn: sqlite3.Connection, size: int) -> int:
@@ -37,32 +35,48 @@ def margin(conn: sqlite3.Connection, size: int) -> int:
     return int(size * pct / 100 + gb * 1e9)
 
 
-def space(conn: sqlite3.Connection, need: int, dest: dict | None) -> dict:
-    if not dest:
-        return {"key": "space", "level": "warn", "title": "No destination drive yet",
-                "text": "Register the drive the archive goes on (Drives page, a newly connected drive, "
-                        "Use as the destination). The plan can be approved now; copying needs the drive."}
-    mount = dest.get("mount_path")
-    fs = free_space(mount) if mount and os.path.isdir(mount) else None
-    if not fs:
-        return {"key": "space", "level": "info", "title": f"“{dest['label']}” isn't connected",
-                "text": f"This plan adds {human_bytes(need)}. Free space is checked when “{dest['label']}” is "
-                        "connected, and again before copying starts."}
-    free, size = fs
-    keep = margin(conn, size)
-    if need + keep > free:
-        short = need + keep - free
-        return {"key": "space", "level": "error", "title": "Not enough space on the destination",
-                "text": f"This plan adds {human_bytes(need)}, and “{dest['label']}” has {human_bytes(free)} free. "
-                        f"With the safety margin of {human_bytes(keep)} kept free, it's {human_bytes(short)} short. "
-                        "Use a larger drive, or leave more out (Review, or Settings)."}
-    return {"key": "space", "level": "ok", "title": "Enough space",
-            "text": f"This plan adds {human_bytes(need)}; “{dest['label']}” has {human_bytes(free)} free, "
-                    f"so {human_bytes(free - need)} will be left."}
+def space(conn: sqlite3.Connection, summary: dict) -> dict:
+    """How many archive disks the plan needs, against the ones registered."""
+    from archivist.archive import pack
+    from archivist.plan.build import destinations
+    need = max((d["no"] for d in summary.get("disks") or []), default=0)
+    have = destinations(conn)
+    adds = summary.get("new_bytes", 0)
+    size = human_bytes(pack.new_disk_bytes(conn))
+    if not have:
+        return {"key": "space", "level": "warn", "title": "No archive disk yet",
+                "text": f"This plan adds {human_bytes(adds)}: about {_n(max(need, 1), 'archive disk')} of {size}. "
+                        "Register a blank disk on the Drives page (a newly connected drive, then Use for the archive). "
+                        "The plan can be approved now; copying asks for each disk when it needs it."}
+    names = ", ".join(f"“{d['label']}”" for d in have[:need]) if need else f"“{have[0]['label']}”"
+    if need <= len(have):
+        return {"key": "space", "level": "ok", "title": "Fits on your archive disks",
+                "text": f"This plan adds {human_bytes(adds)}, on {names}."}
+    more = need - len(have)
+    return {"key": "space", "level": "info", "title": f"{_n(more, 'more archive disk')} needed",
+            "text": f"This plan adds {human_bytes(adds)}, across {_n(need, 'archive disk')} (disks still to add are "
+                    f"taken to be {size}, like the last one or as Settings says). You have {len(have)}. Copying asks "
+                    "for a blank disk when it needs the next one, and works out again what goes on it once it knows "
+                    "the disk's real size."}
 
 
-def checks(conn: sqlite3.Connection, b, summary: dict, dest: dict | None) -> list[dict]:
-    out = [space(conn, summary["new_bytes"], dest)]
+def too_big(summary: dict) -> dict | None:
+    n = summary.get("too_big", 0)
+    if not n:
+        return None
+    return {"key": "too_big", "level": "warn", "title": f"{_n(n, 'file')} bigger than a whole archive disk",
+            "text": f"Files are never split between disks, so these can't be copied to disks this size (the biggest is "
+                    f"{human_bytes(summary.get('too_big_bytes', 0))}). They stay on the old drives and the report lists "
+                    "them as not copied. If your archive disks are larger, set their size in Settings (Archive disks) "
+                    "and the plan is made again.",
+            "count": n, "examples": summary.get("too_big_examples", [])}
+
+
+def checks(conn: sqlite3.Connection, b, summary: dict) -> list[dict]:
+    out = [space(conn, summary)]
+    big = too_big(summary)
+    if big:
+        out.append(big)
     lo, lob = summary["left_out"], summary["left_out_bytes"]
 
     rows = conn.execute(

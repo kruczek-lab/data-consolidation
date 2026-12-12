@@ -8,6 +8,7 @@ rotted, an unplugged destination, a full one, a copy that reads back wrong.
 
 from __future__ import annotations
 
+import csv
 import errno
 import gzip
 import json
@@ -84,8 +85,8 @@ def setup(dataset_template, tmp_path_factory):
             t.join(10)
 
 
-def _dest(hw) -> Path:
-    return hw.dest_dir
+def _dest(hw, no: int = 1) -> Path:
+    return hw.dest_dir if no == 1 else hw.dest_dir.with_name(f"{hw.dest_dir.name}-{no}")
 
 
 def _reset(w, hw) -> None:
@@ -157,25 +158,26 @@ def _plan_id(conn):
 def _check_archive(w, hw):
     """Every item copied and checked, byte for byte, dated, and nothing half-written left."""
     conn = w.conn
-    dest = _dest(hw)
     pid = _plan_id(conn)
     items = db.fetch_all(conn, "SELECT p.*, c.blake3 FROM plan_item p LEFT JOIN content c ON c.id=p.content_id "
                                "WHERE p.plan_id=?", (pid,))
     assert items
     for it in items:
         assert it["copy_state"] in ("done", "quarantined") or it["pinned"], (it["dest_path"], it["copy_state"], it["error"])
-        where = dest / (it["copied_path"] or it["dest_path"])
+        where = _dest(hw, it["disk_no"] or 1) / (it["copied_path"] or it["dest_path"])
         assert where.is_file(), where
         if it["copy_state"] == "done" and it["blake3"] is not None:
             assert _b3(where) == it["blake3"], where
             assert where.stat().st_size == it["size"]
             if it["mtime_ns"]:
                 assert where.stat().st_mtime_ns == it["mtime_ns"], where
-    ledger = db.fetch_all(conn, "SELECT * FROM archive_file WHERE state='ok'")
+    ledger = db.fetch_all(conn, "SELECT a.*, coalesce(v.set_no, 1) AS disk FROM archive_file a JOIN volume v "
+                                "ON v.id=a.volume_id WHERE a.state='ok'")
     for r in ledger:
-        assert _b3(dest / r["dest_path"]) == r["blake3"], r["dest_path"]
-    partials = [p for p in dest.rglob("*") if p.name.startswith(PARTIAL_PREFIX)]
-    assert not partials, partials
+        assert _b3(_dest(hw, r["disk"]) / r["dest_path"]) == r["blake3"], r["dest_path"]
+    for no in {r["disk"] for r in ledger} | {1}:
+        partials = [p for p in _dest(hw, no).rglob("*") if p.name.startswith(PARTIAL_PREFIX)]
+        assert not partials, partials
     return items, ledger
 
 
@@ -350,38 +352,6 @@ def test_unplugged_destination_waits_and_carries_on(fresh, monkeypatch):
     assert st["waiting_for_destination"] and not st["running"] and st["left_files"] > 0
     assert conn.execute("SELECT count(*) FROM event WHERE code='destination_unplugged'").fetchone()[0] == 1
     hw.plug(kname)
-    _wait_idle(w)
-    _check_archive(w, hw)
-    assert control.status(conn)["finished"]
-
-
-def test_full_destination_pauses_until_resumed(fresh, monkeypatch):
-    w, ds, hw, kname, before = fresh
-    conn = w.conn
-    settings.put(conn, "dest_margin_gb", 10000)      # more than the disk: "full" from the first file
-    control.start(conn)
-    run_until(w, lambda: control.status(conn)["paused_reason"] == "destination_full", timeout=60)
-    st = control.status(conn)
-    assert "keeps" in st["paused_text"] and st["paused"], st
-    assert conn.execute("SELECT count(*) FROM archive_file").fetchone()[0] == 0
-    settings.put(conn, "dest_margin_gb", 10)
-
-    # The disk itself says it's full, part way through.
-    real_write = safe_io.DestWriter.write
-    writes = {"n": 0}
-
-    def write(fd, data):
-        writes["n"] += 1
-        if writes["n"] == 20:
-            raise OSError(errno.ENOSPC, "No space left on device")
-        return real_write(fd, data)
-
-    monkeypatch.setattr(safe_io.DestWriter, "write", staticmethod(write))
-    assert control.resume(conn) >= 1
-    run_until(w, lambda: control.status(conn)["paused_reason"] == "destination_full", timeout=60)
-    assert "full" in control.status(conn)["paused_text"]
-    monkeypatch.setattr(safe_io.DestWriter, "write", staticmethod(real_write))
-    assert control.resume(conn) >= 1
     _wait_idle(w)
     _check_archive(w, hw)
     assert control.status(conn)["finished"]
@@ -579,3 +549,76 @@ def test_copying_from_the_web_pages(fresh):
     # Dry run back on, from Settings.
     assert c.patch("/api/settings", json={"dry_run": True}, headers=H).json()["dry_run"] is True
     assert c.get("/api/copy").json()["dry_run"]
+
+
+# ── several archive disks (keep this last: it registers a second disk) ──────────
+def _add_archive_disk(w, hw, kname: str, label: str) -> None:
+    """A new blank disk, used for the archive (as the Drives page does it)."""
+    hw.add_blank_disk(kname)
+    w.tick()
+    row = db.fetch_one(w.conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+    assert row and row["match_state"] == "new", row
+    info = json.loads(row["info"])
+    info["requested_label"] = label
+    w.conn.execute("UPDATE attached_device SET match_state='dest_requested', info=? WHERE kname=?",
+                   (json.dumps(info), kname))
+    w.tick()
+    row = db.fetch_one(w.conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+    assert row["match_state"] == "destination", row
+
+
+def test_a_full_archive_disk_goes_on_to_the_next(fresh, monkeypatch):
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    pid = _plan_id(conn)
+    assert conn.execute("SELECT count(DISTINCT disk_no) FROM plan_item WHERE plan_id=?", (pid,)).fetchone()[0] == 1
+
+    # The disk says it's full part way through: what's left of it goes on archive disk 2.
+    real_write = safe_io.DestWriter.write
+    writes = {"n": 0}
+
+    def write(fd, data):
+        writes["n"] += 1
+        if writes["n"] == 20:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(safe_io.DestWriter, "write", staticmethod(write))
+    control.start(conn)
+    run_until(w, lambda: control.status(conn)["waiting_for_destination"] and not w.threads, timeout=120)
+    monkeypatch.setattr(safe_io.DestWriter, "write", staticmethod(real_write))
+    st = control.status(conn)
+    assert st["disk"] == {"no": 2, "label": None, "registered": False, "connected": False}, st["disk"]
+    assert st["disks_total"] == 2 and not st["finished"] and not st["paused"]
+    on = dict(conn.execute("SELECT disk_no, count(*) FROM plan_item WHERE plan_id=? AND copy_state='done' "
+                           "GROUP BY disk_no", (pid,)).fetchall())
+    assert on.get(1, 0) >= 1 and not on.get(2), on
+    left = conn.execute(f"SELECT count(*) FROM plan_item p WHERE {cover.TODO} AND p.disk_no=2", (pid,)).fetchone()[0]
+    assert left > 0
+    assert conn.execute("SELECT count(*) FROM event WHERE code='disk_full'").fetchone()[0] == 1
+    # Disk 1 got its own files when copying moved past it.
+    readme = (_dest(hw) / "README.txt").read_text()
+    assert "archive disk 1 of 2" in readme and "Disk 2: still to come" in readme
+    assert not _dest(hw, 2).exists()
+
+    # A second blank disk: copying goes on by itself, onto it.
+    _add_archive_disk(w, hw, "sdy1", "Archive 2")
+    _wait_idle(w)
+    st = control.status(conn)
+    assert st["finished"], st
+    items, ledger = _check_archive(w, hw)
+    on = dict(conn.execute("SELECT disk_no, count(*) FROM plan_item WHERE plan_id=? AND copy_state='done' "
+                           "GROUP BY disk_no", (pid,)).fetchall())
+    assert on.get(1) and on.get(2), on
+    # Each file is on one disk only, and the folders continue from one disk to the next.
+    paths = [r["dest_path"] for r in ledger if r["kind"] == "copy"]
+    assert len(paths) == len(set(paths))
+    for no in (1, 2):
+        text = (_dest(hw, no) / "README.txt").read_text()
+        assert f"archive disk {no} of 2" in text and "still to come" not in text, text
+        with gzip.open(_dest(hw, no) / "_Archivist" / "manifest.csv.gz", "rt", encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == len(paths)
+        assert {r["archive_disk"] for r in rows} == {"1", "2"}
+        assert {r["path"] for r in rows if r["archive_disk"] == str(no)} == {
+            r["dest_path"] for r in ledger if r["kind"] == "copy" and r["disk"] == no}

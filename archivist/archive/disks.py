@@ -1,8 +1,9 @@
-"""The archive disks: the destination and, once you register one, the mirror (a second
-copy of the archive, best kept somewhere else).
+"""The archive disks: the archive's own (one or several, filled in order), and the disks of
+its second copy (the mirror), once you register them, best kept somewhere else.
 
-Both are written only through a :class:`DestWriter` that refuses every source drive's
-folder (and, for the mirror, the destination's), and only while dry run is off.
+Each archive disk's second copy sits whole on one second-copy disk (volume.copy_on). Every
+archive disk is written only through a :class:`DestWriter` that refuses every source drive's
+folder and every other archive disk's, and only while dry run is off.
 """
 
 from __future__ import annotations
@@ -14,10 +15,16 @@ from archivist import db, settings
 from archivist.catalog import log_event
 from archivist.helper.service import HelperError
 from archivist.jobs.context import RECHECK_DELAY, JobContext, JobStopped
+from archivist.safety import io as safety_io
 from archivist.safety.io import DestWriter
+from archivist.util import now_iso
 
 ROLES = ("destination", "mirror")
 SUPERSEDED = "_Archivist/superseded"
+# The files each archive disk writes about itself (and the whole archive): one of each on every
+# disk, so they're not copied from disk to disk; each disk writes its own.
+OWN_FILES = ("README.txt", "_Archivist/manifest.csv.gz", "_Archivist/every-file.csv.gz", "_Archivist/report.html",
+             "_Quarantine/QUARANTINE.html")
 # Archivist's own folders that aren't part of the archive's ledger: rotated catalog backups.
 OWN_UNLISTED = ("_Archivist/catalog-backups/", "_Archivist/logs/")
 # Folders filesystems and operating systems keep at the top of a disk.
@@ -25,13 +32,21 @@ SYSTEM_DIRS = {"System Volume Information", "$RECYCLE.BIN", "RECYCLER", "lost+fo
                ".fseventsd", ".TemporaryItems", "$Extend"}
 GONE = {errno.ENOENT, errno.ENOTCONN, errno.ENODEV, errno.ENXIO, errno.ESHUTDOWN, errno.EIO}
 
-_COLS = ("SELECT v.id AS volume_id, v.label, v.role, v.size_bytes, v.fs_type, a.kname, a.dev_path, a.mount_path "
+_COLS = ("SELECT v.id AS volume_id, v.label, v.role, v.size_bytes, v.fs_type, coalesce(v.set_no, 1) AS set_no, "
+         "v.copy_on, v.free_bytes, v.fs_bytes, a.kname, a.dev_path, a.mount_path, "
+         "(SELECT count(*) FROM volume s WHERE s.role=v.role) AS in_set "
          "FROM volume v LEFT JOIN attached_device a ON a.volume_id=v.id AND a.match_state=v.role ")
+_ORDER = " ORDER BY CASE v.role WHEN 'destination' THEN 0 ELSE 1 END, coalesce(v.set_no, 1), v.id"
 
 
 def disk(conn, role: str) -> dict | None:
-    """The registered disk with this role, and where it's mounted if it's connected."""
-    return db.fetch_one(conn, _COLS + "WHERE v.role=? ORDER BY v.id LIMIT 1", (role,))
+    """The first registered disk with this role, and where it's mounted if it's connected."""
+    return db.fetch_one(conn, _COLS + "WHERE v.role=?" + _ORDER + " LIMIT 1", (role,))
+
+
+def of_role(conn, role: str) -> list[dict]:
+    """The archive's disks (destination), or the second copy's (mirror), in order."""
+    return db.fetch_all(conn, _COLS + "WHERE v.role=?" + _ORDER, (role,))
 
 
 def by_volume(conn, vid: int) -> dict | None:
@@ -39,7 +54,7 @@ def by_volume(conn, vid: int) -> dict | None:
 
 
 def all_disks(conn) -> list[dict]:
-    return [d for d in (disk(conn, r) for r in ROLES) if d]
+    return db.fetch_all(conn, _COLS + "WHERE v.role IN ('destination', 'mirror')" + _ORDER)
 
 
 def connected(d: dict | None) -> bool:
@@ -47,8 +62,12 @@ def connected(d: dict | None) -> bool:
 
 
 def name(d: dict) -> str:
-    """“Archive”, or “Archive copy” (the second copy)."""
-    return f"“{d['label']}”" if d["role"] == "destination" else f"the second copy “{d['label']}”"
+    """“Archive” or “archive disk 2 “Archive 2””; “the second copy “Archive copy”” or
+    “second-copy disk 2 “Archive copy 2””: numbered once its set has more than one disk."""
+    several = (d.get("in_set") or 1) > 1 or (d.get("set_no") or 1) > 1
+    if d["role"] == "destination":
+        return f"archive disk {d.get('set_no') or 1} “{d['label']}”" if several else f"“{d['label']}”"
+    return f"second-copy disk {d.get('set_no') or 1} “{d['label']}”" if several else f"the second copy “{d['label']}”"
 
 
 def source_areas(conn, cfg) -> list[str]:
@@ -106,6 +125,19 @@ def flush(ctx: JobContext, d: dict) -> None:
         log_event(ctx.conn, "warn", "flush_failed", f"Couldn't empty the cache of {name(d)} before reading it back "
                   f"({e}). Files are still read back, but some reads may come from memory.", job_id=ctx.job_id,
                   dedup_key=f"flush:{ctx.job_id}")
+
+
+def note_free(conn, vid: int, mount_path: str | None) -> tuple[int, int] | None:
+    """Remember how much room the disk has, for working out plans while it's unplugged."""
+    if not mount_path:
+        return None
+    try:
+        free, total = safety_io.fs_space(mount_path)
+    except OSError:
+        return None
+    conn.execute("UPDATE volume SET free_bytes=?, fs_bytes=?, free_checked_at=? WHERE id=?",
+                 (free, total, now_iso(), vid))
+    return free, total
 
 
 def need_writing_allowed(conn) -> None:

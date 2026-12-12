@@ -238,22 +238,38 @@ def test_04_a_second_disk_becomes_the_second_copy(arc):
     assert "# mirror Archive copy" in w.cfg.writable_disks_file.read_text()
     mir = disks.disk(conn, "mirror")
     assert mir["role"] == "mirror" and disks.connected(mir) and Path(mir["mount_path"]) == hw.mirror_dir
-    # Only one of each.
+    # Another blank disk becomes second-copy disk 2. The first one has room for archive disk 1's
+    # copy, so it holds nothing yet.
     k3 = hw.add_blank_disk("sdx1", label="Third")
     row = _register(w, hw, k3, "Third copy", "mirror")
-    assert row["match_state"] == "error" and "already" in row["mount_error"]
+    assert row["match_state"] == "mirror", row
+    mir2 = disks.by_volume(conn, row["volume_id"])
+    assert mir2["set_no"] == 2 and Path(mir2["mount_path"]) == hw.mirror_dir.with_name("mirror-2")
+    assert disks.name(mir2) == "second-copy disk 2 “Third copy”"
+    from archivist.archive import mirror as archive_mirror
+    archive_mirror.assign(conn)
+    assert [d["volume_id"] for d in archive_mirror.dests_of(conn, mir["volume_id"])] == [arc.dvid]
+    assert archive_mirror.dests_of(conn, mir2["volume_id"]) == []
+    assert not archive_mirror.sources_connected(conn, mir2["volume_id"])
     hw.unplug(k3)
     w.tick()
 
-    # Plugged in with copying done, it's brought up to date by itself.
+    # Plugged in with copying done, it's brought up to date by itself. (The repairs above moved
+    # files aside, so the archive disk's own files, its README, manifest and report, are written
+    # again first, and that starts the second copy.)
     w._archive_looked = 0
     w.tick()
-    assert db.fetch_one(conn, "SELECT 1 FROM job WHERE kind='mirror'"), "the second copy wasn't started"
+    refresh = db.fetch_one(conn, "SELECT * FROM job WHERE kind='finish' ORDER BY id DESC LIMIT 1")
+    assert refresh["volume_id"] == arc.dvid and json.loads(refresh["params"])["refresh"], refresh
+    assert refresh["state"] in ("queued", "running")
     _settle(w)
+    assert db.fetch_one(conn, "SELECT state FROM job WHERE id=?", (refresh["id"],))["state"] == "done"
+    assert db.fetch_one(conn, "SELECT 1 FROM job WHERE kind='mirror'"), "the second copy wasn't started"
     job = db.fetch_one(conn, "SELECT * FROM job WHERE kind='mirror' ORDER BY id DESC LIMIT 1")
     assert job["state"] == "done" and "up to date" in job["summary"], job
     mvid = mir["volume_id"]
-    want = db.fetch_all(conn, "SELECT * FROM archive_file WHERE volume_id=? AND state='ok'", (arc.dvid,))
+    want = [d for d in db.fetch_all(conn, "SELECT * FROM archive_file WHERE volume_id=? AND state='ok'", (arc.dvid,))
+            if d["dest_path"] not in disks.OWN_FILES]          # each disk writes its own README, manifest, report
     got = {r["copy_of"]: r for r in db.fetch_all(conn, "SELECT * FROM archive_file WHERE volume_id=?", (mvid,))}
     for d in want:
         m = got[d["id"]]
@@ -262,9 +278,17 @@ def test_04_a_second_disk_becomes_the_second_copy(arc):
         assert _b3(p) == bytes(d["blake3"])
         assert p.stat().st_mtime_ns == (arc.root / d["dest_path"]).stat().st_mtime_ns
     assert ("flush_destination", f"/dev/{k}") in w.helper.calls
-    assert status.card(conn, mir)["behind"] == {"files": 0, "bytes": 0}
+    card = status.card(conn, mir)
+    assert card["behind"] == {"files": 0, "bytes": 0} and card["synced_at"]
+    assert [h["volume_id"] for h in card["holds"]] == [arc.dvid]
+    assert status.card(conn, disks.by_volume(conn, arc.dvid))["copy"]["volume_id"] == mvid
+    # Its own README, and the whole archive's manifest.
+    readme = (hw.mirror_dir / "README.txt").read_text()
+    assert "second-copy disk 1 of 2" in readme and "copy of" in readme, readme
+    with gzip.open(hw.mirror_dir / "_Archivist" / "manifest.csv.gz", "rt", encoding="utf-8-sig") as fh:
+        assert "archive_disk" in fh.readline()
     assert not list(hw.mirror_dir.rglob(PARTIAL_PREFIX + "*"))
-    # Nothing changed since: it isn't started again.
+    # Nothing changed since: nothing is started again.
     w._archive_looked = 0
     w.tick()
     assert not _active(conn)
@@ -339,9 +363,10 @@ def test_06_a_file_a_later_plan_replaces_is_moved_aside_on_both_disks_never_dele
     mb = db.fetch_one(conn, "SELECT * FROM archive_file WHERE volume_id=? AND copy_of=?", (mir["volume_id"], better["id"]))
     assert (m["state"], m["dest_path"], m["reason"], m["superseded_by"]) == ("superseded", aside, "replaced", mb["id"])
     assert not (hw.mirror_dir / old["dest_path"]).exists() and _b3(hw.mirror_dir / aside) == bytes(old["blake3"])
-    # The README and manifest changed: the second copy has the new ones.
-    for name in ("README.txt", "_Archivist/manifest.csv.gz"):
-        assert _b3(hw.mirror_dir / name) == _b3(arc.root / name)
+    # The manifest changed: the second copy has the new one, and its own README.
+    assert _b3(hw.mirror_dir / "_Archivist/manifest.csv.gz") == _b3(arc.root / "_Archivist/manifest.csv.gz")
+    assert "second copy" in (hw.mirror_dir / "README.txt").read_text()
+    assert not (hw.mirror_dir / "_Archivist" / "report.html").exists()
     arc.replaced = (old, better)
     job = _run(w, "verify", arc.dvid)
     assert "every file is exactly as it was copied" in job["summary"], job["summary"]
@@ -397,7 +422,7 @@ def test_09_each_disk_is_checked_once_a_month_by_itself(arc):
     w, conn = arc.w, arc.w.conn
     mir = disks.disk(conn, "mirror")
     w._archive_looked = 0
-    w.schedule_archive()            # the second copy catches up with the removal on the destination first
+    w.schedule_archive()            # the disk's own files, then its second copy, catch up with the removal first
     _settle(w)
     w._archive_looked = 0
     w.schedule_archive()
@@ -450,10 +475,13 @@ def test_10_a_check_cut_short_by_unplugging_goes_on_where_it_stopped(arc, monkey
 def test_11_the_archive_page(arc):
     conn = arc.w.conn
     ov = status.overview(conn)
-    assert [d["role"] for d in ov["disks"]] == ["destination", "mirror"]
-    dest, mir = ov["disks"]
+    assert [(d["role"], d["set_no"]) for d in ov["disks"]] == [("destination", 1), ("mirror", 1), ("mirror", 2)]
+    dest, mir, mir2 = ov["disks"]
     assert dest["connected"] and dest["files"] > 0 and dest["last_check"]["state"] == "done"
     assert dest["next_check"] and mir["behind"]["files"] == 0 and mir["superseded"]["files"] >= 1
+    assert dest["copy"]["volume_id"] == mir["volume_id"] and not dest["copy"]["behind"]["files"]
+    assert mir2["holds"] == [] and not mir2["connected"] and ov["unplaced"] == []
+    assert ov["due"] and ov["due"]["volume_id"] in (dest["volume_id"], mir["volume_id"]) and not ov["due"]["overdue"]
     sup = status.superseded(conn, mir["volume_id"])
     assert sup["total"] >= 1 and sup["items"][0]["was"] and sup["items"][0]["why"]
     with pytest.raises(KeyError):

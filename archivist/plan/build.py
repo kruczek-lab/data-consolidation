@@ -61,6 +61,7 @@ class Cand:
     unit: int | None = None
     dest: str = ""
     pinned: bool = False
+    disk: int | None = None    # the archive disk it goes on
 
 
 def plan_settings(conn: sqlite3.Connection) -> dict:
@@ -88,21 +89,25 @@ def basis(conn: sqlite3.Connection) -> dict:
                              "('catalog_rev', 'analyzed_rev', 'resolved_rev', 'decisions_rev')").fetchall())
     lab = json.dumps(labels(conn), sort_keys=True)
     arch = conn.execute("SELECT count(*), coalesce(max(id), 0) FROM archive_file").fetchone()
+    disks = [f"{r[0]}:{r[1]}:{r[2] or 0}" for r in conn.execute(
+        "SELECT id, coalesce(set_no, 1), coalesce(fs_bytes, size_bytes) FROM volume WHERE role='destination' ORDER BY id")]
+    sizes = [settings.get(conn, k) for k in ("dest_margin_percent", "dest_margin_gb", "archive_disk_gb")]
     return {"rules": RULES, "catalog": str(meta.get("catalog_rev", "0")), "analyzed": meta.get("analyzed_rev"),
             "decisions": meta.get("decisions_rev"), "music": music_layout.state_key(conn),
             "settings": plan_settings(conn), "labels": hashlib.sha1(lab.encode()).hexdigest()[:12],
-            "archive": f"{arch[0]}:{arch[1]}"}
+            "archive": f"{arch[0]}:{arch[1]}", "disks": ",".join(disks) + "|" + ",".join(map(str, sizes))}
 
 
 def is_stale(stored: dict, current: dict, *, approved: bool = False) -> bool:
     """Was the plan built from something that has changed since?
 
-    What's already in the archive counts only for a plan still to be approved (it decides
-    which files stay where they are): copying an approved plan doesn't make it stale.
+    What's already in the archive, and the archive disks and their sizes, count only for a
+    plan still to be approved (they decide which files stay where they are, and which disk
+    each goes on): copying an approved plan, or adding a disk to it, doesn't make it stale.
     """
     if approved:
-        stored = {k: v for k, v in stored.items() if k != "archive"}
-        current = {k: v for k, v in current.items() if k != "archive"}
+        stored = {k: v for k, v in stored.items() if k not in ("archive", "disks")}
+        current = {k: v for k, v in current.items() if k not in ("archive", "disks")}
     return stored != current
 
 
@@ -120,11 +125,18 @@ def ready(conn: sqlite3.Connection) -> str | None:
     return None
 
 
+def destinations(conn: sqlite3.Connection) -> list[dict]:
+    """The registered archive disks in order, and where each is mounted if it's connected."""
+    return db.fetch_all(conn, "SELECT v.id, v.label, v.fs_type, v.size_bytes, v.set_no, v.free_bytes, v.fs_bytes, "
+                              "a.mount_path FROM volume v LEFT JOIN attached_device a ON a.volume_id=v.id "
+                              "AND a.match_state='destination' WHERE v.role='destination' "
+                              "ORDER BY coalesce(v.set_no, 0), v.id")
+
+
 def destination(conn: sqlite3.Connection) -> dict | None:
-    """The registered destination drive, and where it's mounted if it's connected."""
-    return db.fetch_one(conn, "SELECT v.id, v.label, v.fs_type, v.size_bytes, a.mount_path FROM volume v "
-                              "LEFT JOIN attached_device a ON a.volume_id=v.id AND a.match_state='destination' "
-                              "WHERE v.role='destination' ORDER BY v.id LIMIT 1")
+    """The first archive disk, and where it's mounted if it's connected."""
+    got = destinations(conn)
+    return got[0] if got else None
 
 
 class Builder:
@@ -142,6 +154,8 @@ class Builder:
         self._dpath: dict[int, str] = {}
         self._nd: dict[int, int | None] = {}
         self._place: dict[int, tuple] = {}
+        self.on_disk: dict[str, int] = {}   # archive path -> the archive disk that holds it
+        self.too_big: list[Cand] = []
 
     # ── folders ────────────────────────────────────────────────────────────────
     def _load_dirs(self) -> None:
@@ -341,7 +355,27 @@ class Builder:
         _unit_dates(photo_entries, self._still_dated)
         self._count_left_out()
         self._name(photo_entries)
+        self._disks()
         return self
+
+    # ── which archive disk ─────────────────────────────────────────────────────
+    def _disks(self) -> None:
+        """Files already archived stay on their disk; the rest fill the disks in order (pack.py)."""
+        from archivist.archive import pack
+        n = len(self.cands)
+        room = pack.spaces(self.conn, n)
+        new_room = pack.usable(self.conn, pack.new_disk_bytes(self.conn), n)
+        todo = []
+        for i, c in enumerate(self.cands):
+            if c.pinned:
+                c.disk = self.on_disk.get(c.dest, 1)
+            else:
+                todo.append((i, c.dest, c.size))
+        placed, too_big = pack.pack(todo, room, new_room)
+        for i, no in placed.items():
+            self.cands[i].disk = no
+        self.too_big = [self.cands[i] for i in too_big]
+        self.check()
 
     def _photo_dates(self) -> dict[int, tuple]:
         out = {}
@@ -379,19 +413,22 @@ class Builder:
 
     # ── names ──────────────────────────────────────────────────────────────────
     def _name(self, photo_entries: list[P.Entry]) -> None:
-        dest = destination(self.conn)
         ledger: dict[int, list[str]] = defaultdict(list)
         by_file: dict[int, str] = {}        # files copied before they were fully hashed: by the file they came from
         every: list[str] = []
-        if dest:
-            for cid, path, src, kind in self.conn.execute(
-                    "SELECT content_id, dest_path, source_file_id, kind FROM archive_file WHERE volume_id=? "
-                    "AND state='ok' ORDER BY id", (dest["id"],)):
-                every.append(path)
-                if cid is not None:
-                    ledger[cid].append(path)
-                elif kind == "copy" and src is not None and not path.startswith("_Quarantine/"):
-                    by_file.setdefault(src, path)
+        # The archive's paths are one tree across all its disks: each path is on one disk.
+        for cid, path, src, kind, no in self.conn.execute(
+                "SELECT a.content_id, a.dest_path, a.source_file_id, a.kind, coalesce(v.set_no, 1) FROM archive_file a "
+                "JOIN volume v ON v.id=a.volume_id WHERE v.role='destination' AND a.state='ok' "
+                "ORDER BY coalesce(v.set_no, 1), a.id"):
+            if path in self.on_disk:
+                continue
+            self.on_disk[path] = no
+            every.append(path)
+            if cid is not None:
+                ledger[cid].append(path)
+            elif kind == "copy" and src is not None and not path.startswith("_Quarantine/"):
+                by_file.setdefault(src, path)
         claimed: set[str] = set()
 
         def pin(c: Cand, path: str) -> None:
@@ -508,7 +545,7 @@ def build_plan(conn: sqlite3.Connection, check=None) -> int:
     dest = destination(conn)
     summary = summarise(b)
     from archivist.plan.preflight import checks
-    pre = checks(conn, b, summary, dest)
+    pre = checks(conn, b, summary)
     lost = unaccounted(conn, b)
     if lost:
         # Never expected: it would be a bug. The plan can't be approved, and says so.
@@ -529,9 +566,9 @@ def build_plan(conn: sqlite3.Connection, check=None) -> int:
             (now_iso(), json.dumps(base, sort_keys=True), json.dumps(b.settings), dest["id"] if dest else None,
              json.dumps(summary), json.dumps(pre), approved[0] if approved else None)).lastrowid
         rows = ((pid, c.dest, c.dest.rpartition("/")[0], c.content_id, c.file_id, c.size, c.mtime, c.section,
-                 int(c.flagged), c.renamed, int(c.pinned)) for c in b.cands)
+                 int(c.flagged), c.renamed, int(c.pinned), c.disk) for c in b.cands)
         conn.executemany("INSERT INTO plan_item (plan_id, dest_path, dest_dir, content_id, file_id, size, mtime_ns, "
-                         "section, flagged, renamed, pinned) VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+                         "section, flagged, renamed, pinned, disk_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         conn.executemany("INSERT INTO plan_folder (plan_id, path, parent, files, bytes, new_files, new_bytes) "
                          "VALUES (?,?,?,?,?,?,?)", [(pid, *row) for row in folder_sums(b.cands)])
         if approved:
@@ -616,7 +653,13 @@ def summarise(b: Builder) -> dict:
             if len(long_examples) < EXAMPLES:
                 long_examples.append(c.dest)
     groups = b.photo_groups
+    from archivist.archive.pack import describe
     return {
+        "disks": describe((c.disk, c.dest, c.size, c.pinned) for c in b.cands),
+        "too_big": len(b.too_big),
+        "too_big_examples": [f"{c.original} ({c.size:,} bytes)" for c in
+                             sorted(b.too_big, key=lambda c: -c.size)[:EXAMPLES]],
+        "too_big_bytes": max((c.size for c in b.too_big), default=0),
         "sections": sections,
         "files": sum(s["files"] for s in sections.values()),
         "bytes": sum(s["bytes"] for s in sections.values()),

@@ -309,26 +309,28 @@ class DeviceManager:
                             (info.uuid,))
 
     def _mount_destination(self, info: VolumeInfo, vol: dict) -> None:
-        """Mount an archive disk: the destination, or the mirror (the second copy)."""
+        """Mount an archive disk (of the archive, or of its second copy) at its number."""
         role = vol.get("role") or "destination"
-        what = "Destination" if role == "destination" else "Second copy"
+        slot = vol.get("set_no") or 1
+        what = f"Archive disk {slot}" if role == "destination" else f"Second-copy disk {slot}"
         try:
-            if role == "destination":
-                path = self.helper.mount_destination(info.dev_path, info.fstype)
-            else:
-                path = self.helper.mount_destination(info.dev_path, info.fstype, role=role)
+            path = self.helper.mount_destination(info.dev_path, info.fstype, role=role, slot=slot)
             self._upsert_row(info, role, volume_id=vol["id"], mount_path=path)
+            from archivist.archive.disks import note_free     # (it imports the job context, which imports this)
+            note_free(self.conn, vol["id"], path)
             log_event(self.conn, "info", f"{role}_connected", f"{what} “{vol['label']}” connected.", volume_id=vol["id"])
         except HelperError as e:
             self._upsert_row(info, "error", volume_id=vol["id"], mount_error=str(e))
-            log_event(self.conn, "error", f"{role}_mount_failed", f"Couldn't open the {what.lower()}: {e}",
+            log_event(self.conn, "error", f"{role}_mount_failed", f"Couldn't open {what.lower()} “{vol['label']}”: {e}",
                       volume_id=vol["id"])
 
     def _make_destination(self, row: dict) -> None:
         payload = json.loads(row["info"])
         role = payload.get("requested_role") or "destination"
-        what = "the destination" if role == "destination" else "the second copy"
-        label = payload.get("requested_label") or ("Archive" if role == "destination" else "Archive copy")
+        what = "an archive disk" if role == "destination" else "a second-copy disk"
+        slot = (self.conn.execute("SELECT max(set_no) FROM volume WHERE role=?", (role,)).fetchone()[0] or 0) + 1
+        label = payload.get("requested_label") or ("Archive" if role == "destination" else "Archive copy") + (
+            f" {slot}" if slot > 1 else "")
         fp = payload.get("fingerprint") or {}
         info = VolumeInfo(**{k: v for k, v in payload.items() if k in VolumeInfo.__dataclass_fields__})
         has_data = db.fetch_one(self.conn, "SELECT id, label FROM volume WHERE role='source' AND fs_uuid=? AND "
@@ -338,16 +340,13 @@ class DeviceManager:
                              f"A source drive can't become {what}.")
             return
         if info.fstype not in mountopts.DEST_FS:
-            self._upsert_row(info, "error", mount_error=f"{what.capitalize()} must be NTFS (recommended) or ext4, "
+            self._upsert_row(info, "error", mount_error=f"An archive disk must be NTFS (recommended) or ext4, "
                              f"not {info.fstype or 'unformatted'}.")
             return
         have = {r[0] for r in self.conn.execute("SELECT role FROM volume WHERE role IN ('destination', 'mirror')")}
-        if role in have:
-            self._upsert_row(info, "error", mount_error=f"There's already {what}. Archivist uses one of each.")
-            return
         if role == "mirror" and "destination" not in have:
-            self._upsert_row(info, "error", mount_error="Register the destination first: the second copy is a copy "
-                             "of it.")
+            self._upsert_row(info, "error", mount_error="Register an archive disk first: the second copy is a copy "
+                             "of the archive.")
             return
         try:
             if row.get("mount_path"):
@@ -362,10 +361,13 @@ class DeviceManager:
         now = now_iso()
         disk_id = self._upsert_disk(info)
         cur = self.conn.execute(
-            "INSERT INTO volume (label, role, disk_id, fs_type, fs_uuid, fs_label, part_uuid, size_bytes, fingerprint, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (label, role, disk_id, info.fstype, info.uuid, info.label, info.partuuid, info.size, json.dumps(fp), now))
-        self._mount_destination(info, {"id": cur.lastrowid, "label": label, "role": role})
+            "INSERT INTO volume (label, role, disk_id, fs_type, fs_uuid, fs_label, part_uuid, size_bytes, fingerprint, "
+            "created_at, set_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (label, role, disk_id, info.fstype, info.uuid, info.label, info.partuuid, info.size, json.dumps(fp), now,
+             slot))
+        noun = "archive disk" if role == "destination" else "second-copy disk"
+        log_event(self.conn, "info", f"{role}_registered", f"“{label}” is now {noun} {slot}.", volume_id=cur.lastrowid)
+        self._mount_destination(info, {"id": cur.lastrowid, "label": label, "role": role, "set_no": slot})
 
     # ── detach ──────────────────────────────────────────────────────────────────
     def _detached(self, row: dict) -> None:

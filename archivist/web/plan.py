@@ -13,6 +13,7 @@ import json
 import sqlite3
 
 from archivist import db, settings
+from archivist.archive import pack
 from archivist.catalog import log_event
 from archivist.copy import control as copy_control
 from archivist.plan import build, preflight
@@ -49,9 +50,11 @@ def _card(conn, p: dict, cur_basis: dict, latest_id: int) -> dict:
     stale = build.is_stale(json.loads(p["basis"]), cur_basis, approved=p["state"] == "approved")
     why = None
     if p["state"] in ("ready", "approved"):
-        # The destination and its free space are checked now, not when the plan was made: the
-        # destination may have been registered or plugged in since, or the margin changed in Settings.
-        live = preflight.space(conn, summary.get("new_bytes", 0), build.destination(conn))
+        # The archive disks are looked at now, not when the plan was made: one may have been
+        # registered since.
+        if p["state"] == "approved" or not stale:
+            summary["disks"] = _disk_cards(conn, p["id"], summary.get("disks") or [])
+        live = preflight.space(conn, summary)
         pre = sorted([live if c["key"] == "space" else c for c in pre], key=lambda c: preflight.LEVELS[c["level"]])
     if p["state"] == "ready":
         if p["id"] != latest_id:
@@ -71,20 +74,35 @@ def _card(conn, p: dict, cur_basis: dict, latest_id: int) -> dict:
             "compared_with": p["compared_with"], "changes": summary.get("changes")}
 
 
+def _disk_cards(conn, pid: int, planned: list[dict]) -> list[dict]:
+    """The plan's disks, with each one's registered name and how far copying to it has got."""
+    regs = {d["set_no"]: d for d in build.destinations(conn)}
+    done = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT disk_no, count(*), coalesce(sum(size), 0) FROM plan_item WHERE plan_id=? AND pinned=0 AND copy_state "
+        "IS NOT NULL GROUP BY disk_no", (pid,))}
+    out = []
+    for d in planned:
+        r = regs.get(d["no"])
+        out.append({**d, "label": r["label"] if r else None, "registered": bool(r),
+                    "connected": bool(r and r.get("mount_path")),
+                    "done_files": done.get(d["no"], (0, 0))[0], "done_bytes": done.get(d["no"], (0, 0))[1]})
+    return out
+
+
 def overview(conn: sqlite3.Connection) -> dict:
     why = build.ready(conn)
     cur = build.basis(conn)
     latest = db.fetch_one(conn, "SELECT * FROM plan ORDER BY id DESC LIMIT 1")
     approved = db.fetch_one(conn, "SELECT * FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1")
     job = db.fetch_one(conn, "SELECT j.*, NULL AS label FROM job j WHERE kind='plan' ORDER BY id DESC LIMIT 1")
-    dest = build.destination(conn)
-    dest_info = None
-    if dest:
-        mount = dest.get("mount_path")
+    disks = []
+    for d in build.destinations(conn):
+        mount = d.get("mount_path")
         fs = preflight.free_space(mount) if mount else None
-        dest_info = {"label": dest["label"], "fs_type": dest["fs_type"], "connected": bool(fs),
-                     "free": fs[0] if fs else None, "size": fs[1] if fs else dest["size_bytes"],
-                     "margin": preflight.margin(conn, fs[1]) if fs else None}
+        free = fs[0] if fs else d["free_bytes"]
+        size = fs[1] if fs else (d["fs_bytes"] or d["size_bytes"])
+        disks.append({"no": d["set_no"], "label": d["label"], "fs_type": d["fs_type"], "connected": bool(fs),
+                      "free": free, "size": size, "margin": preflight.margin(conn, size) if size else None})
     latest_id = latest["id"] if latest else 0
     return {
         "can_build": why is None, "why_not": why,
@@ -94,7 +112,9 @@ def overview(conn: sqlite3.Connection) -> dict:
         "approved": _card(conn, approved, cur, latest_id) if approved and approved["id"] != latest_id else None,
         "dry_run": bool(settings.get(conn, "dry_run")),
         "copy": copy_control.status(conn) if approved else None,
-        "destination": dest_info,
+        "destination": disks[0] if disks else None,
+        "archive_disks": disks,
+        "new_disk_bytes": pack.new_disk_bytes(conn),
         "photo_layout": settings.get(conn, "photo_layout"),
         "sections": SECTIONS,
     }
@@ -214,11 +234,6 @@ def approve(conn: sqlite3.Connection, pid: int) -> dict:
         card = _card(conn, p, build.basis(conn), latest)
         if not card["can_approve"]:
             raise PlanError(card["why_not"] or "This plan can't be approved.")
-        # Free space may have changed since the plan was made.
-        dest = build.destination(conn)
-        space = preflight.space(conn, card["summary"].get("new_bytes", 0), dest)
-        if space["level"] == "error":
-            raise PlanError(space["text"])
         for (old,) in conn.execute("SELECT id FROM plan WHERE state='approved'").fetchall():
             conn.execute("DELETE FROM plan_item WHERE plan_id=?", (old,))
             conn.execute("DELETE FROM plan_folder WHERE plan_id=?", (old,))

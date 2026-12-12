@@ -67,8 +67,9 @@ class Piece:
 
 
 class Transfer:
-    def __init__(self, ctx: JobContext, disk: dict, writer: DestWriter):
+    def __init__(self, ctx: JobContext, disk: dict, writer: DestWriter, keep_share: float = 1.0):
         self.ctx = ctx
+        self.keep_share = keep_share        # the share of the safety margin kept free
         self.conn = ctx.conn
         self.disk = disk
         self.writer = writer
@@ -94,7 +95,7 @@ class Transfer:
         except OSError as e:
             raise disks.failure(self.ctx, self.disk, self.writer, e, "Checking free space") from None
         if not self.keep:
-            self.keep = preflight.margin(self.conn, total)
+            self.keep = int(preflight.margin(self.conn, total) * self.keep_share)
         if free - size < self.keep:
             who = disks.name(self.disk)
             raise JobStopped("archive_full", f"{who[0].upper()}{who[1:]} has {human_bytes(free)} free, and Archivist "

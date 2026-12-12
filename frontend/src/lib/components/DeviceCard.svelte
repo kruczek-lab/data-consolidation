@@ -2,7 +2,8 @@
   import { api, toast } from '../state.svelte.js';
   import { bytes, fsName } from '../format.js';
 
-  let { device, archive = { destination: false, mirror: false }, onchange = () => {} } = $props();
+  // archive: how many archive disks and second-copy disks are registered already.
+  let { device, archive = { destination: 0, mirror: 0 }, onchange = () => {} } = $props();
   let label = $state('');
   let codepage = $state('437');
   let mode = $state('register'); // register | destination | mirror
@@ -35,8 +36,14 @@
     e.preventDefault();
     const role = mode === 'mirror' ? 'mirror' : 'destination';
     call(`/api/devices/${device.kname}/destination`, { label, confirm: confirmText, role },
-      role === 'mirror' ? 'Setting it up as the second copy…' : 'Setting it up as the destination…');
+      role === 'mirror' ? `Setting it up as second-copy disk ${nextNo}…` : `Setting it up as archive disk ${nextNo}…`);
   };
+  const nextNo = $derived((mode === 'mirror' ? archive.mirror : archive.destination) + 1);
+  function use(m) {
+    mode = m;
+    const n = (m === 'mirror' ? archive.mirror : archive.destination) + 1;
+    if (!label) label = m === 'mirror' ? (n > 1 ? `Archive copy ${n}` : 'Archive copy') : n > 1 ? `Archive ${n}` : 'Archive';
+  }
 </script>
 
 <article class="card stack" class:attention={device.state === 'new' || device.state === 'ambiguous'}>
@@ -85,10 +92,13 @@
         {/if}
         <div class="row">
           <button class="btn primary" disabled={busy || !label.trim()}>Register as a source</button>
-          {#if !archive.destination}
-            <button type="button" class="btn quiet small" onclick={() => (mode = 'destination')}>Use as the destination instead…</button>
-          {:else if !archive.mirror}
-            <button type="button" class="btn quiet small" onclick={() => (mode = 'mirror')}>Use as the second copy instead…</button>
+          <button type="button" class="btn quiet small" onclick={() => use('destination')}>
+            {archive.destination ? `Use as archive disk ${archive.destination + 1} instead…` : 'Use for the archive instead…'}
+          </button>
+          {#if archive.destination}
+            <button type="button" class="btn quiet small" onclick={() => use('mirror')}>
+              {archive.mirror ? `Use as second-copy disk ${archive.mirror + 1} instead…` : 'Use for the second copy instead…'}
+            </button>
           {/if}
         </div>
         <p class="tiny muted">It stays read-only either way. Registering only gives it a name so it can be scanned.</p>
@@ -97,19 +107,23 @@
       <form class="stack" onsubmit={destination}>
         {#if mode === 'mirror'}
           <p class="note warn">
-            The second copy is kept identical to the destination, so losing either disk loses nothing. Archivist writes to
-            it. Use a blank NTFS disk at least as big as the destination (the setup guide shows how to format it). A drive
-            with your old files on it can't be the second copy.
+            The second copy holds the same files as the archive disks, so losing any one disk loses nothing. Each archive
+            disk's copy goes whole onto one second-copy disk: a disk the same size holds one archive disk, a disk twice the
+            size holds two. Archivist writes to it. Use a blank NTFS disk (the setup guide shows how to format it). A drive
+            with your old files on it can't be part of the second copy.
           </p>
         {:else}
           <p class="note warn">
-            The destination is the one disk Archivist writes to: the archive and catalog backups go there. Format it as NTFS
-            first (the setup guide shows how). A drive with your old files on it can't be the destination.
+            Archive disks are the only disks Archivist writes to: the archive, and catalog backups, go there.
+            {#if archive.destination}This one becomes archive disk {archive.destination + 1}: copying fills the disks in
+              order.{/if}
+            Use a blank disk formatted as NTFS (the setup guide shows how). A drive with your old files on it can't be an
+            archive disk.
           </p>
         {/if}
         <label class="stack small" style="gap:4px">
-          <span>Name for the {mode === 'mirror' ? 'second copy' : 'destination'}</span>
-          <input type="text" bind:value={label} placeholder={mode === 'mirror' ? 'e.g. Archive 8TB – copy' : 'e.g. Archive 8TB'} maxlength="80" required />
+          <span>Name for {mode === 'mirror' ? 'second-copy' : 'archive'} disk {nextNo} (what you'd write on a sticker)</span>
+          <input type="text" bind:value={label} placeholder={mode === 'mirror' ? 'e.g. Archive copy' : 'e.g. Archive 1'} maxlength="80" required />
         </label>
         <label class="stack small" style="gap:4px">
           <span>Type the name again to confirm</span>
@@ -117,7 +131,7 @@
         </label>
         <div class="row">
           <button class="btn danger" disabled={busy || !label.trim() || confirmText !== label}>
-            {mode === 'mirror' ? 'Make it the second copy' : 'Make it the destination'}
+            {mode === 'mirror' ? `Make it second-copy disk ${nextNo}` : `Make it archive disk ${nextNo}`}
           </button>
           <button type="button" class="btn quiet small" onclick={() => (mode = 'register')}>Back</button>
         </div>

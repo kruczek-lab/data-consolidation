@@ -16,7 +16,6 @@
     mismatch: ['Changed', 'bad'],
     unreadable: ["Can't be read", 'bad'],
   };
-  const ROLE = { destination: 'Destination', mirror: 'Second copy' };
 
   async function load() {
     try {
@@ -37,8 +36,18 @@
     });
   });
 
-  const dest = $derived(o?.disks.find((d) => d.role === 'destination'));
-  const mir = $derived(o?.disks.find((d) => d.role === 'mirror'));
+  const dests = $derived(o ? o.disks.filter((d) => d.role === 'destination') : []);
+  const mirs = $derived(o ? o.disks.filter((d) => d.role === 'mirror') : []);
+  const dest = $derived(dests[0]);
+  const mir = $derived(mirs[0]);
+  const groups = $derived([
+    ['Archive disks', dests],
+    ['Second copy', mirs],
+  ]);
+  function role(d) {
+    if (d.role === 'mirror') return mirs.length > 1 ? `Second-copy disk ${d.set_no}` : 'Second copy';
+    return dests.length > 1 ? `Archive disk ${d.set_no}` : 'Archive disk';
+  }
   // The live job (with progress) for a disk, if one is going.
   const jobFor = (d) => live.jobs.find((j) => j.volume_id === d.volume_id && ['verify', 'mirror', 'repair', 'purge'].includes(j.kind));
 
@@ -57,7 +66,7 @@
   const check = (d) => call(`/api/archive/${d.volume_id}/check`, {},
     d.connected ? `Checking “${d.label}”: every file is read back.` : `“${d.label}” is checked as soon as it's connected.`);
   const repair = (d) => call(`/api/archive/${d.volume_id}/repair`, {}, `Repairing “${d.label}”…`);
-  const updateMirror = () => call('/api/archive/mirror', {}, 'Updating the second copy…');
+  const updateMirror = (d) => call('/api/archive/mirror', { volume_id: d.volume_id }, `Updating “${d.label}”…`);
   async function purge(d) {
     await call(`/api/archive/${d.volume_id}/purge`, { confirm: typed[d.volume_id] || '' }, `Removing the replaced files from “${d.label}”…`);
     typed[d.volume_id] = '';
@@ -102,10 +111,28 @@
       <section class="card stack">
         <h2>No archive disk yet</h2>
         <p class="small">
-          Plug in the blank NTFS disk that will hold the archive. On the <a href="/drives">Drives</a> page, choose
-          <strong>Use as the destination</strong>.
+          Plug in a blank NTFS disk to hold the archive. On the <a href="/drives">Drives</a> page, choose
+          <strong>Use for the archive</strong>. If the plan needs more than one disk, add the others the same way, now or
+          once the first is full.
         </p>
       </section>
+    {/if}
+
+    {#if o.due}
+      <p class="note {o.due.overdue && !o.due.connected ? 'warn' : 'neutral'} small">
+        {#if o.due.overdue}
+          {o.due.connected ? 'Being checked soon' : 'Due for its check'}: <strong>{o.due.label}</strong>
+          (since {date(o.due.next_check)}).{#if !o.due.connected} Plug it in and the check starts by itself.{/if}
+        {:else}
+          Next check: <strong>{o.due.label}</strong>, {date(o.due.next_check)}.
+        {/if}
+        {#if o.disks.length > 2 && o.scrub_days < 90}
+          <span class="muted">
+            Disks kept unplugged in a drawer barely change; checking each every three months or so is plenty (<a
+              href="/settings#archive">Settings</a>).
+          </span>
+        {/if}
+      </p>
     {/if}
 
     {#if o.dry_run && dest}
@@ -115,8 +142,11 @@
       </p>
     {/if}
 
+    {#each groups as [title, list] (title)}
+    {#if list.length || (title === 'Second copy' && dest)}
+    {#if dests.length > 1 || mirs.length > 1}<h2 class="group">{title}</h2>{/if}
     <div class="cards">
-      {#each o.disks as d (d.volume_id)}
+      {#each list as d (d.volume_id)}
         {@const job = jobFor(d)}
         {@const lc = d.last_check}
         {@const pl = listOf(d, 'problems')}
@@ -125,7 +155,7 @@
         <section class="card stack" class:attention={d.problems.total > 0} aria-labelledby="disk-{d.volume_id}">
           <div class="row between">
             <div>
-              <p class="label">{ROLE[d.role]}</p>
+              <p class="label">{role(d)}</p>
               <h2 id="disk-{d.volume_id}" class="wrap">{d.label}</h2>
             </div>
             <span class="badge {d.connected ? 'good' : 'neutral'}">{d.connected ? 'Connected' : 'Not connected'}</span>
@@ -136,12 +166,30 @@
             {#if d.free !== null && d.free !== undefined}
               <div><dt>Free</dt><dd class="num">{bytes(d.free)} of {bytes(d.total)}</dd></div>
             {/if}
-            {#if d.role === 'mirror' && d.behind}
+            {#if d.role === 'mirror'}
               <div>
-                <dt>Matches the destination</dt>
+                <dt>Holds the copy of</dt>
                 <dd>
-                  {#if d.behind.files}<span class="num">{plural(d.behind.files, 'file')} ({bytes(d.behind.bytes)}) still to copy</span>
-                  {:else}Yes{#if d.synced_at}<span class="muted">, updated {ago(d.synced_at)}</span>{/if}{/if}
+                  {#each d.holds as h (h.volume_id)}
+                    <span class="block">
+                      <strong>{h.label}</strong>:
+                      {#if h.behind.files}<span class="num">{plural(h.behind.files, 'file')} ({bytes(h.behind.bytes)}) still to copy</span>
+                      {:else if h.synced_at}up to date<span class="muted">, updated {ago(h.synced_at)}</span>
+                      {:else}not copied yet{/if}
+                    </span>
+                  {:else}
+                    <span class="muted">No archive disk's copy yet</span>
+                  {/each}
+                </dd>
+              </div>
+            {:else if mirs.length}
+              <div>
+                <dt>Its second copy</dt>
+                <dd>
+                  {#if d.copy}
+                    On <strong>{d.copy.label}</strong>{#if d.copy.behind.files}: <span class="num">{plural(d.copy.behind.files, 'file')} still to copy</span>
+                    {:else if d.copy.synced_at}, up to date{/if}
+                  {:else}<span class="muted">None yet: no second-copy disk has room for it</span>{/if}
                 </dd>
               </div>
             {/if}
@@ -167,10 +215,10 @@
             </div>
             <p class="small">
               {#if d.role === 'mirror'}
-                Updating the second copy copies these again from the destination.
+                Updating the second copy copies these again from their archive disk.
               {:else}
-                Repair puts back a good copy from {mir ? 'the second copy or ' : ''}a source drive with the same file. The
-                damaged file is moved aside first, never deleted.
+                Repair puts back a good copy from {mir ? 'the second copy, ' : ''}{dests.length > 1 ? 'another archive disk, ' : ''}or
+                a source drive with the same file. The damaged file is moved aside first, never deleted.
               {/if}
             </p>
           {/if}
@@ -200,8 +248,8 @@
             {#if d.problems.total && d.role === 'destination'}
               <button class="btn primary" disabled={busy || !!d.job || o.dry_run} onclick={() => repair(d)}>Repair</button>
             {/if}
-            {#if d.role === 'mirror' && (d.behind?.files || d.problems.total)}
-              <button class="btn primary" disabled={busy || !!d.job || o.dry_run} onclick={updateMirror}>Update the second copy</button>
+            {#if d.role === 'mirror' && d.holds.length && (d.behind?.files || d.problems.total)}
+              <button class="btn primary" disabled={busy || !!d.job || o.dry_run} onclick={() => updateMirror(d)}>Update it</button>
             {/if}
           </div>
 
@@ -280,24 +328,44 @@
         </section>
       {/each}
 
-      {#if dest && !mir}
+      {#if title === 'Second copy' && dest && !mir}
         <section class="card stack">
           <p class="label">Second copy</p>
           <h2>None yet</h2>
           <p class="small">
-            A second disk kept identical to the archive means one disk failing loses nothing. Plug in a blank NTFS disk at
-            least as big as <strong>{dest.label}</strong>, and on the <a href="/drives">Drives</a> page choose
-            <strong>Use as the second copy</strong>. It's then updated by itself whenever both disks are connected.
+            A second copy of every archive disk means one disk failing loses nothing. Plug in a blank NTFS disk and on the
+            <a href="/drives">Drives</a> page choose <strong>Use for the second copy</strong>. Each archive disk's copy goes
+            whole onto one second-copy disk: one the same size as an archive disk holds one, a disk twice the size holds
+            two. It's then updated by itself whenever it's connected with one of its archive disks.
+          </p>
+          <p class="small muted">Until then, keep your old drives: they're the other copy.</p>
+        </section>
+      {:else if title === 'Second copy' && o.unplaced.length}
+        <section class="card stack attention">
+          <p class="label">Second copy</p>
+          <h2>{o.unplaced.length === 1 ? `${o.unplaced[0].label} has no second copy yet` : `${o.unplaced.length} archive disks have no second copy yet`}</h2>
+          <p class="small">
+            No second-copy disk has room for {o.unplaced.length === 1 ? 'it' : 'them'}. Add a blank disk of at least
+            {bytes(Math.max(...o.unplaced.map((u) => u.need)))} on the <a href="/drives">Drives</a> page
+            (<strong>Use for the second copy</strong>). Until then, keep your old drives.
           </p>
         </section>
       {/if}
     </div>
+    {/if}
+    {/each}
   {:else if !err}
     <p class="muted">Loading…</p>
   {/if}
 </main>
 
 <style>
+  .group {
+    margin-top: 8px;
+  }
+  .block {
+    display: block;
+  }
   .facts {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));

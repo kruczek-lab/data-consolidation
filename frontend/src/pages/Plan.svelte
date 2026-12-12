@@ -190,12 +190,24 @@
       busy = false;
     }
   }
+  function diskName(no, label) {
+    const many = (c?.disks_total || s?.disks?.length || 1) > 1;
+    if (!label) return `archive disk ${no}`;
+    return many ? `archive disk ${no} “${label}”` : `“${label}”`;
+  }
+  function partText(p) {
+    if (!p.top) return 'Files at the top';
+    let span = '';
+    if (!p.whole && p.first) span = p.first === p.last ? ` ${p.first}` : ` ${p.first} … ${p.last}`;
+    return `${p.top}/${span}${p.whole ? ' (all of it)' : ''}`;
+  }
   async function startCopying() {
-    const dest = o.destination?.label || 'the destination';
+    const n = c.disks_total || 1;
+    const onto = n > 1 ? `your ${n} archive disks, one disk at a time and` : `“${o.destination?.label || 'the archive disk'}”,`;
     const text =
       `Start copying? This switches dry run off.\n\n` +
-      `${count(c.left_files)} files (${bytes(c.left_bytes)}) will be copied onto “${dest}”, drive by drive. ` +
-      'Each copy is read back from the destination and checked before it counts. ' +
+      `${count(c.left_files)} files (${bytes(c.left_bytes)}) will be copied onto ${onto} drive by drive. ` +
+      'Each copy is read back from the archive disk and checked before it counts. ' +
       'Your source drives are only read, never written to.\n\nYou can pause at any time.';
     if (!confirm(text)) return;
     await copyCall('start', 'Copying started. Dry run is off.');
@@ -307,19 +319,10 @@
           {:else}no changes.{/if}
         </p>
       {/if}
-      {#if o.destination}
-        <p class="small muted">
-          Destination: <strong>{o.destination.label}</strong>
-          {#if o.destination.connected}
-            · {bytes(o.destination.free)} free of {bytes(o.destination.size)}
-          {:else}
-            · not connected
-          {/if}
-        </p>
-      {/if}
     </section>
 
     {#if c && tab === 'browse' && !path}{@render copyCard()}{/if}
+    {#if s.disks?.length && tab === 'browse' && !path && !c?.finished}{@render disksCard()}{/if}
 
     {#if tab === 'browse' && !path && plan.preflight.length && !c?.started}
       <section class="card stack" style="gap:10px">
@@ -528,9 +531,10 @@
     {#if !c.started}
       <p class="small">
         Copies <strong class="num">{count(c.left_files)}</strong> files ({bytes(c.left_bytes)}) onto
-        <strong>{o.destination?.label || 'the destination'}</strong>, one drive at a time. Every copy is read back from the
-        destination and checked against its hash before it counts; your drives are only read. Dry run is
-        {o.dry_run ? 'on: starting switches it off.' : 'off.'}
+        {#if (c.disks_total || 1) > 1}your <strong>{c.disks_total} archive disks</strong>, filling one disk before the
+          next,{:else}<strong>{o.destination?.label || 'the archive disk'}</strong>,{/if} one drive at a time. Every copy is
+        read back from the archive disk and checked against its hash before it counts; your drives are only read. Dry run
+        is {o.dry_run ? 'on: starting switches it off.' : 'off.'}
       </p>
       {#if c.why_not}<p class="note warn small">{c.why_not}</p>{/if}
       <div class="row">
@@ -555,8 +559,9 @@
       {#if running}
         <p class="small">
           {#if running.kind === 'finish'}
-            Writing the archive's README, manifest and report…
+            Writing the README, manifest and report{#if prog.disk} on <strong>{prog.disk}</strong>{/if}…
           {:else}
+            {#if (c.disks_total || 1) > 1 && c.disk}Filling <strong>{diskName(c.disk.no, c.disk.label)}</strong>.{/if}
             From <strong>{running.label}</strong>: {count(prog.files_done || 0)} of {count(prog.files_total || 0)} files
             {#if prog.mbps}<span class="muted num"> · {prog.mbps} MB/s</span>{/if}
             {#if prog.current}<span class="tiny muted wrap block">{prog.current}</span>{/if}
@@ -564,10 +569,16 @@
         </p>
       {/if}
 
-      {#if c.waiting_for_destination}
+      {#if c.waiting_for_destination && c.disk && !c.disk.registered}
         <p class="note warn small">
-          Plug the destination <strong>{o.destination?.label}</strong> back in. Copying goes on by itself; nothing
-          half-written counts as copied.
+          {#if c.disk.no > 1}Archive disk {c.disk.no - 1} is full, so copying goes on onto archive disk {c.disk.no}.{/if}
+          Plug in a blank disk and choose <strong>Use for the archive</strong> on the <a href="/drives">Drives</a> page.
+          Copying goes on by itself once it's ready.
+        </p>
+      {:else if c.waiting_for_destination}
+        <p class="note warn small">
+          Plug in <strong>{c.disk ? diskName(c.disk.no, c.disk.label) : o.destination?.label}</strong>. Copying goes on by
+          itself; nothing half-written counts as copied.
         </p>
       {:else if c.paused && o.dry_run}
         <p class="note warn small">Dry run is back on, so copying is paused. Press Start copying to go on where it stopped.</p>
@@ -602,9 +613,10 @@
 
       {#if c.finished}
         <p class="small">
-          The archive's own files are on the destination: <code>README.txt</code>, and in <code>_Archivist</code> the
-          report, the manifest of every file with its BLAKE3 hash, and a list of every file on every drive and what became
-          of it. You can unplug every drive.
+          The archive's own files are on {(c.disks_total || 1) > 1 ? 'every archive disk' : 'the archive disk'}:
+          <code>README.txt</code>, and in <code>_Archivist</code> the report, the manifest of every file with its BLAKE3
+          hash{(c.disks_total || 1) > 1 ? ' and the disk it is on' : ''}, and a list of every file on every drive and what
+          became of it. You can unplug every drive.
         </p>
         <p class="small">
           Checking the archive, repairs and the second copy are on the <a href="/archive">Archive</a> page.
@@ -650,6 +662,71 @@
   </section>
 {/snippet}
 
+{#snippet disksCard()}
+  {@const many = s.disks.length > 1}
+  {@const missing = s.disks.filter((d) => !d.registered).length}
+  <section class="card stack disks" style="gap:10px">
+    <div class="stack" style="gap:4px">
+      <h2>{many ? `${s.disks.length} archive disks` : 'The archive disk'}</h2>
+      <p class="small muted">
+        {#if many}
+          The archive is split across disks, filled in this order: music first, then photos, then everything else.
+          Folders stay together where they fit; the folders continue from one disk to the next, so nothing clashes.
+        {:else if s.disks[0].registered}
+          It all fits on {diskName(1, s.disks[0].label)}.
+        {:else}
+          It all fits on one disk.
+        {/if}
+        {#if missing}
+          {missing === 1 ? 'One disk isn’t' : `${missing} disks aren’t`} registered yet: any blank disk of about
+          {bytes(o.new_disk_bytes)} will do, registered on the Drives page whenever you like, even once copying has
+          started.
+        {/if}
+      </p>
+    </div>
+    <ol class="disklist">
+      {#each s.disks as d (d.no)}
+        {@const pct = d.new_files ? Math.min(100, (100 * d.done_files) / d.new_files) : 0}
+        <li>
+          <div class="row between">
+            <span class="wrap">
+              <strong>Disk {d.no}</strong>
+              {#if d.label}<span class="small"> “{d.label}”</span>{:else}<span class="small muted"> a blank disk, not registered yet</span>{/if}
+            </span>
+            {#if !d.registered}<span class="badge neutral">Not registered</span>
+            {:else if d.connected}<span class="badge good">Connected</span>
+            {:else}<span class="badge neutral">Not connected</span>{/if}
+          </div>
+          <span class="tiny muted num">
+            {plural(d.files, 'file')} · {bytes(d.bytes)}{#if d.new_files !== d.files} · {count(d.new_files)} new{/if}
+          </span>
+          {#if c?.started && d.new_files}
+            <div class="bar thin" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
+              aria-label="Copied to disk {d.no}"><span style="width:{pct}%"></span></div>
+          {/if}
+          {#if d.parts?.length}
+            <ul class="parts">
+              {#each d.parts as p (p.top)}
+                <li class="tiny"><span class="wrap">{partText(p)}</span><span class="muted num nowrap">{bytes(p.bytes)}</span></li>
+              {/each}
+            </ul>
+          {/if}
+        </li>
+      {/each}
+    </ol>
+    {#if s.too_big}
+      <p class="note warn small">
+        {plural(s.too_big, 'file')} ({bytes(s.too_big_bytes)}) {s.too_big === 1 ? 'is' : 'are'} bigger than an archive
+        disk can hold, so {s.too_big === 1 ? 'it isn’t' : 'they aren’t'} copied. The report lists them.
+      </p>
+    {/if}
+    <p class="tiny muted">
+      Each disk gets its own README saying what's on it and on the others, and the manifest of the whole archive.
+      A disk can turn out to hold a little less than planned; then the rest simply goes on the next one.
+    </p>
+  </section>
+{/snippet}
+
 {#snippet fileRow(it, showPath)}
   <li class="file">
     {#if it.thumb}<Thumb hex={it.hex} has={it.thumb} size={44} />{/if}
@@ -674,6 +751,43 @@
 {/snippet}
 
 <style>
+  .disklist {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 10px;
+  }
+  .disklist > li {
+    display: grid;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .parts {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 2px;
+  }
+  .parts li {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .disks .bar.thin {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+  .disks .bar.thin span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+  }
   .copy .bar {
     height: 10px;
     border-radius: 999px;

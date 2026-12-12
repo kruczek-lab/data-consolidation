@@ -240,15 +240,13 @@ def create_app(cfg: Config) -> FastAPI:
         row = db.fetch_one(c, "SELECT * FROM attached_device WHERE kname=?", (kname,))
         role = str(body.get("role") or "destination")
         if role not in ("destination", "mirror"):
-            error(400, "A new archive disk is the destination or the mirror (the second copy).")
-        what = "the destination" if role == "destination" else "the second copy"
+            error(400, "A new archive disk is part of the archive or of its second copy.")
+        what = "an archive disk" if role == "destination" else "a second-copy disk"
         if not row or row["match_state"] not in ("new", "ambiguous"):
             error(409, f"Only a newly connected drive can become {what}.")
         have = {r[0] for r in c.execute("SELECT role FROM volume WHERE role IN ('destination', 'mirror')")}
-        if role in have:
-            error(409, f"There's already {what}. Archivist uses one of each.")
         if role == "mirror" and "destination" not in have:
-            error(409, "Register the destination first: the second copy is a copy of it.")
+            error(409, "Register an archive disk first: the second copy is a copy of the archive.")
         label = str(body.get("label") or "").strip()
         if not LABEL_RE.match(label):
             error(400, f"Give {what} a name of 1 to 80 characters.")
@@ -511,8 +509,10 @@ def create_app(cfg: Config) -> FastAPI:
         return {"job_id": _archive_call(archive_control.repair, conn(), vid)}
 
     @app.post("/api/archive/mirror")
-    def archive_mirror():
-        return {"job_id": _archive_call(archive_control.update_mirror, conn())}
+    def archive_mirror(body: dict | None = Body(None)):
+        vid = (body or {}).get("volume_id")
+        ids = _archive_call(archive_control.update_mirror, conn(), int(vid) if vid else None)
+        return {"job_id": ids[0], "job_ids": ids}
 
     @app.post("/api/archive/{vid}/purge")
     def archive_purge(vid: int, body: dict = Body(...)):

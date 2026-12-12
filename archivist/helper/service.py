@@ -28,6 +28,7 @@ DEV_RE = re.compile(r"^/dev/(sd[a-z]{1,3}\d{0,3}|nvme\d+n\d+(p\d+)?|mmcblk\d+(p\
                     r"|loop\d+(p\d+)?|mapper/[A-Za-z0-9_.-]{1,64})$")
 SMART_TYPES = {None, "sat", "usbjmicron", "usbcypress", "usbsunplus", "usbprolific",
                "sntjmicron", "sntasmedia", "sntrealtek", "nvme", "ata", "scsi"}
+SLOT_RE = re.compile(r"^[1-9][0-9]{0,3}$")      # archive disk numbers: 1 to 9999
 SYSTEM_MOUNTS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/etc"}
 
 
@@ -266,8 +267,9 @@ class HelperService:
     def cmd_unmount(self, path: str, lazy: bool = False) -> dict:
         real = os.path.realpath(path)
         src = os.path.realpath(self.cfg.source_root)
-        archive = {os.path.realpath(self.cfg.dest_root), os.path.realpath(self.cfg.mirror_root)}
-        if not (real.startswith(src + os.sep) or real in archive):
+        roots = {os.path.realpath(self.cfg.dest_root), os.path.realpath(self.cfg.mirror_root)}
+        archive = real in roots or (os.path.dirname(real) in roots and SLOT_RE.match(os.path.basename(real)))
+        if not (real.startswith(src + os.sep) or archive):
             raise HelperError(f"{path} is not an Archivist mount")
         if not any(m.target == real for m in self.mounts()):
             return {"unmounted": False, "reason": "not mounted"}
@@ -321,22 +323,43 @@ class HelperService:
             self.run(["blockdev", "--setrw", f"/dev/{name}"])
         return {"registered": True, "ptuuid": ptuuid}
 
-    def cmd_mount_destination(self, dev: str, fstype: str, role: str = "destination") -> dict:
-        target = self._archive_root(role)
-        other = self._archive_root("mirror" if role == "destination" else "destination")
+    def _archive_slot(self, role: str, slot) -> str:
+        """Where archive disk number ``slot`` of the archive (or of its second copy) is mounted."""
+        root = self._archive_root(role)
+        if slot is None:
+            return root                 # a worker from before archive disks were numbered
+        if not SLOT_RE.match(str(slot)):
+            raise HelperError(f"bad archive disk number {slot!r}")
+        return os.path.join(root, str(int(slot)))
+
+    def cmd_mount_destination(self, dev: str, fstype: str, role: str = "destination", slot=None) -> dict:
+        target = self._archive_slot(role, slot)
+        roots = {self._archive_root("destination"), self._archive_root("mirror")}
         dev = self.check_dev(dev)
         self._require_block(dev)
         kname = self.kname(dev)
         disk = self.disk_of(kname)
         if not self.allowlisted(disk):
             raise HelperError("this disk isn't registered as a destination")
+        mine = f"/dev/{kname}"
         for m in self.mounts():
             if m.target == target:
-                if m.source == f"/dev/{kname}":
+                if m.source == mine:
                     return {"mount_path": target, "already": True}
                 raise HelperError(f"something else is mounted at {target}")
-            if m.target == other and m.source == f"/dev/{kname}":
-                raise HelperError(f"this disk is already mounted at {other}")
+            archive = m.target in roots or os.path.dirname(m.target) in roots
+            if m.source == mine and archive:
+                if m.target in roots and target not in roots:
+                    # Mounted the old way, straight at the root, before archive disks were numbered:
+                    # unmount it there, so it can be mounted at its number.
+                    res = self.run(["umount", m.target])
+                    if res.returncode != 0:
+                        raise HelperError(f"couldn't unmount it from {m.target}: {(res.stderr or res.stdout).strip()}")
+                    continue
+                raise HelperError(f"this disk is already mounted at {m.target}")
+            if m.target in roots and target not in roots and os.path.dirname(target) == m.target:
+                raise HelperError(f"another disk is mounted at {m.target}, where archive disks used to go. Unmount "
+                                  f"it (sudo umount {m.target}) or run the setup script again.")
         os.makedirs(target, exist_ok=True)
         res = self.run(mountopts.dest_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid))
         if res.returncode != 0:

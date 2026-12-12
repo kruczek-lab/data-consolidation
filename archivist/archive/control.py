@@ -43,13 +43,28 @@ def repair(conn, vid: int) -> int:
     return queue_job(conn, "repair", vid)
 
 
-def update_mirror(conn) -> int:
-    m = disks.disk(conn, "mirror")
-    if not m:
-        raise ArchiveError("Register a second disk first (Drives page: a newly connected drive, then Use as the second "
-                           "copy).")
+def update_mirror(conn, vid: int | None = None) -> list[int]:
+    """Update one second-copy disk, or every one that holds an archive disk's copy."""
+    from archivist.archive import mirror
+
+    if vid is not None:
+        m = _disk(conn, vid)
+        if m["role"] != "mirror":
+            raise ArchiveError("That disk isn't part of the second copy.")
+        mirrors = [m]
+    else:
+        mirrors = disks.of_role(conn, "mirror")
+    if not mirrors:
+        raise ArchiveError("Register a second-copy disk first (Drives page: a newly connected blank drive, then Use for "
+                           "the second copy).")
     _no_dry_run(conn, "updating the second copy")
-    return queue_job(conn, "mirror", m["volume_id"])
+    mirror.assign(conn)
+    if vid is None:
+        mirrors = [m for m in mirrors if mirror.dests_of(conn, m["volume_id"])]
+        if not mirrors:
+            raise ArchiveError("No second-copy disk has room for an archive disk's copy yet: each holds whole archive "
+                               "disks, so it needs to be at least as big as one.")
+    return [queue_job(conn, "mirror", m["volume_id"]) for m in mirrors]
 
 
 def purge(conn, vid: int, confirm: str) -> int:

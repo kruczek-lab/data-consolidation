@@ -31,7 +31,11 @@
 
   const sources = $derived((data?.drives || []).filter((d) => d.role === 'source'));
   const dests = $derived((data?.drives || []).filter((d) => d.role === 'destination' || d.role === 'mirror'));
-  const archive = $derived({ destination: dests.some((d) => d.role === 'destination'), mirror: dests.some((d) => d.role === 'mirror') });
+  const archive = $derived({
+    destination: dests.filter((d) => d.role === 'destination').length,
+    mirror: dests.filter((d) => d.role === 'mirror').length,
+  });
+  const destOrder = (d) => (d.role === 'destination' ? 0 : 1) * 10000 + (d.set_no || 1);
   const pending = $derived((data?.devices || []).filter((d) => !['matched', 'destination', 'mirror', 'ignored'].includes(d.state)));
   // Partitions that hold nothing of yours (EFI, recovery): one quiet line, not a card each.
   const setAside = $derived((data?.devices || []).filter((d) => d.state === 'ignored'));
@@ -112,12 +116,14 @@
           <h2>Archive disks</h2>
           <a class="small" href="/archive">Check and repair them on the Archive page</a>
         </div>
-        {#each dests as d (d.id)}
+        {#each [...dests].sort((a, b) => destOrder(a) - destOrder(b)) as d (d.id)}
           <div class="card row between">
             <div>
               <h3>{d.label}</h3>
               <p class="small muted">
-                {d.role === 'mirror' ? 'Second copy' : 'Destination'} · {(d.fs_type || '').toUpperCase()} · {d.connected ? 'connected, writable' : 'not connected'}
+                {#if d.role === 'mirror'}{archive.mirror > 1 ? `Second-copy disk ${d.set_no}` : 'Second copy'}
+                {:else}{archive.destination > 1 ? `Archive disk ${d.set_no}` : 'Archive disk'}{/if}
+                · {(d.fs_type || '').toUpperCase()} · {d.connected ? 'connected, writable' : 'not connected'}
               </p>
             </div>
             <span class="badge {d.connected ? 'good' : 'neutral'}">{d.connected ? 'Connected' : 'Not connected'}</span>

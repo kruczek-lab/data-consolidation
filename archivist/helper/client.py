@@ -16,7 +16,7 @@ class Helper(Protocol):
     def read_signature(self, dev: str) -> dict: ...
     def smart(self, dev: str, dtype: str | None = None) -> dict: ...
     def register_destination(self, dev: str, label: str = "", role: str = "destination") -> dict: ...
-    def mount_destination(self, dev: str, fstype: str, role: str = "destination") -> str: ...
+    def mount_destination(self, dev: str, fstype: str, role: str = "destination", slot: int | None = None) -> str: ...
     def flush_destination(self, dev: str) -> None: ...
 
 
@@ -69,8 +69,10 @@ class HelperClient:
         extra = {"role": role} if role != "destination" else {}
         return self.call("register_destination", dev=dev, label=label, **extra)
 
-    def mount_destination(self, dev, fstype, role="destination") -> str:
+    def mount_destination(self, dev, fstype, role="destination", slot=None) -> str:
         extra = {"role": role} if role != "destination" else {}
+        if slot is not None:
+            extra["slot"] = int(slot)
         return self.call("mount_destination", dev=dev, fstype=fstype, **extra)["mount_path"]
 
     def flush_destination(self, dev) -> None:

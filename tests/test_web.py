@@ -176,7 +176,7 @@ def test_destination_needs_typed_confirmation(app, cfg, worker, dataset):
 
 
 
-def test_second_copy_is_registered_after_the_destination(app, cfg, worker, dataset):
+def test_archive_and_second_copy_disks_are_registered(app, cfg, worker, dataset):
     hw = worker.probe.hw
     for k in list(hw.devices):
         hw.unplug(k)
@@ -193,21 +193,23 @@ def test_second_copy_is_registered_after_the_destination(app, cfg, worker, datas
         return c.post(f"/api/devices/{kname}/destination", json={"label": label, "confirm": label, "role": role}, headers=H)
 
     r = register(mirror, "Archive copy", "mirror")
-    assert r.status_code == 409 and "destination first" in r.json()["error"]
+    assert r.status_code == 409 and "archive disk first" in r.json()["error"]
     assert register(mirror, "Archive copy", "spare").status_code == 400
     assert register(dest, "Archive", "destination").status_code == 200
     run_until(worker, lambda: state(dest) == "destination", timeout=20)
     assert register(third, "Archive", "mirror").status_code == 409          # the name is taken
     assert register(mirror, "Archive copy", "mirror").status_code == 200
     run_until(worker, lambda: state(mirror) == "mirror", timeout=20)
-    r = register(third, "Another copy", "mirror")
-    assert r.status_code == 409 and "already" in r.json()["error"]
+    # More disks of either kind join their set, numbered.
+    assert register(third, "Archive copy 2", "mirror").status_code == 200
+    run_until(worker, lambda: state(third) == "mirror", timeout=20)
 
     o = c.get("/api/archive").json()
-    assert {d["role"] for d in o["disks"]} == {"destination", "mirror"} and o["has_mirror"]
-    assert all(d["connected"] for d in o["disks"])
+    assert [(d["role"], d["set_no"]) for d in o["disks"]] == [("destination", 1), ("mirror", 1), ("mirror", 2)]
+    assert o["has_mirror"] and all(d["connected"] for d in o["disks"])
+    assert o["disks"][2]["name"] == "second-copy disk 2 “Archive copy 2”"
     drives = c.get("/api/drives").json()
-    assert {d["state"] for d in drives["devices"] if d["kname"] in (dest, mirror)} == {"destination", "mirror"}
+    assert {d["state"] for d in drives["devices"] if d["kname"] in (dest, mirror, third)} == {"destination", "mirror"}
     vid = next(d["volume_id"] for d in o["disks"] if d["role"] == "destination")
     # Dry run is on: checking only reads, so it's allowed; anything that writes waits.
     assert c.post("/api/archive/mirror", headers=H).status_code == 409

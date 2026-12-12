@@ -332,37 +332,48 @@ def test_files_already_archived_keep_their_place(planned, tmp_path):
     assert folders["Photos/2009/Xmas at home"]["new_files"] == folders["Photos/2009/Xmas at home"]["files"] - 1
 
 
-def test_space_is_checked_when_the_destination_is_connected(planned, tmp_path):
+def test_the_plan_says_how_many_archive_disks_it_needs(planned, tmp_path):
+    from archivist.archive import pack
     conn = _copy(planned[0], tmp_path)
     pid = build.build_plan(conn)
-    _, pre = _summary(conn, pid)
-    assert pre[0]["key"] == "space" and pre[0]["level"] == "warn"           # no destination yet
-    mount = tmp_path / "dest"
-    mount.mkdir()
-    vol = conn.execute("INSERT INTO volume (label, role, fs_type, created_at) VALUES ('Archive', 'destination', 'ntfs', ?)",
-                       (now_iso(),)).lastrowid
-    conn.execute("INSERT INTO attached_device (kname, dev_path, match_state, volume_id, mount_path, info, first_seen, "
-                 "updated_at) VALUES ('sdz1', '/dev/sdz1', 'destination', ?, ?, '{}', ?, ?)",
-                 (vol, str(mount), now_iso(), now_iso()))
+    summary, pre = _summary(conn, pid)
+    assert pre[0]["key"] == "space" and pre[0]["level"] == "warn"           # no archive disk yet
+    assert [d["no"] for d in summary["disks"]] == [1]                       # it all fits on one 1 TB disk
+    # Archive disk 1 is registered, with room for about half of what's new.
+    settings.put(conn, "dest_margin_percent", 0)
+    settings.put(conn, "dest_margin_gb", 0)
+    settings.put(conn, "archive_disk_gb", 1)       # disks still to add: 1 GB (else: like the last one registered)
+    half = summary["new_bytes"] // 2
+    total = half + pack.own_files(summary["files"])
+    conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
+                 "VALUES ('Archive 1', 'destination', 'ntfs', 1, ?, ?, ?, ?)", (total, total, total, now_iso()))
     pid = build.build_plan(conn)
-    _, pre = _summary(conn, pid)
+    summary, pre = _summary(conn, pid)
+    disks = summary["disks"]
+    assert [d["no"] for d in disks] == [1, 2]
+    assert 0 < disks[0]["new_bytes"] <= half
+    assert disks[0]["new_bytes"] + disks[1]["new_bytes"] == summary["new_bytes"]
+    assert disks[0]["parts"][0]["top"] == "Music"                          # the archive starts with Music
     space = next(c for c in pre if c["key"] == "space")
-    assert space["level"] == "ok", space
-    settings.put(conn, "dest_margin_percent", 50)
-    settings.put(conn, "dest_margin_gb", 10000)
-    pid = build.build_plan(conn)
-    _, pre = _summary(conn, pid)
-    assert pre[0]["key"] == "space" and pre[0]["level"] == "error"
-    # Only the latest plan that isn't approved is kept.
-    assert conn.execute("SELECT count(*) FROM plan").fetchone()[0] == 1
-    # The Plan screen checks free space as it is now: a smaller margin frees this same plan.
-    card = plan_views.overview(conn)["plan"]
-    assert card["id"] == pid and not card["can_approve"] and "space" in card["why_not"]
-    settings.put(conn, "dest_margin_percent", 5)
-    settings.put(conn, "dest_margin_gb", 10)
+    assert space["level"] == "info" and space["title"] == "1 more archive disk needed", space
+    # The disks fill in order: everything on disk 1 comes before everything on disk 2.
+    rows = conn.execute("SELECT dest_path, disk_no FROM plan_item WHERE plan_id=?", (pid,)).fetchall()
+    order = [no for _, no in sorted(rows, key=lambda r: pack.sort_key(r[0]))]
+    assert order == sorted(order) and set(order) == {1, 2}
+    # More disks needed doesn't stop the plan being approved: copying asks for them.
     card = plan_views.overview(conn)["plan"]
     assert card["id"] == pid and card["can_approve"], card["why_not"]
-    assert next(c for c in card["preflight"] if c["key"] == "space")["level"] == "ok"
+    assert [d["registered"] for d in card["summary"]["disks"]] == [True, False]
+    # A file bigger than a whole disk can't be copied to disks that size: said, but not blocking.
+    settings.put(conn, "dest_margin_gb", 10000)
+    pid = build.build_plan(conn)
+    summary, pre = _summary(conn, pid)
+    big = next(c for c in pre if c["key"] == "too_big")
+    assert big["level"] == "warn" and summary["too_big"] == summary["new_files"]
+    assert conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND disk_no IS NULL", (pid,)).fetchone()[0] \
+        == summary["too_big"]
+    assert conn.execute("SELECT count(*) FROM plan").fetchone()[0] == 1   # only the latest unapproved plan is kept
+    assert plan_views.overview(conn)["plan"]["can_approve"]
 
 
 # ── the Plan screen ────────────────────────────────────────────────────────────

@@ -51,14 +51,17 @@ class FakeHardware:
         return self.root / "drives" / self.devices[kname]["drive"]
 
     def add_blank_disk(self, kname: str = "sdz1", label: str = "New archive disk", size: int = 8 * 10 ** 12,
-                       attached: bool = True, description: str = "An empty disk: use it as the destination to try copying",
-                       ) -> str:
-        """A new, empty NTFS disk (to become the destination or the second copy). Kept in extra_devices.json."""
+                       attached: bool = True, description: str = "An empty disk: use it for the archive to try copying",
+                       capacity: int | None = None) -> str:
+        """A new, empty NTFS disk (for the archive or its second copy). Kept in extra_devices.json.
+
+        ``capacity``: how much the disk holds, as fs_space() reports it (else the free space
+        of the folder the fake lives in)."""
         d = {"kname": kname, "drive": f"blank-{kname}", "disk_kname": kname.rstrip("0123456789"), "fstype": "ntfs",
              "uuid": f"BLANK{kname.upper()}0000", "partuuid": f"blank-{kname}-part", "label": label, "size": size,
              "ptuuid": f"blank-{kname}-pt", "serial": f"BLANK-{kname}", "model": "Blank Disk", "vendor": "Fake",
              "tran": "usb", "rota": True, "link": {"bus": "usb", "mbps": 5000, "usb_driver": "uas"},
-             "description": description}
+             "description": description, "capacity": capacity}
         extra = self.root / "extra_devices.json"
         rows = json.loads(extra.read_text()) if extra.exists() else []
         rows = [r for r in rows if r["kname"] != kname] + [d]
@@ -75,21 +78,47 @@ class FakeHardware:
         """A blank disk: the destination or the mirror once registered."""
         return self.devices.get(kname, {}).get("drive", "").startswith("blank-")
 
-    def roles(self) -> dict[str, str]:
+    def roles(self) -> dict[str, dict]:
+        """kname -> {"role": destination | mirror, "slot": its number}."""
         try:
-            return json.loads(self.roles_file.read_text())
+            raw = json.loads(self.roles_file.read_text())
         except (OSError, json.JSONDecodeError):
             return {}
+        return {k: (v if isinstance(v, dict) else {"role": v, "slot": 1}) for k, v in raw.items()}
 
-    def set_role(self, kname: str, role: str) -> None:
+    def set_role(self, kname: str, role: str, slot: int | None = None) -> None:
         roles = self.roles()
-        roles[kname] = role
+        old = roles.get(kname) or {}
+        roles[kname] = {"role": role, "slot": slot or old.get("slot") or 1}
         self.roles_file.write_text(json.dumps(roles))
 
     def archive_dir(self, kname: str) -> Path | None:
-        """Where a registered blank disk is "mounted": the destination's folder, or the mirror's."""
-        role = self.roles().get(kname)
-        return {"destination": self.dest_dir, "mirror": self.mirror_dir}.get(role)
+        """Where a registered blank disk keeps its files (where it's "mounted"): archive disk 1
+        in destination/, disk 2 in destination-2/, ...; second-copy disks in mirror/, mirror-2/."""
+        r = self.roles().get(kname)
+        if not r or r["role"] not in ("destination", "mirror"):
+            return None
+        base = self.dest_dir if r["role"] == "destination" else self.mirror_dir
+        slot = int(r.get("slot") or 1)
+        return base if slot == 1 else base.with_name(f"{base.name}-{slot}")
+
+    def fs_space(self, path) -> tuple[int, int]:
+        """Like safety.io.fs_space, but a blank disk with a capacity is as full as its files make it."""
+        real = os.path.realpath(path)
+        for kname, d in self.devices.items():
+            cap = d.get("capacity")
+            where = self.archive_dir(kname) if cap else None
+            if where is not None and (real == str(where) or real.startswith(str(where) + os.sep)):
+                used = 0
+                for dirpath, _dirs, files in os.walk(where):
+                    for f in files:
+                        try:
+                            used += -(-os.lstat(os.path.join(dirpath, f)).st_size // 4096) * 4096
+                        except OSError:
+                            pass
+                return max(0, cap - used), cap
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
 
     def _hidden_dir(self, kname: str) -> Path:
         return self.root / "drives" / f".unplugged-{self.devices[kname]['drive']}"
@@ -206,7 +235,12 @@ class FakeHelper:
         if getattr(self.hw, "dest_flush_error", None):
             raise HelperError(self.hw.dest_flush_error)
 
-    def mount_destination(self, dev, fstype, role="destination") -> str:
-        where = self.hw.mirror_dir if role == "mirror" else self.hw.dest_dir
+    def mount_destination(self, dev, fstype, role="destination", slot=None) -> str:
+        k = self._kname(dev)
+        self.calls.append(("mount_destination", k, role, slot))
+        if not self.hw.attached(k):
+            raise HelperError(f"{dev} is not connected")
+        self.hw.set_role(k, role, slot)
+        where = self.hw.archive_dir(k)
         where.mkdir(exist_ok=True)
         return str(where)

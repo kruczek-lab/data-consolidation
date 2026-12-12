@@ -1,16 +1,16 @@
-"""What the Archive page shows: each archive disk, its last check, what's wrong, what was
-moved aside, and whether the second copy is up to date."""
+"""What the Archive page shows: each archive disk (and second-copy disk), its last check,
+what's wrong, what was moved aside, and whether the second copy is up to date."""
 
 from __future__ import annotations
 
 import json
-import os
 from datetime import timedelta
 
 from archivist import db, settings
 from archivist.archive import disks, mirror
 from archivist.archive.repair import good_copies
-from archivist.util import parse_iso
+from archivist.safety import io as safety_io
+from archivist.util import now_iso, parse_iso
 
 ARCHIVE_KINDS = ("verify", "mirror", "repair", "purge")
 ACTIVE = ("queued", "running", "paused", "waiting_for_drive")
@@ -18,7 +18,7 @@ REASONS = {
     "replaced": "A better copy of it is in the archive.",
     "duplicate": "The same file is in the archive elsewhere.",
     "damaged": "It was damaged on the disk; a good copy took its place.",
-    "changed": "It no longer matched the destination.",
+    "changed": "It no longer matched its archive disk.",
 }
 
 
@@ -73,8 +73,7 @@ def card(conn, d: dict) -> dict:
     free = total = None
     if connected:
         try:
-            st = os.statvfs(d["mount_path"])
-            free, total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+            free, total = safety_io.fs_space(d["mount_path"])
         except OSError:
             pass
     held = conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM archive_file WHERE volume_id=? AND state='ok'",
@@ -83,28 +82,69 @@ def card(conn, d: dict) -> dict:
                          "AND state='superseded'", (vid,)).fetchone()
     probs = {k: v for k, v in conn.execute("SELECT problem, count(*) FROM archive_file WHERE volume_id=? AND state='ok' "
                                            "AND problem IS NOT NULL GROUP BY problem", (vid,))}
-    out = {"volume_id": vid, "label": d["label"], "role": d["role"], "connected": connected, "free": free,
-           "total": total or d.get("size_bytes"), "files": held[0], "bytes": held[1],
+    out = {"volume_id": vid, "label": d["label"], "role": d["role"], "set_no": d.get("set_no") or 1,
+           "name": disks.name(d), "connected": connected,
+           "free": free if free is not None else d.get("free_bytes"),
+           "total": total or d.get("fs_bytes") or d.get("size_bytes"), "free_checked_at": d.get("free_checked_at"),
+           "files": held[0], "bytes": held[1],
            "superseded": {"files": aside[0], "bytes": aside[1]},
            "problems": {"missing": probs.get("missing", 0), "mismatch": probs.get("mismatch", 0),
                         "unreadable": probs.get("unreadable", 0), "total": sum(probs.values())},
            "last_check": last_check(conn, vid), "next_check": next_check(conn, vid), "job": _job(conn, vid)}
     if d["role"] == "mirror":
-        dest = disks.disk(conn, "destination")
-        if dest:
-            left, left_b = mirror.behind(conn, dest["volume_id"], vid)
-            synced = conn.execute("SELECT value FROM meta WHERE key='mirror_synced_at'").fetchone()
-            out["behind"] = {"files": left, "bytes": left_b}
-            out["synced_at"] = synced[0] if synced else None
+        held_dests = mirror.dests_of(conn, vid)
+        left = left_b = 0
+        holds = []
+        for dest in held_dests:
+            a, b = mirror.behind(conn, dest["volume_id"], vid)
+            left, left_b = left + a, left_b + b
+            _mark, at = mirror.synced(conn, dest["volume_id"])
+            holds.append({"volume_id": dest["volume_id"], "label": dest["label"], "set_no": dest.get("set_no") or 1,
+                          "name": disks.name(dest), "connected": disks.connected(dest), "behind": {"files": a, "bytes": b},
+                          "synced_at": at})
+        out["holds"] = holds
+        out["behind"] = {"files": left, "bytes": left_b}
+        times = [h["synced_at"] for h in holds]
+        out["synced_at"] = min(times) if times and all(times) else None
+    else:
+        m = disks.by_volume(conn, d["copy_on"]) if d.get("copy_on") else None
+        if m and m["role"] == "mirror":
+            a, b = mirror.behind(conn, vid, m["volume_id"])
+            out["copy"] = {"volume_id": m["volume_id"], "label": m["label"], "name": disks.name(m),
+                           "connected": disks.connected(m), "behind": {"files": a, "bytes": b},
+                           "synced_at": mirror.synced(conn, vid)[1]}
+        else:
+            out["copy"] = None
     return out
 
 
+def _due(conn, cards: list[dict]) -> dict | None:
+    """The disk whose check is most overdue (or comes next), so the page can ask for it."""
+    best = None
+    for c in cards:
+        if not c["next_check"] or not c["files"]:
+            continue
+        if best is None or c["next_check"] < best["next_check"]:
+            best = c
+    if not best:
+        return None
+    return {"volume_id": best["volume_id"], "name": best["name"], "label": best["label"],
+            "connected": best["connected"], "next_check": best["next_check"],
+            "overdue": best["next_check"] <= now_iso()}
+
+
 def overview(conn) -> dict:
+    mirror.assign(conn)
     ds = disks.all_disks(conn)
-    return {"disks": [card(conn, d) for d in ds], "scrub_days": int(settings.get(conn, "scrub_days")),
+    cards = [card(conn, d) for d in ds]
+    has_mirror = any(d["role"] == "mirror" for d in ds)
+    return {"disks": cards, "scrub_days": int(settings.get(conn, "scrub_days")),
             "dry_run": bool(settings.get(conn, "dry_run")),
             "has_destination": any(d["role"] == "destination" for d in ds),
-            "has_mirror": any(d["role"] == "mirror" for d in ds),
+            "has_mirror": has_mirror,
+            "unplaced": [{"volume_id": d["volume_id"], "name": disks.name(d), "label": d["label"],
+                          "need": mirror.reserve(conn, d)} for d in mirror.unplaced(conn)] if has_mirror else [],
+            "due": _due(conn, cards),
             "reasons": REASONS}
 
 
@@ -112,7 +152,6 @@ def problems(conn, vid: int, offset: int = 0, limit: int = 100) -> dict:
     d = disks.by_volume(conn, vid)
     if not d:
         raise KeyError(vid)
-    other = disks.disk(conn, "mirror" if d["role"] == "destination" else "destination")
     total = conn.execute("SELECT count(*) FROM archive_file WHERE volume_id=? AND state='ok' AND problem IS NOT NULL",
                          (vid,)).fetchone()[0]
     rows = db.fetch_all(conn, "SELECT * FROM archive_file WHERE volume_id=? AND state='ok' AND problem IS NOT NULL "
@@ -122,9 +161,9 @@ def problems(conn, vid: int, offset: int = 0, limit: int = 100) -> dict:
         if r["kind"] == "generated":
             fix = {"now": [], "connect": [], "how": "Written again by the next repair."}
         elif d["role"] == "mirror":
-            fix = {"now": [], "connect": [], "how": "Copied again from the destination when the second copy is updated."}
+            fix = {"now": [], "connect": [], "how": "Copied again from its archive disk when the second copy is updated."}
         else:
-            now, waiting = good_copies(conn, r, other)
+            now, waiting = good_copies(conn, r, vid)
             fix = {"now": sorted({w for w, _p, _f in now}), "connect": sorted(waiting), "how": None}
         items.append({"id": r["id"], "path": r["dest_path"], "size": r["size"], "problem": r["problem"],
                       "kind": r["kind"], "checked_at": r["checked_at"], "verified_at": r["verified_at"], "fix": fix})

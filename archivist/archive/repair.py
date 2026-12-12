@@ -1,8 +1,9 @@
-"""The 'repair' job: replacing missing or damaged files on the destination.
+"""The 'repair' job: replacing missing or damaged files on an archive disk.
 
 For each file the last check found missing, changed or unreadable, a good copy of the same
-bytes is looked for: first on the second copy (the mirror), then on any connected source
-drive that has them. It's copied the same careful way as every copy (hashed while it's
+bytes is looked for: first on the second copy, then on the other archive disks (a file the
+archive kept once can still be there, moved aside), then on any connected source drive that
+has them. It's copied the same careful way as every copy (hashed while it's
 read, read back from the disk before it gets its name). A damaged file is moved aside to
 ``_Archivist/superseded/`` only once its good copy is on the disk, never deleted.
 
@@ -27,19 +28,27 @@ from archivist.safety.io import SourceReader
 from archivist.util import human_bytes, now_iso
 
 
-def good_copies(conn, row: dict, other: dict | None) -> tuple[list[tuple[str, bytes, int | None]], set[str]]:
+def good_copies(conn, row: dict, vid: int) -> tuple[list[tuple[str, bytes, int | None]], set[str]]:
     """Where these bytes can be read now: [(what, path to read, source file id)], and the
-    names of drives that have them but aren't connected."""
+    names of drives that have them but aren't connected. Every other disk of the archive
+    (the second copy first, then the other archive disks) comes before the source drives."""
     out: list[tuple[str, bytes, int | None]] = []
     waiting: set[str] = set()
     expect = bytes(row["blake3"])
-    if other is not None and disks.connected(other):
-        for (path,) in conn.execute("SELECT dest_path FROM archive_file WHERE volume_id=? AND blake3=? AND problem IS NULL "
-                                    "AND state IN ('ok', 'superseded') ORDER BY state, id", (other["volume_id"], expect)):
-            out.append((f"the second copy “{other['label']}”", os.fsencode(os.path.join(other["mount_path"], path)), None))
-    elif other is not None and conn.execute("SELECT 1 FROM archive_file WHERE volume_id=? AND blake3=? AND problem IS NULL",
-                                            (other["volume_id"], expect)).fetchone():
-        waiting.add(other["label"])
+    others = sorted((d for d in disks.all_disks(conn) if d["volume_id"] != vid),
+                    key=lambda d: (d["role"] != "mirror", d.get("set_no") or 1))
+    for other in others:
+        paths = [p for (p,) in conn.execute(
+            "SELECT dest_path FROM archive_file WHERE volume_id=? AND blake3=? AND problem IS NULL "
+            "AND state IN ('ok', 'superseded') ORDER BY state, id", (other["volume_id"], expect))]
+        if not paths:
+            continue
+        if disks.connected(other):
+            who = disks.name(other)
+            for path in paths:
+                out.append((who, os.fsencode(os.path.join(other["mount_path"], path)), None))
+        else:
+            waiting.add(other["label"])
     seen: set[int] = set()
     for fid, vid, label, path_raw, name_raw, mount, state in conn.execute(
             "SELECT f.id, f.volume_id, v.label, d.path_raw, f.name_raw, a.mount_path, a.match_state FROM file f "
@@ -78,7 +87,6 @@ def run_repair(ctx: JobContext) -> str:
     disks.need_writing_allowed(conn)
     writer = disks.writer_for(ctx, d)
     vid = d["volume_id"]
-    other = disks.disk(conn, "mirror")
     rows = db.fetch_all(conn, "SELECT * FROM archive_file WHERE volume_id=? AND state='ok' AND problem IS NOT NULL "
                               "ORDER BY dest_path", (vid,))
     generated = [r for r in rows if r["kind"] == "generated"]
@@ -108,7 +116,7 @@ def run_repair(ctx: JobContext) -> str:
         for i, row in enumerate(copies):
             ctx.check_stop()
             ctx.report(current=row["dest_path"])
-            sources, waiting = good_copies(conn, row, other)
+            sources, waiting = good_copies(conn, row, vid)
             fixed = False
             for what, path, fid in sources:
                 root = os.path.dirname(path)
@@ -136,13 +144,13 @@ def run_repair(ctx: JobContext) -> str:
     finally:
         t.close()
 
-    text = f"Repaired {t.files:,} file{'s' if t.files != 1 else ''} ({human_bytes(t.bytes)}) on “{d['label']}”."
+    text = f"Repaired {t.files:,} file{'s' if t.files != 1 else ''} ({human_bytes(t.bytes)}) on {disks.name(d)}."
     if generated:
         from archivist.copy import control as copy_control
         plan = conn.execute("SELECT id FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
         n = len(generated)
         if plan and copy_control.copying_plan(conn) == plan[0] and not copy_control.active_jobs(conn):
-            queue_job(conn, "finish")
+            queue_job(conn, "finish", vid)
             text += f" The archive's own {n} file{'s are' if n != 1 else ' is'} written again next."
         else:
             text += f" The archive's own {n} file{'s are' if n != 1 else ' is'} written again when copying next finishes."

@@ -34,8 +34,8 @@ from archivist.archive.mirror import run_mirror
 from archivist.archive.purge import run_purge
 from archivist.archive.repair import run_repair
 from archivist.archive.verify import run_verify
-from archivist.copy import cover as copy_cover
-from archivist.copy.engine import destination as copy_destination, run_copy
+from archivist.copy import control as copy_control, cover as copy_cover, finish as copy_finish
+from archivist.copy.engine import destination as copy_destination, disk_needed, disk_words, run_copy
 from archivist.copy.finish import run_finish
 from archivist.integrity.runner import POOLS, clear_staging
 from archivist.plan import build as plan_build
@@ -185,26 +185,27 @@ class Worker:
                 continue
             if job["kind"] in DISK_JOBS and any(self._job_kind(j) in DISK_JOBS for j in running):
                 continue            # one job at a time on the archive disks
-            if job["kind"] == "mirror" and not archive_disks.connected(archive_disks.disk(self.conn, "destination")):
-                # The second copy is made from the destination: wait for both.
+            if job["kind"] == "mirror" and not archive_mirror.sources_connected(self.conn, job["volume_id"]):
+                # The second copy is made from the archive disks it holds: wait for one of them.
                 if job["state"] == "queued" or job.get("pause_reason") != "destination":
                     self.conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='destination' WHERE id=?",
                                       (job["id"],))
                 continue
             if job["kind"] in COPY_JOBS:
-                # Copying writes to one destination: one copy job at a time, and only with the destination connected.
+                # Copying fills one archive disk at a time: one copy job at a time, and only with that disk connected.
                 if any(self._job_kind(j) in COPY_JOBS for j in running):
                     continue
                 if self.conn.execute(
                         "SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='paused' AND pause_reason IN "
                         "('destination_full','destination_errors','dry_run','user')").fetchone():
                     continue        # copying is paused as a whole, not just one drive
-                if not copy_destination(self.conn):
+                if job["kind"] == "copy" and disk_needed(self.conn) is not None and not copy_destination(self.conn):
                     if job["state"] == "queued" or job.get("pause_reason") != "destination":
                         self.conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='destination' "
                                           "WHERE id=?", (job["id"],))
                     continue
-                if job["state"] == "waiting_for_drive" and job.get("pause_reason") == "destination" \
+                if job["kind"] == "copy" and job["state"] == "waiting_for_drive" \
+                        and job.get("pause_reason") == "destination" \
                         and job["volume_id"] is not None and not self._mounted(job["volume_id"]):
                     self.conn.execute("UPDATE job SET pause_reason=NULL WHERE id=?", (job["id"],))
                     continue
@@ -285,16 +286,21 @@ class Worker:
             self.wake.set()
 
     def _copy_next(self, conn, label: str, summary: str) -> None:
-        """A drive is done: say which one to connect next."""
+        """A drive is done: say which one to connect next, and which archive disk."""
         plan = conn.execute("SELECT id FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
         nxt = copy_cover.needed(conn, plan[0]) if plan else []
-        if nxt:
-            first = nxt[0]
-            more = f" ({len(nxt)} drives still needed)" if len(nxt) > 1 else ""
-            ask = (f"“{first['label']}” is connected and copying goes on." if first["connected"]
-                   else f"Unplug it and connect “{first['label']}”{more}.")
-            log_event(conn, "info", "copy_next", f"Done with “{label}”. {ask}")
-            self.notify("copying", f"{label}: copying done", f"{summary} {ask}")
+        no = disk_needed(conn)
+        if not nxt:
+            return
+        first = nxt[0]
+        more = f" ({len(nxt)} drives still needed)" if len(nxt) > 1 else ""
+        disk = ""
+        if no is not None and not copy_destination(conn, no):
+            disk = f" Copying has moved on to {disk_words(conn, no)}: connect it too (the Drives page registers a new one)."
+        ask = (f"“{first['label']}” is connected and copying goes on." if first["connected"]
+               else f"Unplug it and connect “{first['label']}”{more}.") + disk
+        log_event(conn, "info", "copy_next", f"Done with “{label}”. {ask}")
+        self.notify("copying", f"{label}: copying done", f"{summary} {ask}")
 
     def _stopped(self, conn, job: dict, ctx: JobContext, stop: JobStopped, label: str) -> None:
         jid = job["id"]
@@ -327,8 +333,11 @@ class Worker:
     def _copy_stopped(self, conn, job: dict, stop: JobStopped, label: str) -> bool:
         """Copy-specific stops. False for the ones handled like any job's (pause, cancel, unplugged source)."""
         jid = job["id"]
-        dest = conn.execute("SELECT v.label FROM volume v WHERE v.role='destination' ORDER BY id DESC LIMIT 1").fetchone()
-        dname = f"“{dest[0]}”" if dest else "the destination"
+        no = disk_needed(conn)
+        if job["kind"] == "finish" and job["volume_id"]:
+            v = conn.execute("SELECT set_no FROM volume WHERE id=?", (job["volume_id"],)).fetchone()
+            no = v[0] if v else no
+        dname = disk_words(conn, no) if no is not None else "the archive disk"
         if stop.reason == "drive_disconnected":
             conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='drive_disconnected', requested=NULL "
                          "WHERE id=?", (jid,))
@@ -340,15 +349,15 @@ class Worker:
         if stop.reason == "destination_disconnected":
             conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='destination', requested=NULL "
                          "WHERE id=?", (jid,))
-            text = (f"The destination {dname} was disconnected. Copying goes on when you plug it back in; nothing "
+            text = (f"{dname[0].upper()}{dname[1:]} isn't connected. Copying goes on when you plug it in; nothing "
                     "half-written counts as copied.")
             log_event(conn, "warn", "destination_unplugged", text, job_id=jid, dedup_key=f"destgone:{jid}")
-            self.notify("copying", "Destination unplugged", text)
+            self.notify("copying", "Archive disk not connected", text)
             return True
         reasons = {
-            "destination_full": ("Destination full", "{msg} Copying is paused: make room or use a larger disk, then "
-                                 "press Resume on the Plan page."),
-            "destination_errors": ("Copying stopped", "{msg} Copying is paused. Check the destination disk (chkdsk in "
+            "destination_full": ("Archive disk full", "{msg} Copying is paused: make room on it, then press Resume on "
+                                 "the Plan page."),
+            "destination_errors": ("Copying stopped", "{msg} Copying is paused. Check the disk (chkdsk in "
                                    "Windows) before resuming."),
             "dry_run": ("Copying paused", "Copying is paused because dry run is on."),
         }
@@ -396,35 +405,57 @@ class Worker:
         return False
 
     def schedule_archive(self) -> None:
-        """The monthly check of each archive disk that's connected, and keeping the second copy
-        up to date when it's plugged in. Looked at once a minute."""
+        """The monthly check of each archive disk that's connected, keeping the second copy up
+        to date when it's plugged in, and writing a disk's own files (README, manifest, report)
+        again when they're out of date. Looked at once a minute."""
         now = time.monotonic()
         if now - self._archive_looked < ARCHIVE_CHECK_EVERY_S:
             return
         self._archive_looked = now
-        busy = self.conn.execute(f"SELECT 1 FROM job WHERE kind IN ({','.join('?' * len(DISK_JOBS))}) AND state IN "
-                                 "('queued','running','waiting_for_drive') LIMIT 1", DISK_JOBS).fetchone()
+        conn = self.conn
+        busy = conn.execute(f"SELECT 1 FROM job WHERE kind IN ({','.join('?' * len(DISK_JOBS))}) AND state IN "
+                            "('queued','running','waiting_for_drive') LIMIT 1", DISK_JOBS).fetchone()
         if busy:
             return                  # copying or another archive job first
-        held = {r[0]: r[1] for r in self.conn.execute(
-            "SELECT volume_id, state FROM job WHERE kind IN ('verify','mirror') AND state IN ('paused','failed')")}
-        dest = archive_disks.disk(self.conn, "destination")
-        mir = archive_disks.disk(self.conn, "mirror")
-        if mir and archive_disks.connected(mir) and archive_disks.connected(dest) \
-                and not settings.get(self.conn, "dry_run") and mir["volume_id"] not in held:
-            synced = self.conn.execute("SELECT value FROM meta WHERE key='mirror_synced'").fetchone()
-            if (synced[0] if synced else None) != archive_mirror.fingerprint(self.conn, dest["volume_id"]):
-                queue_job(self.conn, "mirror", mir["volume_id"])
-                return
-        days = int(settings.get(self.conn, "scrub_days"))
+        held = {r[0]: r[1] for r in conn.execute(
+            "SELECT volume_id, state FROM job WHERE kind IN ('verify','mirror','finish') AND state IN ('paused','failed') "
+            "AND volume_id IS NOT NULL")}
+        dests = [d for d in archive_disks.of_role(conn, "destination") if archive_disks.connected(d)]
+        writing = not settings.get(conn, "dry_run")
+        if writing:
+            # A disk's own files first: writing them queues its second copy's update too.
+            if dests and copy_control.copying_plan(conn) and not copy_control.active_jobs(conn):
+                mark = None
+                for d in dests:
+                    if d["volume_id"] in held:
+                        continue
+                    if not conn.execute("SELECT 1 FROM archive_file WHERE volume_id=? AND kind='copy' AND state='ok' "
+                                        "LIMIT 1", (d["volume_id"],)).fetchone():
+                        continue
+                    mark = mark or copy_finish.set_mark(conn)
+                    had = conn.execute("SELECT value FROM meta WHERE key=?", (f"disk_files:{d['volume_id']}",)).fetchone()
+                    if (had[0] if had else None) != mark:
+                        queue_job(conn, "finish", d["volume_id"], params={"refresh": True})
+                        return
+            archive_mirror.assign(conn)
+            for mir in archive_disks.of_role(conn, "mirror"):
+                if not archive_disks.connected(mir) or mir["volume_id"] in held:
+                    continue
+                for d in archive_mirror.dests_of(conn, mir["volume_id"]):
+                    if not archive_disks.connected(d):
+                        continue
+                    if archive_mirror.synced(conn, d["volume_id"])[0] != archive_mirror.fingerprint(conn, d["volume_id"]):
+                        queue_job(conn, "mirror", mir["volume_id"])
+                        return
+        days = int(settings.get(conn, "scrub_days"))
         if not days:
             return
-        for d in (dest, mir):
-            if not d or not archive_disks.connected(d) or d["volume_id"] in held:
+        for d in archive_disks.all_disks(conn):
+            if not archive_disks.connected(d) or d["volume_id"] in held:
                 continue
-            base = parse_iso(archive_status.due_base(self.conn, d["volume_id"]))
+            base = parse_iso(archive_status.due_base(conn, d["volume_id"]))
             if base and (datetime.now(timezone.utc) - base).total_seconds() > days * 86400:
-                queue_job(self.conn, "verify", d["volume_id"], params={"scheduled": True})
+                queue_job(conn, "verify", d["volume_id"], params={"scheduled": True})
                 return
 
     # ── schedules ───────────────────────────────────────────────────────────────

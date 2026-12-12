@@ -222,6 +222,55 @@ def test_helper_undoes_a_mount_that_is_not_read_only(tmp_path):
     assert ["umount", target] in runner.calls
 
 
+def test_helper_mounts_each_archive_disk_at_its_number(tmp_path):
+    """Archive disks go to dest/1, dest/2, ...; a disk mounted the old way, straight at dest,
+    is moved to its number; nothing else is unmounted, and the number is checked."""
+    runner = FakeRunner({"blkid": "aa-bb\n"})
+    h = helper(tmp_path, runner)
+    h._require_block = lambda dev: None
+    h.uid = h.gid = os.getuid()
+    (tmp_path / "etc").mkdir(exist_ok=True)
+    (tmp_path / "etc/writable-disks").write_text("ptuuid=aa-bb size=1000\n")
+    dest = tmp_path / "dest"
+    mounts = tmp_path / "proc/self/mountinfo"
+
+    def run(cmd):
+        runner.calls.append(cmd)
+        if cmd[0] == "umount":
+            mounts.write_text("".join(ln + "\n" for ln in mounts.read_text().splitlines() if f" {cmd[-1]} " not in ln))
+        return subprocess.CompletedProcess(cmd, 0, stdout="aa-bb\n", stderr="")
+
+    h.run = run
+    for bad in ("0", "01", "12345", "../x", "1/2", -1):
+        assert h.handle({"cmd": "mount_destination", "args": {"dev": "/dev/sdb1", "fstype": "ntfs", "slot": bad}})["ok"] \
+            is False, bad
+    # Mounted the old way: unmounted from dest, then mounted at dest/2.
+    mounts.write_text(f"40 35 8:17 / {dest} rw shared:1 - fuseblk /dev/sdb1 rw\n")
+    got = h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=2)
+    assert got["mount_path"] == str(dest / "2") and ["umount", str(dest)] in runner.calls
+    assert any(c[0] == "ntfs-3g" and c[-1] == str(dest / "2") for c in runner.calls)
+    # Already at its number: nothing to do.
+    mounts.write_text(f"40 35 8:17 / {dest / '2'} rw shared:1 - fuseblk /dev/sdb1 rw\n")
+    assert h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=2)["already"] is True
+    # The same disk can't be mounted at two numbers, and another disk's number isn't taken over.
+    with pytest.raises(HelperError, match="already mounted"):
+        h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=3)
+    mounts.write_text(f"40 35 8:18 / {dest / '2'} rw shared:1 - fuseblk /dev/sdc1 rw\n")
+    with pytest.raises(HelperError, match="something else is mounted"):
+        h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=2)
+    # Another disk still mounted the old way at dest: refused, not unmounted.
+    mounts.write_text(f"40 35 8:18 / {dest} rw shared:1 - fuseblk /dev/sdc1 rw\n")
+    runner.calls.clear()
+    with pytest.raises(HelperError, match="where archive disks used to go"):
+        h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=1)
+    assert not any(c[0] == "umount" for c in runner.calls)
+    # Unmounting: the numbered folders and the roots, nothing else under them.
+    mounts.write_text(f"40 35 8:17 / {dest / '2'} rw shared:1 - fuseblk /dev/sdb1 rw\n")
+    assert h.cmd_unmount(str(dest / "2"))["unmounted"] is True
+    for path in (str(dest / "2/Photos"), str(dest / "x"), str(dest / "0")):
+        assert h.handle({"cmd": "unmount", "args": {"path": path}})["ok"] is False, path
+
+
 # ── confined I/O ───────────────────────────────────────────────────────────────
 def test_source_reader_refuses_paths_outside_mount(tmp_path):
     (tmp_path / "src").mkdir()

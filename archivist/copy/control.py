@@ -1,10 +1,16 @@
 """Starting, pausing and following the copying of the approved plan.
 
-Copying is a chain of jobs: one 'copy' job per source drive, in the order the drive-swap
-planner gives (cover.py), then one 'finish' job that writes the archive's own files (the
-README, the manifest, the reports, the playlists). After each drive, the plan's remaining
+The archive disks are filled one at a time, in order (pack.py decides what goes on each).
+For the disk being filled, copying is a chain of jobs: one 'copy' job per source drive, in
+the order the drive-swap planner gives (cover.py). After each drive, that disk's remaining
 items are given to drives again: a file that couldn't be read goes to the next drive that
-has it, and a drive that's no longer needed is dropped from the list.
+has it, and a drive that's no longer needed is dropped from the list. Once nothing more can
+be copied to the disk, a 'finish' job writes the disk's own files (its README, the manifest,
+the reports and, on the disk with the music, the playlists) and copying moves on to the next
+disk, asking for it (a blank disk, when it's a new one).
+
+When a disk turns out to have less room than planned, what's left for it moves on to the
+next disk; when it has more, it takes more (pack.repack).
 """
 
 from __future__ import annotations
@@ -46,6 +52,98 @@ def _set_meta(conn, key: str, value) -> None:
                  (key, str(value)))
 
 
+TOO_BIG = "It's bigger than a whole archive disk, so it can't be copied to disks of that size."
+
+
+def _meta(conn, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def disk_volume(conn, no: int | None) -> dict | None:
+    """The registered archive disk with that number."""
+    if no is None:
+        return None
+    return db.fetch_one(conn, "SELECT id, label, set_no FROM volume WHERE role='destination' AND set_no=?", (no,))
+
+
+def fit_disk(conn: sqlite3.Connection, plan_id: int, no: int, vid: int) -> dict | None:
+    """The first time copying reaches archive disk ``no``, work out again what goes on it (and
+    after it) from the room it really has."""
+    mark = f"{plan_id}:{no}:{vid}"
+    if _meta(conn, "packed_disk") == mark:
+        return None
+    from archivist.archive import pack
+    out = pack.repack(conn, plan_id, no)
+    _set_meta(conn, "packed_disk", mark)
+    return out
+
+
+def _queue_finish(conn, vid: int) -> None:
+    queue_job(conn, "finish", vid)
+
+
+def _queue_copy(conn, vid: int, running: set[int]) -> None:
+    if vid in running:
+        # Its job is ending now, but the next disk needs this drive too: a job of its own, after this one.
+        if conn.execute("SELECT 1 FROM job WHERE kind='copy' AND volume_id=? AND state IN ('queued','paused',"
+                        "'waiting_for_drive')", (vid,)).fetchone():
+            return
+        conn.execute("INSERT INTO job (kind, volume_id, state, params, created_at) VALUES ('copy', ?, 'queued', '{}', ?)",
+                     (vid, now_iso()))
+    else:
+        queue_job(conn, "copy", vid)
+
+
+def _next(conn: sqlite3.Connection, plan_id: int, running: set[int] = frozenset()) -> dict:
+    """Queue what comes next: a copy job for each drive the disk being filled still needs.
+    When nothing more can be copied to that disk, its finish job, and on to the next disk."""
+    conn.execute(f"UPDATE plan_item SET copy_state='failed', error=coalesce(error, ?) WHERE id IN "
+                 f"(SELECT p.id FROM plan_item p WHERE {cover.TODO} AND p.disk_no IS NULL)", (TOO_BIG, plan_id))
+    while True:
+        no = cover.current_disk(conn, plan_id)
+        prev = _meta(conn, "copy_disk")
+        if prev is not None and (no is None or int(prev) != no):
+            v = disk_volume(conn, int(prev))
+            if v:
+                _queue_finish(conn, v["id"])
+        _set_meta(conn, "copy_disk", no)
+        out = cover.assign(conn, plan_id, no)
+        wanted = [d["volume_id"] for d in out["drives"]]
+        for j in active_jobs(conn, ("queued", "paused", "waiting_for_drive")):
+            if j["kind"] == "copy" and j["volume_id"] not in wanted:
+                conn.execute("UPDATE job SET state='cancelled', finished_at=? WHERE id=?", (now_iso(), j["id"]))
+        if out["uncovered"]["files"]:
+            conn.execute(f"UPDATE plan_item SET copy_state='failed', error=coalesce(error, ?) WHERE id IN "
+                         f"(SELECT p.id FROM plan_item p WHERE {cover.TODO}{cover.ON_DISK} AND p.source_volume_id IS NULL)",
+                         ("No drive has a readable copy of it.", plan_id, no))
+        if no is None:
+            _finish_the_rest(conn, prev)
+            return out
+        if wanted:
+            for vid in wanted:
+                _queue_copy(conn, vid, running)
+            return out
+        # Nothing on this disk can be copied any more: on to the next one.
+
+
+def _finish_the_rest(conn, prev: str | None) -> None:
+    """Everything is copied: the disks that are connected get their own files written again
+    too (the others when they're next connected)."""
+    queued = {r[0] for r in conn.execute("SELECT volume_id FROM job WHERE kind='finish' AND state IN "
+                                         "('queued','running','paused','waiting_for_drive')")}
+    for (vid,) in conn.execute("SELECT v.id FROM volume v JOIN attached_device a ON a.volume_id=v.id AND "
+                               "a.match_state='destination' WHERE v.role='destination' AND a.mount_path IS NOT NULL "
+                               "ORDER BY v.set_no").fetchall():
+        if vid not in queued:
+            _queue_finish(conn, vid)
+            queued.add(vid)
+    if not queued:
+        first = conn.execute("SELECT id FROM volume WHERE role='destination' ORDER BY set_no, id LIMIT 1").fetchone()
+        if first:
+            _queue_finish(conn, first[0])
+
+
 def why_not_start(conn: sqlite3.Connection) -> str | None:
     """Why copying can't start now, or None."""
     plan = db.fetch_one(conn, "SELECT * FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1")
@@ -55,7 +153,8 @@ def why_not_start(conn: sqlite3.Connection) -> str | None:
         return ("The scans or decisions changed since this plan was approved. Look over the new plan and approve it, "
                 "then start copying.")
     if not build.destination(conn):
-        return "Register the destination drive first (Drives page: a new drive, then Use as the destination)."
+        return ("Register an archive disk first (Drives page: a newly connected blank disk, then Use for the "
+                "archive).")
     if any(j["state"] == "running" for j in active_jobs(conn)):
         return "Copying is already under way."
     return None
@@ -74,32 +173,22 @@ def start(conn: sqlite3.Connection) -> dict:
         if copying_plan(conn) != plan["id"]:
             _set_meta(conn, "copy_plan_id", plan["id"])
             _set_meta(conn, "copy_started_at", now_iso())
+        _set_meta(conn, "copy_disk", None)
         out = queue_drives(conn, plan["id"])
         todo = conn.execute(f"SELECT count(*), coalesce(sum(size), 0) FROM plan_item p WHERE {cover.TODO}",
                             (plan["id"],)).fetchone()
+        disks = conn.execute(f"SELECT count(DISTINCT p.disk_no) FROM plan_item p WHERE {cover.TODO}",
+                             (plan["id"],)).fetchone()[0]
+        on = f" onto {disks} archive disks" if disks > 1 else ""
         log_event(conn, "info", "copy_started",
-                  f"Copying started: {todo[0]:,} files ({human_bytes(todo[1])}) from {len(out['drives'])} "
-                  f"drive{'s' if len(out['drives']) != 1 else ''}. Dry run is off.")
+                  f"Copying started: {todo[0]:,} files ({human_bytes(todo[1])}){on}. Dry run is off.")
     return out
 
 
 def queue_drives(conn: sqlite3.Connection, plan_id: int) -> dict:
-    """Give the remaining items to drives and queue a copy job for each drive, in order.
-    With nothing left to copy, queue the finish job instead."""
-    out = cover.assign(conn, plan_id)
-    wanted = [d["volume_id"] for d in out["drives"]]
-    for j in active_jobs(conn, ("queued", "paused", "waiting_for_drive")):
-        if j["kind"] == "copy" and j["volume_id"] not in wanted:
-            conn.execute("UPDATE job SET state='cancelled', finished_at=? WHERE id=?", (now_iso(), j["id"]))
-    if out["uncovered"]["files"]:
-        conn.execute(f"UPDATE plan_item SET copy_state='failed', error=coalesce(error, ?) WHERE id IN "
-                     f"(SELECT p.id FROM plan_item p WHERE {cover.TODO} AND p.source_volume_id IS NULL)",
-                     ("No drive has a readable copy of it.", plan_id))
-    for vid in wanted:
-        queue_job(conn, "copy", vid)
-    if not wanted:
-        queue_job(conn, "finish")
-    return out
+    """Give the remaining items of the disk being filled to drives and queue a copy job for
+    each drive, in order. With nothing left to copy, queue the finish jobs instead."""
+    return _next(conn, plan_id)
 
 
 def after_drive(conn: sqlite3.Connection, plan_id: int, vid: int | None = None) -> None:
@@ -108,29 +197,14 @@ def after_drive(conn: sqlite3.Connection, plan_id: int, vid: int | None = None) 
         return
     with db.tx(conn):
         out = cover.assign(conn, plan_id)
-        wanted = [d["volume_id"] for d in out["drives"]]
-        if vid is not None and vid in wanted:
+        if vid is not None and out["disk"] is not None and vid in [d["volume_id"] for d in out["drives"]]:
             # The drive's job went through everything it could give, so whatever is still given
             # to it wasn't readable there after all: the next drive with a copy gets it.
             conn.execute(f"UPDATE plan_item SET tried=coalesce(tried, ',') || ? || ',' WHERE id IN "
-                         f"(SELECT p.id FROM plan_item p WHERE {cover.TODO} AND p.source_volume_id=?)",
-                         (vid, plan_id, vid))
-            out = cover.assign(conn, plan_id)
-            wanted = [d["volume_id"] for d in out["drives"]]
-        mine = {j["volume_id"] for j in active_jobs(conn, ("running",)) if j["kind"] == "copy"}
-        for j in active_jobs(conn, ("queued", "paused", "waiting_for_drive")):
-            if j["kind"] == "copy" and j["volume_id"] not in wanted:
-                conn.execute("UPDATE job SET state='cancelled', finished_at=? WHERE id=?", (now_iso(), j["id"]))
-        if out["uncovered"]["files"]:
-            conn.execute(f"UPDATE plan_item SET copy_state='failed', error=coalesce(error, ?) WHERE id IN "
-                         f"(SELECT p.id FROM plan_item p WHERE {cover.TODO} AND p.source_volume_id IS NULL)",
-                         ("No drive has a readable copy of it.", plan_id))
-        for vid in wanted:
-            if vid not in mine:
-                queue_job(conn, "copy", vid)
-        others = [j for j in active_jobs(conn) if j["kind"] == "copy" and j["volume_id"] not in mine]
-        if not wanted and not others:
-            queue_job(conn, "finish")
+                         f"(SELECT p.id FROM plan_item p WHERE {cover.TODO}{cover.ON_DISK} AND p.source_volume_id=?)",
+                         (vid, plan_id, out["disk"], vid))
+        running = {j["volume_id"] for j in active_jobs(conn, ("running",)) if j["kind"] == "copy"}
+        _next(conn, plan_id, running)
 
 
 def pause(conn: sqlite3.Connection) -> int:
@@ -189,6 +263,16 @@ def status(conn: sqlite3.Connection) -> dict:
                     "SELECT coalesce(sum(size),0) FROM plan_item WHERE plan_id=? AND copy_state='quarantined'",
                     (pid,)).fetchone()[0]})
     out["drives"] = cover.needed(conn, pid) if started else []
+    no = cover.current_disk(conn, pid) if started else None
+    out["disk"] = None
+    if no is not None:
+        v = disk_volume(conn, no)
+        plugged = bool(v and conn.execute("SELECT 1 FROM attached_device WHERE volume_id=? AND match_state='destination' "
+                                          "AND mount_path IS NOT NULL", (v["id"],)).fetchone())
+        out["disk"] = {"no": no, "label": v["label"] if v else None, "registered": bool(v), "connected": plugged}
+    planned = conn.execute("SELECT coalesce(max(disk_no), 0) FROM plan_item WHERE plan_id=?", (pid,)).fetchone()[0]
+    have = conn.execute("SELECT count(*) FROM volume WHERE role='destination'").fetchone()[0]
+    out["disks_total"] = max(planned, have)
     run = next((j for j in jobs if j["state"] == "running"), None)
     out["current"] = None
     if run:

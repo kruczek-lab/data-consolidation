@@ -114,9 +114,11 @@ def test_rebuilding_the_drive_table_keeps_every_drive_and_what_points_at_it(tmp_
                  "(7, 'Archive', 'destination', 'y')")
     conn.execute("INSERT INTO dir (id, volume_id, parent_id, name_raw, name, path, path_raw, depth) "
                  "VALUES (1, 3, NULL, x'', '', '', x'', 0)")
-    before = conn.execute("SELECT * FROM volume ORDER BY id").fetchall()
+    before = [tuple(r) for r in conn.execute("SELECT * FROM volume ORDER BY id")]
     assert db.migrate(conn) == db._migrations()[-1][0]
-    assert conn.execute("SELECT * FROM volume ORDER BY id").fetchall() == before
+    assert [tuple(r)[:len(before[0])] for r in conn.execute("SELECT * FROM volume ORDER BY id")] == before
+    # 0011: the destination from before is archive disk 1.
+    assert [tuple(r) for r in conn.execute("SELECT id, set_no FROM volume WHERE set_no IS NOT NULL")] == [(7, 1)]
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     conn.execute("INSERT INTO volume (label, role, created_at) VALUES ('Second copy', 'mirror', 'z')")

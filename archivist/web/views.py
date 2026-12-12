@@ -37,16 +37,16 @@ PAUSE_LABELS = {
 }
 COPY_PAUSE_LABELS = {
     "drive_disconnected": "The drive was unplugged. Plug it back in and copying goes on where it left off.",
-    "destination": "Waiting for the destination drive. Plug it in and copying goes on by itself.",
-    "destination_full": "The destination is full. Make room or use a larger disk, then press Resume on the Plan page.",
-    "destination_errors": "Copies didn't read back right, or the destination gave errors. Check the disk, then resume.",
+    "destination": "Waiting for the archive disk it fills. Plug it in and copying goes on by itself.",
+    "destination_full": "The archive disk is full. Press Resume on the Plan page: the rest goes on the next disk.",
+    "destination_errors": "Copies didn't read back right, or the archive disk gave errors. Check the disk, then resume.",
     "dry_run": "Dry run is on. Start copying again from the Plan page.",
     "io_errors": "Paused because the drive returned several read errors in a row. Resuming takes what it can't read "
                  "from another drive.",
 }
 ARCHIVE_PAUSE_LABELS = {
     "drive_disconnected": "The disk was unplugged. Plug it back in and this goes on where it left off.",
-    "destination": "The second copy is made from the destination: plug the destination in too.",
+    "destination": "The second copy is made from its archive disks: plug one of them in too.",
     "archive_full": "The disk is full. Make room, or remove replaced files on the Archive page, then resume.",
     "archive_errors": "The disk gave errors, or copies didn't read back right. Check the disk, then resume.",
     "io_errors": "Paused because the disk returned several read errors in a row. It may be failing.",
@@ -152,7 +152,8 @@ def drive_card(v: dict, health: dict | None, conn_row: dict | None, attached: di
     profile = {"windows_system": "Old Windows system drive: your files are kept, the OS and programs only listed.",
                "macos_system": "Old macOS system drive: your files are kept, the OS and apps only listed."}.get(v.get("profile") or "")
     return {
-        "id": v["id"], "label": v["label"], "role": v["role"], "fs_type": v["fs_type"], "fs_label": v["fs_label"],
+        "id": v["id"], "label": v["label"], "role": v["role"], "set_no": v.get("set_no") or 1,
+        "fs_type": v["fs_type"], "fs_label": v["fs_label"],
         "size_bytes": v["size_bytes"], "profile": v.get("profile"), "profile_note": profile,
         "encryption": v.get("encryption"), "codepage": v.get("codepage"), "include_system": bool(v.get("include_system")),
         "disk": {"model": (disk or {}).get("model"), "serial": (disk or {}).get("serial"),
@@ -385,8 +386,9 @@ def _archive_alerts(conn) -> list[dict]:
     for vid, label, role, n in conn.execute(
             "SELECT v.id, v.label, v.role, count(a.id) FROM volume v JOIN archive_file a ON a.volume_id=v.id "
             "AND a.state='ok' AND a.problem IS NOT NULL WHERE v.role IN ('destination', 'mirror') GROUP BY v.id"):
-        fix = ("Updating the second copy copies them again from the destination." if role == "mirror" else
-               "Repair puts back a good copy from the second copy or a source drive that has the same file.")
+        fix = ("Updating the second copy copies them again from their archive disk." if role == "mirror" else
+               "Repair puts back a good copy from the second copy, another archive disk or a source drive that has "
+               "the same file.")
         out.append({"level": "error", "kind": "archive", "title": f"Archive: {label}",
                     "text": f"The last check found {n:,} file{'s' if n != 1 else ''} that need repair. {fix}",
                     "href": "/archive", "action": "Open the Archive page"})
@@ -527,7 +529,7 @@ def _copy_step(conn, size: str) -> dict:
             return {"title": "The plan is approved", "text": f"{size} in the archive. {st['why_not']}", **go}
         return {"title": "Start copying",
                 "text": f"The plan is approved: {size} in the archive. Dry run is on, so nothing has been copied yet. "
-                        "Start copying on the Plan page: every file is read back from the destination and checked "
+                        "Start copying on the Plan page: every file is read back from the archive disk and checked "
                         "before it counts, and your drives are only read.", **go}
     done = f"{st['done_files']:,} of {st['files']:,} files ({human_bytes(st['done_bytes'])} of {human_bytes(st['bytes'])})"
     if st["finished"]:
@@ -538,9 +540,18 @@ def _copy_step(conn, size: str) -> dict:
             text += f" {st['failed_files']:,} couldn't be copied: the Plan page lists them."
         return {"title": "The archive is complete", "text": text + " You can unplug every drive.", **go}
     if st["waiting_for_destination"]:
-        return {"title": "Plug the destination back in",
-                "text": f"Copying is waiting for the destination drive; it goes on by itself once it's back. {done} so far.",
-                **go}
+        disk = st.get("disk") or {}
+        no = disk.get("no") or 1
+        many = (st.get("disks_total") or 1) > 1
+        if disk and not disk.get("registered"):
+            return {"title": f"Connect a blank disk for archive disk {no}",
+                    "text": (f"Archive disk {no - 1} is full, so the rest goes on the next one. " if no > 1 else "")
+                            + "Plug in a blank disk and choose Use for the archive on the Drives page; copying goes on by "
+                            f"itself. {done} so far.", "href": "/drives", "action": "Go to Drives"}
+        name = f"archive disk {no} “{disk['label']}”" if many and disk.get("label") else (
+            f"“{disk['label']}”" if disk.get("label") else "the archive disk")
+        return {"title": f"Plug in {name}",
+                "text": f"Copying is waiting for it; it goes on by itself once it's connected. {done} so far.", **go}
     if st["paused"]:
         why = st["paused_text"] or "Copying is paused."
         return {"title": "Copying is paused", "text": f"{why} {done} so far.", **go}

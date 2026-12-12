@@ -78,7 +78,7 @@ fi
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA"
 install -d -o root -g root -m 0755 "$SRV" "$SRV/src" "$SRV/dest" "$SRV/mirror" "$ETC" /usr/local/lib/archivist
 note "catalog and caches: $DATA (should be on the internal SSD)"
-note "source drives appear under $SRV/src (read-only); the destination under $SRV/dest, a second copy under $SRV/mirror"
+note "source drives appear under $SRV/src (read-only); archive disks under $SRV/dest/1, /2, ..., second-copy disks under $SRV/mirror/1, ..."
 
 # ── 3. Archivist itself ──────────────────────────────────────────────────────────
 bold "3/9 Installing Archivist into $PREFIX"
@@ -89,6 +89,13 @@ for svc in archivist-worker archivist-web; do
   case "$(systemctl is-active "$svc" 2>/dev/null || true)" in   # "activating" while it restarts
     active|activating|reloading) systemctl stop "$svc" && note "stopped $svc for the update" ;;
   esac
+done
+# Archive disks used to be mounted straight at $SRV/dest and $SRV/mirror; now each has a numbered
+# folder there (1, 2, ...). Unmount an old-style mount, so the worker mounts the disk at its number.
+for mp in "$SRV/dest" "$SRV/mirror"; do
+  if mountpoint -q "$mp" 2>/dev/null; then
+    umount "$mp" && note "unmounted the archive disk at $mp; it comes back at $mp/1"
+  fi
 done
 python3 -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install -q --upgrade pip

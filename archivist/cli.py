@@ -100,6 +100,22 @@ def cmd_dev(args) -> int:
     if sum(hw.is_destination(k) for k in hw.devices) < 2:
         hw.add_blank_disk("sdy1", label="Second blank disk", attached=False,
                           description="An empty disk: use it as the second copy of the archive")
+    if args.disk_mb:
+        # Small blank disks, so the archive needs several of them: as many as there are to try with.
+        for kname, label in (("sdx1", "Third blank disk"), ("sdw1", "Fourth blank disk")):
+            if kname not in hw.devices:
+                hw.add_blank_disk(kname, label=label, attached=False,
+                                  description="An empty disk: another archive disk, or part of the second copy")
+        extra = fake / "extra_devices.json"
+        rows = json.loads(extra.read_text())
+        for r in rows:
+            if r["drive"].startswith("blank-"):
+                r["capacity"] = r["size"] = args.disk_mb * 10 ** 6
+        extra.write_text(json.dumps(rows))
+        from archivist.safety import io as safety_io
+        hw = FakeHardware(fake)
+        safety_io.fs_space = hw.fs_space        # each blank disk holds only --disk-mb
+        print(f"Blank disks hold {args.disk_mb} MB each.")
     cfg = load_config(getattr(args, "config", None))
     cfg.data_dir = data
     cfg.fake_devices = fake
@@ -228,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=8470)
     s.add_argument("--password", help="set this password at start (dev only)")
     s.add_argument("--music", action="store_true", help="generate the messy music drives instead")
+    s.add_argument("--disk-mb", type=int, default=0,
+                   help="make the blank disks this small (in MB), to try an archive split across several disks")
     s.set_defaults(func=cmd_dev)
 
     s = sub.add_parser("set-password", help="set the web UI password")

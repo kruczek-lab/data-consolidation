@@ -1,5 +1,5 @@
-"""The 'copy' job: copies the approved plan's files from one source drive onto the
-destination, and checks every copy by reading it back.
+"""The 'copy' job: copies the approved plan's files from one source drive onto the archive
+disk being filled, and checks every copy by reading it back.
 
 For each file:
 
@@ -20,8 +20,9 @@ job that's cut short leaves only partial files, which are removed later.
 
 A read error gets one more try, then the next drive with a copy is used. A file that
 doesn't read back right is removed and copied again once; a second failure stops the job,
-since the destination itself may be failing. A full or unplugged destination pauses the
-job, and it carries on where it stopped.
+since the destination itself may be failing. An unplugged archive disk pauses the job, and
+it carries on where it stopped. When the disk has less room than planned, the files that
+don't fit move on to the next archive disk (pack.repack), and this job stops copying to it.
 """
 
 from __future__ import annotations
@@ -68,6 +69,10 @@ class Changed(Exception):
     """The source's bytes aren't what was scanned."""
 
 
+class MovedOn(Exception):
+    """The archive disk is full: this file goes on the next one."""
+
+
 @dataclass
 class Work:
     item: int
@@ -92,14 +97,35 @@ class Work:
 
 
 # ── the destination ────────────────────────────────────────────────────────────
-def destination(conn) -> dict | None:
-    return db.fetch_one(conn, "SELECT a.kname, a.dev_path, a.mount_path, a.volume_id, v.label FROM attached_device a "
-                              "JOIN volume v ON v.id=a.volume_id WHERE a.match_state='destination' "
-                              "AND v.role='destination' AND a.mount_path IS NOT NULL")
+_DEST = ("SELECT a.kname, a.dev_path, a.mount_path, a.volume_id, v.label, v.set_no, v.role FROM attached_device a "
+         "JOIN volume v ON v.id=a.volume_id WHERE a.match_state='destination' AND v.role='destination' "
+         "AND a.mount_path IS NOT NULL ")
+
+
+def destination(conn, no: int | None = None) -> dict | None:
+    """Archive disk ``no`` if it's connected (by default the one copying is filling)."""
+    if no is None:
+        plan = approved_plan(conn)
+        no = cover.current_disk(conn, plan["id"]) if plan else None
+        if no is None:
+            return db.fetch_one(conn, _DEST + "ORDER BY v.set_no LIMIT 1")
+    return db.fetch_one(conn, _DEST + "AND v.set_no=?", (no,))
+
+
+def disk_needed(conn) -> int | None:
+    """The number of the archive disk copying needs now, or None when it needs none."""
+    plan = approved_plan(conn)
+    return cover.current_disk(conn, plan["id"]) if plan else None
 
 
 def approved_plan(conn) -> dict | None:
     return db.fetch_one(conn, "SELECT * FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1")
+
+
+def disk_words(conn, no: int) -> str:
+    """“archive disk 2 “Archive 2””, or “archive disk 2 (a blank disk you add)”."""
+    v = conn.execute("SELECT label FROM volume WHERE role='destination' AND set_no=?", (no,)).fetchone()
+    return f"archive disk {no} “{v[0]}”" if v else f"archive disk {no} (a new blank disk)"
 
 
 def source_areas(ctx: JobContext) -> list[str]:
@@ -109,15 +135,26 @@ def source_areas(ctx: JobContext) -> list[str]:
     return paths
 
 
-def open_destination(ctx: JobContext) -> tuple[dict, DestWriter]:
-    dest = destination(ctx.conn)
+def open_destination(ctx: JobContext, no: int | None = None) -> tuple[dict, DestWriter]:
+    """Archive disk ``no`` (by default the one being filled), ready to write to. The writer
+    can't touch a source drive, nor any other archive disk."""
+    dest = destination(ctx.conn, no)
     if not dest or not os.path.isdir(dest["mount_path"]):
-        raise JobStopped("destination_disconnected", "The destination drive isn't connected.")
-    return dest, DestWriter(dest["mount_path"], forbidden=source_areas(ctx))
+        want = no if no is not None else disk_needed(ctx.conn)
+        what = disk_words(ctx.conn, want) if want is not None else "the archive disk"
+        raise JobStopped("destination_disconnected", f"{what[0].upper()}{what[1:]} isn't connected.")
+    others = [r[0] for r in ctx.conn.execute("SELECT a.mount_path FROM attached_device a JOIN volume v ON "
+                                             "v.id=a.volume_id WHERE a.match_state IN ('destination', 'mirror') AND "
+                                             "a.mount_path IS NOT NULL AND v.id<>?", (dest["volume_id"],))]
+    return dest, DestWriter(dest["mount_path"], forbidden=source_areas(ctx) + others)
 
 
-def dest_present(conn, writer: DestWriter) -> bool:
-    dest = destination(conn)
+def dest_present(conn, writer: DestWriter, vid: int | None = None) -> bool:
+    if vid is None:
+        dest = destination(conn)
+    else:
+        dest = db.fetch_one(conn, "SELECT mount_path FROM attached_device WHERE volume_id=? AND "
+                                  "match_state='destination' AND mount_path IS NOT NULL", (vid,))
     if not dest or os.path.realpath(dest["mount_path"]) != writer.root:
         return False
     try:
@@ -127,18 +164,19 @@ def dest_present(conn, writer: DestWriter) -> bool:
     return True
 
 
-def dest_failure(ctx: JobContext, writer: DestWriter, e: OSError, what: str) -> JobStopped:
-    """What a write or read error on the destination means for the job."""
+def dest_failure(ctx: JobContext, writer: DestWriter, e: OSError, what: str, dest: dict | None = None) -> JobStopped:
+    """What a write or read error on the archive disk means for the job."""
+    who = f"archive disk {dest['set_no']} “{dest['label']}”" if dest else "the archive disk"
     if e.errno == errno.ENOSPC:
-        return JobStopped("destination_full", "The destination drive is full.")
+        return JobStopped("destination_full", f"{who[0].upper()}{who[1:]} is full.")
     if e.errno in DEST_GONE:
         ctx.sleep(RECHECK_DELAY)
-        if not dest_present(ctx.conn, writer):
-            return JobStopped("destination_disconnected", "The destination drive was disconnected.")
+        if not dest_present(ctx.conn, writer, dest["volume_id"] if dest else None):
+            return JobStopped("destination_disconnected", f"{who[0].upper()}{who[1:]} was disconnected.")
     if e.errno == errno.EROFS:
-        return JobStopped("destination_errors", "The destination drive switched to read-only, which usually means "
+        return JobStopped("destination_errors", f"{who[0].upper()}{who[1:]} switched to read-only, which usually means "
                           "its filesystem needs checking (chkdsk in Windows).")
-    return JobStopped("destination_errors", f"{what} on the destination failed: {e.strerror or e}.")
+    return JobStopped("destination_errors", f"{what} on {who} failed: {e.strerror or e}.")
 
 
 def flush_destination(ctx: JobContext, dest: dict) -> None:
@@ -154,9 +192,10 @@ def flush_destination(ctx: JobContext, dest: dict) -> None:
 
 
 # ── what this drive can give ───────────────────────────────────────────────────
-def work_list(conn, plan_id: int, vid: int) -> list[Work]:
-    """Every item still to copy that this drive holds a readable copy of, in the order
-    the files sit on the drive (so a spinning disk reads them with little seeking)."""
+def work_list(conn, plan_id: int, vid: int, no: int) -> list[Work]:
+    """Every item still to copy to archive disk ``no`` that this drive holds a readable copy
+    of, in the order the files sit on the drive (so a spinning disk reads them with little
+    seeking)."""
     unreadable = cover.UNREADABLE
     not_tried = "(p.tried IS NULL OR instr(p.tried, ',' || ? || ',') = 0)"
     cols = ("p.id AS item, p.content_id, p.size, p.mtime_ns, coalesce(p.copied_path, p.dest_path) AS target, "
@@ -164,11 +203,12 @@ def work_list(conn, plan_id: int, vid: int) -> list[Work]:
             "d.path_raw, d.path")
     rows = db.fetch_all(conn,
         f"SELECT {cols}, c.blake3 FROM plan_item p JOIN file f ON f.content_id=p.content_id JOIN dir d ON d.id=f.dir_id "
-        f"JOIN content c ON c.id=p.content_id WHERE {cover.TODO} AND p.content_id IS NOT NULL AND f.volume_id=? "
-        f"AND (f.flags & ?)=0 AND {not_tried} "
+        f"JOIN content c ON c.id=p.content_id WHERE {cover.TODO}{cover.ON_DISK} AND p.content_id IS NOT NULL "
+        f"AND f.volume_id=? AND (f.flags & ?)=0 AND {not_tried} "
         f"UNION ALL SELECT {cols}, NULL FROM plan_item p JOIN file f ON f.id=p.file_id JOIN dir d ON d.id=f.dir_id "
-        f"WHERE {cover.TODO} AND p.content_id IS NULL AND f.volume_id=? AND (f.flags & ?)=0 AND {not_tried}",
-        (plan_id, vid, unreadable, vid, plan_id, vid, unreadable, vid))
+        f"WHERE {cover.TODO}{cover.ON_DISK} AND p.content_id IS NULL AND f.volume_id=? AND (f.flags & ?)=0 "
+        f"AND {not_tried}",
+        (plan_id, no, vid, unreadable, vid, plan_id, no, vid, unreadable, vid))
     best: dict[int, dict] = {}
     for r in rows:
         cur = best.get(r["item"])
@@ -204,7 +244,9 @@ class Copier:
         self.conn = ctx.conn
         self.plan = plan
         self.dest = dest
+        self.no = dest["set_no"] or 1
         self.writer = writer
+        self.full = False               # the disk had no room for the rest: it moved on to the next disk
         self.vol = ctx.volume()
         self.vid = self.vol["id"]
         m = ctx.mount()
@@ -215,7 +257,7 @@ class Copier:
         self.since_space_check = SPACE_CHECK_BYTES
         self.verify_failures = 0
         self.pending: list[Work] = []     # written this batch, not yet checked
-        self.stats = {"files": 0, "bytes": 0, "failed": 0, "quarantined": 0, "adopted": 0, "renamed": 0}
+        self.stats = {"files": 0, "bytes": 0, "failed": 0, "quarantined": 0, "adopted": 0, "renamed": 0, "moved_on": 0}
         self.read_seconds = 0.0
         self.read_bytes = 0
         self._labels: dict[int, str] | None = None
@@ -260,13 +302,27 @@ class Copier:
         try:
             free, total = self.writer.free_space()
         except OSError as e:
-            raise dest_failure(self.ctx, self.writer, e, "Checking free space") from None
+            raise dest_failure(self.ctx, self.writer, e, "Checking free space", self.dest) from None
         if not self.keep:
             self.keep = preflight.margin(self.conn, total)
         if free - size < self.keep:
-            raise JobStopped("destination_full",
-                             f"The destination has {human_bytes(free)} free, and Archivist keeps {human_bytes(self.keep)} "
-                             "free so the disk never fills to the brim.")
+            self.move_on(free)
+            raise MovedOn()
+
+    def move_on(self, free: int | None = None) -> None:
+        """The disk has no room for the rest of what was planned for it: that goes on the next
+        disk instead (what's been written and waits to be read back stays)."""
+        from archivist.archive import pack
+        skip = [w.item for w in self.pending]
+        out = pack.repack(self.conn, self.plan["id"], self.no, full=self.no, skip=skip)
+        self.full = True
+        self.stats["moved_on"] += out["moved"]
+        disk = f"archive disk {self.no} “{self.dest['label']}”"
+        left = f" with {human_bytes(free)} free, keeping {human_bytes(self.keep)} as the safety margin" if free else ""
+        log_event(self.conn, "info", "disk_full", f"{disk[0].upper()}{disk[1:]} is full{left}. "
+                  f"{out['moved']:,} file{'s' if out['moved'] != 1 else ''} planned for it go on archive disk "
+                  f"{self.no + 1} instead.", job_id=self.ctx.job_id, volume_id=self.dest["volume_id"],
+                  dedup_key=f"diskfull:{self.plan['id']}:{self.no}")
 
     # one file -----------------------------------------------------------------
     def _source_path(self, w: Work) -> bytes:
@@ -389,8 +445,13 @@ class Copier:
                           "from when it was scanned; another copy is used. The drive may be unreliable.",
                           job_id=self.ctx.job_id, volume_id=self.vid, dedup_key=f"cmismatch:{self.ctx.job_id}")
                 return False
+            except MovedOn:
+                return False
             except DestError as e:
-                raise dest_failure(self.ctx, self.writer, e.exc, "Writing") from None
+                if e.exc.errno == errno.ENOSPC:
+                    self.move_on()          # fuller than it said: the rest goes on the next disk
+                    return False
+                raise dest_failure(self.ctx, self.writer, e.exc, "Writing", self.dest) from None
             except SourceError as e:
                 exc = e.exc
                 if isinstance(exc, NotRegularFileError):
@@ -417,7 +478,7 @@ class Copier:
             for w in batch:
                 self.writer.evict(w.target if w.adopt else w.tmp)
         except OSError as e:
-            raise dest_failure(self.ctx, self.writer, e, "Reading back") from None
+            raise dest_failure(self.ctx, self.writer, e, "Reading back", self.dest) from None
         flush_destination(self.ctx, self.dest)
         again: list[Work] = []
         good: list[Work] = []
@@ -443,7 +504,7 @@ class Copier:
             except FileNotFoundError:
                 got, n = None, -1
             except OSError as e:
-                raise dest_failure(self.ctx, self.writer, e, "Reading back") from None
+                raise dest_failure(self.ctx, self.writer, e, "Reading back", self.dest) from None
             if w.adopt:
                 if got is not None and w.expect is not None and got == w.expect:
                     w.digest = got
@@ -516,7 +577,7 @@ class Copier:
                 named = [n for n in named if not n[2]]   # their names may not be on the disk yet
         self._record(named)
         if err is not None:
-            raise dest_failure(self.ctx, self.writer, err, "Naming the copies")
+            raise dest_failure(self.ctx, self.writer, err, "Naming the copies", self.dest)
 
     def _ledger_ok(self, path: str, digest: bytes | None) -> bool:
         row = self.conn.execute("SELECT blake3 FROM archive_file WHERE volume_id=? AND dest_path=? AND state='ok' "
@@ -556,7 +617,7 @@ class Copier:
 
     # the loop ---------------------------------------------------------------
     def run(self) -> str:
-        work = work_list(self.conn, self.plan["id"], self.vid)
+        work = work_list(self.conn, self.plan["id"], self.vid, self.no)
         try:
             self._loop(work)
         finally:
@@ -565,7 +626,9 @@ class Copier:
                     self.writer.abort(None, w.tmp)     # written but never checked: not part of the archive
         s = self.stats
         text = (f"Copied {s['files']:,} file{'s' if s['files'] != 1 else ''} ({human_bytes(s['bytes'])}) from "
-                f"“{self.vol['label']}”, each read back and checked.")
+                f"“{self.vol['label']}” to archive disk {self.no} “{self.dest['label']}”, each read back and checked.")
+        if self.full:
+            text += f" That disk is full: the rest goes on archive disk {self.no + 1}."
         if s["quarantined"]:
             text += f" {s['quarantined']:,} read differently from when they were scanned and went to quarantine."
         if s["failed"]:
@@ -589,9 +652,9 @@ class Copier:
                 w = queue[i]
                 i += 1
                 self.ctx.check_stop()
-                state = self.conn.execute("SELECT copy_state FROM plan_item WHERE id=?", (w.item,)).fetchone()
-                if state is None or state[0] is not None:
-                    continue            # done meanwhile, or the plan was replaced
+                state = self.conn.execute("SELECT copy_state, disk_no FROM plan_item WHERE id=?", (w.item,)).fetchone()
+                if state is None or state[0] is not None or state[1] != self.no:
+                    continue            # done meanwhile, the plan was replaced, or it moved on to the next disk
                 self.ctx.report(current=w.shown)
                 if self.copy_with_retry(w):
                     self.pending.append(w)
@@ -606,6 +669,7 @@ class Copier:
 
 
 def run_copy(ctx: JobContext) -> str:
+    from archivist.archive.disks import note_free
     from archivist.copy import control
     conn = ctx.conn
     plan = approved_plan(conn)
@@ -613,8 +677,17 @@ def run_copy(ctx: JobContext) -> str:
         return "Nothing to copy: there's no approved plan."
     if settings.get(conn, "dry_run"):
         raise JobStopped("dry_run", "Dry run is on.")
-    dest, writer = open_destination(ctx)
+    no = cover.current_disk(conn, plan["id"])
+    if no is None:
+        control.after_drive(conn, plan["id"], None)
+        return "Nothing left to copy."
+    dest, writer = open_destination(ctx, no)
+    note_free(conn, dest["volume_id"], dest["mount_path"])
+    control.fit_disk(conn, plan["id"], no, dest["volume_id"])
     copier = Copier(ctx, plan, dest, writer)
-    summary = copier.run()
+    try:
+        summary = copier.run()
+    finally:
+        note_free(conn, dest["volume_id"], dest["mount_path"])
     control.after_drive(conn, plan["id"], copier.vid)
     return summary

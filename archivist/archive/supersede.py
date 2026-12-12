@@ -1,8 +1,8 @@
 """Files a later plan replaced: moved aside to ``_Archivist/superseded/``, never deleted.
 
 The archive only grows. When a newer approved plan no longer keeps a file that's already
-on the destination, the file stays where it is unless something in the archive takes its
-place, healthy and checked:
+on an archive disk, the file stays where it is unless something in the archive (on any of
+its disks) takes its place, healthy and checked:
 
 * the same bytes kept somewhere else in the archive (``duplicate``);
 * a better copy of it that the archive holds (the duplicate rules dropped it in favour of
@@ -43,10 +43,13 @@ def find(conn, vid: int, plan_id: int) -> list[tuple[dict, str, int]]:
     rows = db.fetch_all(conn, "SELECT a.*, f.content_id AS file_content FROM archive_file a LEFT JOIN file f "
                               "ON f.id=a.source_file_id WHERE a.volume_id=? AND a.kind='copy' AND a.state='ok' "
                               "ORDER BY a.dest_path", (vid,))
-    healthy: dict[bytes, int] = {}          # bytes -> a kept, healthy row holding them
-    for r in rows:
-        if r["dest_path"] in keep and r["problem"] is None:
-            healthy.setdefault(bytes(r["blake3"]), r["id"])
+    healthy: dict[bytes, int] = {}          # bytes -> a kept, healthy row holding them, on any disk of the set
+    for rid, path, blake in conn.execute(
+            "SELECT id, dest_path, blake3 FROM archive_file WHERE volume_id IN (SELECT id FROM volume WHERE role="
+            "(SELECT role FROM volume WHERE id=?)) AND kind='copy' AND state='ok' AND problem IS NULL "
+            "ORDER BY volume_id=? DESC, id", (vid, vid)):
+        if path in keep:
+            healthy.setdefault(bytes(blake), rid)
     out = [r for r in rows if r["dest_path"] not in keep and disks.listed(r["dest_path"])
            and not r["dest_path"].startswith(disks.SUPERSEDED + "/")]
     if not out:
@@ -112,7 +115,9 @@ def move_aside(conn, vid: int, writer: DestWriter, row: dict, reason: str, by: i
     old = row["dest_path"]
 
     def taken(p: str) -> bool:
-        return conn.execute("SELECT 1 FROM archive_file WHERE volume_id=? AND dest_path=?", (vid, p)).fetchone() is not None
+        # Kept unique across the set, so the disks' folders can be copied together without a clash.
+        return conn.execute("SELECT 1 FROM archive_file WHERE volume_id IN (SELECT id FROM volume WHERE role="
+                            "(SELECT role FROM volume WHERE id=?)) AND dest_path=?", (vid, p)).fetchone() is not None
 
     new = aside_path(writer, old, taken)
     writer.move(old, new)

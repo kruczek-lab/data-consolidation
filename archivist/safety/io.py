@@ -256,6 +256,12 @@ PARTIAL_PREFIX = ".archivist-partial-"
 _NO_LINK = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK, errno.EXDEV}
 
 
+def fs_space(path) -> tuple[int, int]:
+    """(bytes free, size) of the filesystem at ``path``. Raises OSError."""
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+
+
 class DestWriter(ConfinedWriter):
     """Writes the archive.
 
@@ -492,8 +498,7 @@ class DestWriter(ConfinedWriter):
 
     def free_space(self) -> tuple[int, int]:
         """(bytes free, size) of the destination's filesystem."""
-        st = os.statvfs(self.root)
-        return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+        return fs_space(self.root)
 
     def sweep_partials(self) -> int:
         """Remove partial files left by copies that were cut short (power cut, unplugged disk)."""

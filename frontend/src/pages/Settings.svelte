@@ -228,17 +228,23 @@
         {/each}
       </fieldset>
       <p class="small muted">
-        Space kept free on the destination, so the drive never fills to the brim. A plan that doesn't fit with it can't be
-        approved.
+        Space kept free on each archive disk, so it never fills to the brim. What doesn't fit goes on the next disk.
       </p>
       <div class="row">
         <label class="small">
           <input type="number" min="0" max="50" value={s.dest_margin_percent} style="width:80px"
-            onchange={(e) => save({ dest_margin_percent: Number(e.currentTarget.value) })} /> % of the drive</label>
+            onchange={(e) => save({ dest_margin_percent: Number(e.currentTarget.value) })} /> % of the disk</label>
         <label class="small">plus
           <input type="number" min="0" max="10000" value={s.dest_margin_gb} style="width:90px"
             onchange={(e) => save({ dest_margin_gb: Number(e.currentTarget.value) })} /> GB</label>
       </div>
+      <p class="small muted">
+        The size of the archive disks you haven't registered yet, for planning how many the archive needs. 0 means the
+        same size as the last one you registered (or 1000 GB before the first).
+      </p>
+      <label class="small">
+        <input type="number" min="0" max="100000" value={s.archive_disk_gb} style="width:100px"
+          onchange={(e) => save({ archive_disk_gb: Number(e.currentTarget.value) })} /> GB per disk</label>
     </section>
 
     <section class="card stack" id="archive" aria-labelledby="arc-h">
@@ -262,7 +268,7 @@
         <span>ntfy topic address</span>
         <input type="url" value={s.ntfy_url} placeholder="https://ntfy.sh/archivist-…" onchange={(e) => save({ ntfy_url: e.currentTarget.value })} />
       </label>
-      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed'], ['copying', 'Copying needs you (swap drives, destination full or unplugged), or has finished'], ['archive', 'Checking the archive found a problem, or the monthly check passed']] as [k, text]}
+      {#each [['scan_finished', 'A scan finished (time to swap drives)'], ['drive_disconnected', 'A drive was unplugged during a scan'], ['drive_errors', 'A drive has health warnings or read errors'], ['backup_failed', 'A catalog backup failed'], ['copying', 'Copying needs you (swap drives, the next archive disk, one unplugged), or has finished'], ['archive', 'Checking the archive found a problem, or the monthly check passed']] as [k, text]}
         <label class="check">
           <input type="checkbox" checked={s.notify[k]} onchange={(e) => save({ notify: { ...s.notify, [k]: e.currentTarget.checked } })} />
           <span>{text}</span>
