@@ -349,6 +349,72 @@ class DestWriter(ConfinedWriter):
         os.unlink(src)
         return target
 
+    def replace_with(self, tmp: Path, final: str | os.PathLike) -> Path:
+        """Give a sealed partial file a name, replacing what's there. Only for files the
+        archive writes about itself (the README, the manifest), never for archived files."""
+        target = self.resolve(final)
+        src = self.resolve(tmp)
+        if not src.name.startswith(PARTIAL_PREFIX):
+            raise UnsafePathError(f"{tmp} isn't a partial file")
+        self.check_mounted()
+        self.makedirs(target.parent)
+        os.replace(src, target)
+        return target
+
+    def move(self, src: str | os.PathLike, dst: str | os.PathLike) -> Path:
+        """Move a file to another place in the archive (into _Archivist/superseded/, say).
+
+        Never replaces anything: if ``dst`` is taken, :class:`FileExistsError` is raised and
+        the file stays where it was. The new name is made first and the old one removed
+        after, so a move cut short leaves the file under both names, never under neither;
+        doing it again finishes it.
+        """
+        s = self.resolve(src)
+        t = self.resolve(dst)
+        self.check_mounted()
+        self.makedirs(t.parent)
+        try:
+            os.link(s, t, follow_symlinks=False)
+        except FileExistsError:
+            if os.path.lexists(s) and os.path.samefile(s, t):
+                os.unlink(s)                # moved before, but the old name was still there
+                return t
+            raise
+        except OSError as e:
+            if e.errno not in _NO_LINK:
+                raise
+            if os.path.lexists(t):
+                raise FileExistsError(errno.EEXIST, "already exists", str(t)) from None
+            os.rename(s, t)
+            return t
+        os.unlink(s)
+        return t
+
+    def drop_extra_name(self, old: str | os.PathLike, new: str | os.PathLike) -> bool:
+        """A move cut short left a file under its old and its new name: remove the old name.
+        Only when both names are the very same file, so nothing's content is lost."""
+        o, n = self.resolve(old), self.resolve(new)
+        if os.path.lexists(o) and os.path.lexists(n) and os.path.samefile(o, n):
+            self.check_mounted()
+            os.unlink(o)
+            return True
+        return False
+
+    def remove_empty_dirs(self, sub: str) -> int:
+        """Remove the folders under ``sub`` that hold nothing (``sub`` itself stays)."""
+        top = self.resolve(sub)
+        n = 0
+        for dirpath, _dirnames, _filenames in os.walk(top, topdown=False):
+            real = os.path.realpath(dirpath)
+            if real == str(top) or not _is_within(real, self.root):
+                continue
+            try:
+                os.rmdir(real)
+                n += 1
+            except OSError:
+                pass
+        return n
+
     def abort(self, fd: int | None, tmp: Path | None) -> None:
         """Throw away a partial file (a copy that failed before it got its name)."""
         if fd is not None:

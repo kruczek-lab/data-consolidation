@@ -305,35 +305,57 @@ class DeviceManager:
     def _destination_for(self, info: VolumeInfo) -> dict | None:
         if not info.uuid:
             return None
-        return db.fetch_one(self.conn, "SELECT * FROM volume WHERE role='destination' AND fs_uuid=?", (info.uuid,))
+        return db.fetch_one(self.conn, "SELECT * FROM volume WHERE role IN ('destination', 'mirror') AND fs_uuid=?",
+                            (info.uuid,))
 
     def _mount_destination(self, info: VolumeInfo, vol: dict) -> None:
+        """Mount an archive disk: the destination, or the mirror (the second copy)."""
+        role = vol.get("role") or "destination"
+        what = "Destination" if role == "destination" else "Second copy"
         try:
-            path = self.helper.mount_destination(info.dev_path, info.fstype)
-            self._upsert_row(info, "destination", volume_id=vol["id"], mount_path=path)
-            log_event(self.conn, "info", "destination_connected", f"Destination “{vol['label']}” connected.", volume_id=vol["id"])
+            if role == "destination":
+                path = self.helper.mount_destination(info.dev_path, info.fstype)
+            else:
+                path = self.helper.mount_destination(info.dev_path, info.fstype, role=role)
+            self._upsert_row(info, role, volume_id=vol["id"], mount_path=path)
+            log_event(self.conn, "info", f"{role}_connected", f"{what} “{vol['label']}” connected.", volume_id=vol["id"])
         except HelperError as e:
             self._upsert_row(info, "error", volume_id=vol["id"], mount_error=str(e))
-            log_event(self.conn, "error", "destination_mount_failed", f"Couldn't open the destination: {e}", volume_id=vol["id"])
+            log_event(self.conn, "error", f"{role}_mount_failed", f"Couldn't open the {what.lower()}: {e}",
+                      volume_id=vol["id"])
 
     def _make_destination(self, row: dict) -> None:
         payload = json.loads(row["info"])
-        label = payload.get("requested_label") or "Archive"
+        role = payload.get("requested_role") or "destination"
+        what = "the destination" if role == "destination" else "the second copy"
+        label = payload.get("requested_label") or ("Archive" if role == "destination" else "Archive copy")
         fp = payload.get("fingerprint") or {}
         info = VolumeInfo(**{k: v for k, v in payload.items() if k in VolumeInfo.__dataclass_fields__})
         has_data = db.fetch_one(self.conn, "SELECT id, label FROM volume WHERE role='source' AND fs_uuid=? AND "
                                            "coalesce(file_count, 0) > 0", (info.uuid,)) if info.uuid else None
         if has_data:
             self._upsert_row(info, "error", mount_error=f"This is your source drive “{has_data['label']}”. "
-                             "A source drive can't become the destination.")
+                             f"A source drive can't become {what}.")
             return
         if info.fstype not in mountopts.DEST_FS:
-            self._upsert_row(info, "error", mount_error=f"The destination must be NTFS (recommended) or ext4, not {info.fstype or 'unformatted'}.")
+            self._upsert_row(info, "error", mount_error=f"{what.capitalize()} must be NTFS (recommended) or ext4, "
+                             f"not {info.fstype or 'unformatted'}.")
+            return
+        have = {r[0] for r in self.conn.execute("SELECT role FROM volume WHERE role IN ('destination', 'mirror')")}
+        if role in have:
+            self._upsert_row(info, "error", mount_error=f"There's already {what}. Archivist uses one of each.")
+            return
+        if role == "mirror" and "destination" not in have:
+            self._upsert_row(info, "error", mount_error="Register the destination first: the second copy is a copy "
+                             "of it.")
             return
         try:
             if row.get("mount_path"):
                 self.helper.unmount(row["mount_path"])
-            self.helper.register_destination(info.dev_path, label)
+            if role == "destination":
+                self.helper.register_destination(info.dev_path, label)
+            else:
+                self.helper.register_destination(info.dev_path, label, role=role)
         except HelperError as e:
             self._upsert_row(info, "error", mount_error=str(e))
             return
@@ -341,9 +363,9 @@ class DeviceManager:
         disk_id = self._upsert_disk(info)
         cur = self.conn.execute(
             "INSERT INTO volume (label, role, disk_id, fs_type, fs_uuid, fs_label, part_uuid, size_bytes, fingerprint, created_at) "
-            "VALUES (?, 'destination', ?, ?, ?, ?, ?, ?, ?, ?)",
-            (label, disk_id, info.fstype, info.uuid, info.label, info.partuuid, info.size, json.dumps(fp), now))
-        self._mount_destination(info, {"id": cur.lastrowid, "label": label})
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (label, role, disk_id, info.fstype, info.uuid, info.label, info.partuuid, info.size, json.dumps(fp), now))
+        self._mount_destination(info, {"id": cur.lastrowid, "label": label, "role": role})
 
     # ── detach ──────────────────────────────────────────────────────────────────
     def _detached(self, row: dict) -> None:
@@ -371,4 +393,5 @@ class DeviceManager:
     @staticmethod
     def mount_of(conn: sqlite3.Connection, volume_id: int) -> dict | None:
         return db.fetch_one(conn, "SELECT kname, mount_path, connection_id FROM attached_device "
-                                  "WHERE volume_id=? AND match_state='matched'", (volume_id,))
+                                  "WHERE volume_id=? AND match_state IN ('matched', 'destination', 'mirror')",
+                            (volume_id,))

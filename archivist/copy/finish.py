@@ -28,6 +28,7 @@ from collections import Counter, defaultdict
 from blake3 import blake3
 
 from archivist import db, settings
+from archivist.archive import disks as archive_disks, supersede
 from archivist.catalog import Flags, log_event
 from archivist.copy.engine import approved_plan, open_destination
 from archivist.jobs.context import JobContext, JobStopped
@@ -89,7 +90,7 @@ class Out:
             "INSERT INTO archive_file (volume_id, dest_path, content_id, blake3, size, kind, plan_id, copied_at, "
             "verified_at, state) VALUES (?,?,NULL,?,?,'generated',?,?,?,'ok') ON CONFLICT(volume_id, dest_path) DO UPDATE "
             "SET blake3=excluded.blake3, size=excluded.size, plan_id=excluded.plan_id, copied_at=excluded.copied_at, "
-            "verified_at=excluded.verified_at, state='ok'",
+            "verified_at=excluded.verified_at, state='ok', problem=NULL, found=NULL",
             (self.dest["volume_id"], path, digest, len(data), approved_plan(self.conn)["id"], now, now))
         self.written.append(path)
         return path
@@ -190,7 +191,7 @@ def _page(title: str, body: list[str]) -> bytes:
     return (head + "".join(body) + "</body></html>").encode("utf-8")
 
 
-def readme(totals: dict, dest_label: str, quarantined: int) -> bytes:
+def readme(totals: dict, dest_label: str, quarantined: int, superseded: int = 0) -> bytes:
     lines = [
         f"This disk, \"{dest_label}\", is an archive made by Archivist. Last updated {totals['when']} UTC.",
         "",
@@ -212,6 +213,13 @@ def readme(totals: dict, dest_label: str, quarantined: int) -> bytes:
         "                report.html          totals per drive, and anything that went wrong",
         "                manifest.csv.gz      every file here: size, BLAKE3 hash, where it came from",
         "                every-file.csv.gz    every file on every drive, and what became of it",
+    ]
+    if superseded:
+        lines += [
+            "                superseded\\          files a better copy replaced later, kept until you remove them",
+            "                                     (the report lists them, and what replaced each)",
+        ]
+    lines += [
         "",
         "Every file is a byte-for-byte copy of the original: nothing was edited, re-saved or",
         "tagged. Each was read back from this disk after it was written and checked against the",
@@ -235,15 +243,20 @@ def run_finish(ctx: JobContext) -> str:
     dest, writer = open_destination(ctx)
     out = Out(ctx, dest, writer)
     dvid = dest["volume_id"]
-    steps = 7
+    steps = 8
     ctx.report(force=True, phase="Tidying up", step=1, steps=steps)
     try:
         swept = writer.sweep_partials()
     except OSError:
         swept = 0
 
+    # Files this plan replaced with better copies: moved aside, never deleted.
+    ctx.report(force=True, phase="Moving replaced files aside", step=2, steps=steps)
+    aside = supersede.run(ctx, archive_disks.by_volume(conn, dvid), writer, plan["id"])
+    ctx.check_stop()
+
     # The manifest.
-    ctx.report(force=True, phase="Writing the manifest", step=2, steps=steps)
+    ctx.report(force=True, phase="Writing the manifest", step=3, steps=steps)
     rows = conn.execute(
         "SELECT a.dest_path, a.size, a.blake3, v.label, d.path, f.name, a.copied_at, a.verified_at FROM archive_file a "
         "LEFT JOIN file f ON f.id=a.source_file_id LEFT JOIN dir d ON d.id=f.dir_id LEFT JOIN volume v ON v.id=f.volume_id "
@@ -254,7 +267,7 @@ def run_finish(ctx: JobContext) -> str:
     ctx.check_stop()
 
     # What became of every file.
-    ctx.report(force=True, phase="Listing what became of every file", step=3, steps=steps)
+    ctx.report(force=True, phase="Listing what became of every file", step=4, steps=steps)
     fates = Fates(conn, dvid, plan["id"])
     per_drive: dict[str, Counter] = defaultdict(Counter)
     per_drive_bytes: dict[str, Counter] = defaultdict(Counter)
@@ -276,7 +289,7 @@ def run_finish(ctx: JobContext) -> str:
     ctx.check_stop()
 
     # Quarantine.
-    ctx.report(force=True, phase="Listing the quarantined files", step=4, steps=steps)
+    ctx.report(force=True, phase="Listing the quarantined files", step=5, steps=steps)
     quar = db.fetch_all(conn,
         "SELECT a.dest_path, a.size, c.health_reasons, v.label, d.path AS dpath, f.name, p.error "
         "FROM archive_file a LEFT JOIN content c ON c.id=a.content_id LEFT JOIN file f ON f.id=a.source_file_id "
@@ -303,7 +316,7 @@ def run_finish(ctx: JobContext) -> str:
     ctx.check_stop()
 
     # Playlists and play history, pointing at where the songs were copied.
-    ctx.report(force=True, phase="Writing the playlists", step=5, steps=steps)
+    ctx.report(force=True, phase="Writing the playlists", step=6, steps=steps)
     placed: dict[int, tuple[str, str]] = {}
     for cid, path, section in conn.execute(
             "SELECT p.content_id, coalesce(p.copied_path, p.dest_path), p.section FROM plan_item p "
@@ -336,7 +349,7 @@ def run_finish(ctx: JobContext) -> str:
     ctx.check_stop()
 
     # The report.
-    ctx.report(force=True, phase="Writing the report", step=6, steps=steps)
+    ctx.report(force=True, phase="Writing the report", step=7, steps=steps)
     tot = conn.execute("SELECT count(*), coalesce(sum(size),0) FROM archive_file WHERE volume_id=? AND kind='copy' "
                        "AND state='ok'", (dvid,)).fetchone()
     drives = conn.execute("SELECT count(DISTINCT f.volume_id) FROM archive_file a JOIN file f ON f.id=a.source_file_id "
@@ -386,19 +399,40 @@ def run_finish(ctx: JobContext) -> str:
             body.append(f"<tr><td>{e(why)}<br><small>" + ", ".join(f"{e(k)}: {v:,}" for k, v in sorted(c.items()))
                         + f"</small></td><td class=n>{sum(c.values()):,}</td></tr>")
         body.append("</table>")
+    moved = db.fetch_all(conn, "SELECT a.dest_path, a.moved_from, a.size, a.reason, b.dest_path AS by_path "
+                               "FROM archive_file a LEFT JOIN archive_file b ON b.id=a.superseded_by WHERE a.volume_id=? "
+                               "AND a.state='superseded' ORDER BY a.superseded_at DESC, a.dest_path", (dvid,))
+    if moved:
+        why = {"replaced": "A better copy replaced it", "duplicate": "The same file is kept elsewhere",
+               "damaged": "Damaged on the disk; a good copy replaced it", "changed": "Changed"}
+        body.append(f"<h2>Moved aside ({len(moved):,}, {e(human_bytes(sum(r['size'] for r in moved)))})</h2>"
+                    "<p>Files a later plan replaced. They're kept in <code>_Archivist/superseded</code>, in the "
+                    "folders they had, until you remove them on the Archive page.</p>"
+                    "<table><tr><th>Was</th><th>Why</th><th>What replaced it</th></tr>")
+        for r in moved[:2000]:
+            body.append(f"<tr><td>{e(r['moved_from'] or r['dest_path'])}</td><td>{e(why.get(r['reason'] or '', ''))}</td>"
+                        f"<td>{e(r['by_path'] or '')}</td></tr>")
+        body.append("</table>")
     out.put("_Archivist/report.html", _page(f"Archive report: {dest['label']}", body))
 
-    ctx.report(force=True, phase="Writing the README", step=7, steps=steps)
+    ctx.report(force=True, phase="Writing the README", step=8, steps=steps)
     out.put("README.txt", readme({"when": when, "files": tot[0], "bytes": tot[1], "drives": drives}, dest["label"],
-                                 len(quar)))
+                                 len(quar), len(moved)))
     log_event(conn, "info", "copy_finished", f"The archive on “{dest['label']}” is up to date: {tot[0]:,} files "
               f"({human_bytes(tot[1])}). Its README, manifest and report are written.")
     ctx.notify("copying", "Copying finished", f"{tot[0]:,} files ({human_bytes(tot[1])}) are in the archive, "
                "each checked. You can unplug the drives.")
     text = (f"The archive holds {tot[0]:,} files ({human_bytes(tot[1])}). Wrote the README, manifest, report"
             + (f" and {n_lists} playlist{'s' if n_lists != 1 else ''}" if n_lists else "") + ".")
+    if aside["files"]:
+        text += (f" Moved {aside['files']:,} file{'s' if aside['files'] != 1 else ''} ({human_bytes(aside['bytes'])}) that "
+                 "better copies replaced to _Archivist/superseded, where they stay until you remove them.")
     if swept:
         text += f" Removed {swept} unfinished partial file{'s' if swept != 1 else ''}."
     if failed:
         text += f" {len(failed):,} file{'s' if len(failed) != 1 else ''} couldn't be copied: see the report."
+    if archive_disks.disk(conn, "mirror"):
+        from archivist.jobs.queue import queue_job
+        queue_job(conn, "mirror", archive_disks.disk(conn, "mirror")["volume_id"])
+        text += " The second copy is updated next."
     return text

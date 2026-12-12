@@ -97,10 +97,17 @@ def migrate(conn: sqlite3.Connection) -> int:
         if not pending:
             return current
         wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        fks = conn.execute("PRAGMA foreign_keys").fetchone()[0]
         conn.execute(f"PRAGMA busy_timeout={MIGRATE_WAIT_MS}")
         try:
             for version, name, sql in pending:
+                rebuilds = rebuilds_tables(sql)
                 try:
+                    if rebuilds:
+                        # SQLite's way to change a table: build a new one, copy the rows, drop the old
+                        # one and rename. Dropping a table others point at needs foreign keys off, which
+                        # can only be switched outside a transaction; they're checked before committing.
+                        conn.execute("PRAGMA foreign_keys=OFF")
                     conn.execute("BEGIN IMMEDIATE")
                     current = schema_version(conn)
                     if version <= current:
@@ -108,16 +115,28 @@ def migrate(conn: sqlite3.Connection) -> int:
                         continue
                     for stmt in _statements(sql):
                         conn.execute(stmt)
+                    if rebuilds:
+                        bad = conn.execute("PRAGMA foreign_key_check").fetchall()
+                        if bad:
+                            raise RuntimeError(f"{len(bad)} rows would point at rows that aren't there")
                     conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
                     conn.execute("COMMIT")
                 except Exception as e:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
                     raise RuntimeError(f"migration {name} failed: {e}") from None
+                finally:
+                    if rebuilds:
+                        conn.execute(f"PRAGMA foreign_keys={int(fks)}")
                 current = version
         finally:
             conn.execute(f"PRAGMA busy_timeout={int(wait)}")
         return current
+
+
+def rebuilds_tables(sql: str) -> bool:
+    """The migration rebuilds a table others refer to (its first line says so)."""
+    return sql.lstrip().startswith("-- archivist: rebuilds-tables")
 
 
 def open_catalog(path: str | Path) -> sqlite3.Connection:

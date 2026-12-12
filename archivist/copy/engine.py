@@ -519,8 +519,8 @@ class Copier:
             raise dest_failure(self.ctx, self.writer, err, "Naming the copies")
 
     def _ledger_ok(self, path: str, digest: bytes | None) -> bool:
-        row = self.conn.execute("SELECT blake3 FROM archive_file WHERE volume_id=? AND dest_path=? AND state='ok'",
-                                (self.dest["volume_id"], path)).fetchone()
+        row = self.conn.execute("SELECT blake3 FROM archive_file WHERE volume_id=? AND dest_path=? AND state='ok' "
+                                "AND problem IS NULL", (self.dest["volume_id"], path)).fetchone()
         return bool(row) and row[0] == digest
 
     def _record(self, rows: list) -> None:
@@ -536,7 +536,8 @@ class Copier:
                         "plan_id, copied_at, verified_at, state) VALUES (?,?,?,?,?,'copy',?,?,?,?,'ok') "
                         "ON CONFLICT(volume_id, dest_path) DO UPDATE SET content_id=excluded.content_id, "
                         "blake3=excluded.blake3, size=excluded.size, kind='copy', source_file_id=excluded.source_file_id, "
-                        "plan_id=excluded.plan_id, copied_at=excluded.copied_at, verified_at=excluded.verified_at, state='ok'",
+                        "plan_id=excluded.plan_id, copied_at=excluded.copied_at, verified_at=excluded.verified_at, state='ok', "
+                        "problem=NULL, found=NULL",
                         (self.dest["volume_id"], where, None if w.quarantined else w.content_id, digest,
                          w.written if w.quarantined else w.size, w.fid,
                          self.plan["id"], now, now))

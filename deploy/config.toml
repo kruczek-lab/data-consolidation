@@ -7,6 +7,7 @@
 data_dir = "/var/lib/archivist"          # the catalog, caches and backups (keep it on the SSD)
 source_root = "/srv/archivist/src"       # where source drives are mounted, read-only
 dest_root = "/srv/archivist/dest"        # where the destination drive is mounted
+mirror_root = "/srv/archivist/mirror"    # where the second copy (the mirror) is mounted
 helper_socket = "/run/archivist/helper.sock"
 
 [web]

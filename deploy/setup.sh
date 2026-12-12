@@ -76,9 +76,9 @@ else
   fi
 fi
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA"
-install -d -o root -g root -m 0755 "$SRV" "$SRV/src" "$SRV/dest" "$ETC" /usr/local/lib/archivist
+install -d -o root -g root -m 0755 "$SRV" "$SRV/src" "$SRV/dest" "$SRV/mirror" "$ETC" /usr/local/lib/archivist
 note "catalog and caches: $DATA (should be on the internal SSD)"
-note "source drives appear under $SRV/src (read-only); the destination under $SRV/dest"
+note "source drives appear under $SRV/src (read-only); the destination under $SRV/dest, a second copy under $SRV/mirror"
 
 # ── 3. Archivist itself ──────────────────────────────────────────────────────────
 bold "3/9 Installing Archivist into $PREFIX"

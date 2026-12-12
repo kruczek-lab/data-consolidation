@@ -47,6 +47,7 @@ DEFAULTS: dict[str, Any] = {
     "photo_layout": "folder",       # folder | date | origin
     "dest_margin_percent": 5,       # space kept free on the destination: this much of its size...
     "dest_margin_gb": 10,           # ...plus this many GB
+    "scrub_days": 30,               # check the archive disks this often, when they're connected (0 = never by itself)
     "ntfy_url": "",                 # e.g. https://ntfy.sh/your-random-topic
     "ntfy_token": "",
     "notify": {
@@ -55,6 +56,7 @@ DEFAULTS: dict[str, Any] = {
         "drive_errors": True,
         "backup_failed": True,
         "copying": True,
+        "archive": True,            # checks of the archive, the second copy, repairs
     },
 }
 
@@ -113,13 +115,13 @@ def validate_update(key: str, value: Any) -> Any:
         return value
     if key in ("io_error_pause_threshold", "stall_seconds", "backup_hour", "backup_keep", "preview_cache_gb",
                "check_workers", "dup_folder_min_files", "dup_folder_min_bytes", "dest_margin_percent",
-               "dest_margin_gb"):
+               "dest_margin_gb", "scrub_days"):
         value = int(value)
         limits = {"io_error_pause_threshold": (1, 1000), "stall_seconds": (10, 3600),
                   "backup_hour": (0, 23), "backup_keep": (1, 365), "preview_cache_gb": (1, 2000),
                   "check_workers": (0, 64), "dup_folder_min_files": (1, 100000),
                   "dup_folder_min_bytes": (0, 10 ** 13), "dest_margin_percent": (0, 50),
-                  "dest_margin_gb": (0, 10000)}[key]
+                  "dest_margin_gb": (0, 10000), "scrub_days": (0, 365)}[key]
         if not limits[0] <= value <= limits[1]:
             raise ValueError(f"{key} must be between {limits[0]} and {limits[1]}")
         return value

@@ -44,6 +44,14 @@ COPY_PAUSE_LABELS = {
     "io_errors": "Paused because the drive returned several read errors in a row. Resuming takes what it can't read "
                  "from another drive.",
 }
+ARCHIVE_PAUSE_LABELS = {
+    "drive_disconnected": "The disk was unplugged. Plug it back in and this goes on where it left off.",
+    "destination": "The second copy is made from the destination: plug the destination in too.",
+    "archive_full": "The disk is full. Make room, or remove replaced files on the Archive page, then resume.",
+    "archive_errors": "The disk gave errors, or copies didn't read back right. Check the disk, then resume.",
+    "io_errors": "Paused because the disk returned several read errors in a row. It may be failing.",
+    "dry_run": "Dry run is on, so nothing is written. Start copying on the Plan page switches it off.",
+}
 SCAN_LABELS = {"never": "Not scanned yet", "inventory": "Inventory in progress", "inventoried": "Inventory only",
                "hashing": "Deep scan in progress", "scanned": "Deep-scanned"}
 
@@ -72,7 +80,13 @@ def job_view(j: dict) -> dict:
     explain = ""
     if j["state"] in ("paused", "waiting_for_drive"):
         reason = j.get("pause_reason") or ""
-        explain = (COPY_PAUSE_LABELS.get(reason) if j["kind"] in ("copy", "finish") else None) or PAUSE_LABELS.get(reason, "")
+        if j["kind"] in ("copy", "finish"):
+            explain = COPY_PAUSE_LABELS.get(reason)
+        elif j["kind"] in ("verify", "mirror", "repair", "purge"):
+            explain = ARCHIVE_PAUSE_LABELS.get(reason)
+        else:
+            explain = None
+        explain = explain or PAUSE_LABELS.get(reason, "")
         if j["state"] == "waiting_for_drive" and not explain:
             explain = "Plug the drive in to start."
     return {
@@ -111,7 +125,7 @@ RISK = {"at_risk": 0, "caution": 1, "unknown": 2, "good": 3}
 
 def drive_card(v: dict, health: dict | None, conn_row: dict | None, attached: dict | None, job: dict | None,
                disk: dict | None) -> dict:
-    connected = bool(attached and attached["match_state"] in ("matched", "destination"))
+    connected = bool(attached and attached["match_state"] in ("matched", "destination", "mirror"))
     link = None
     if conn_row:
         link_d = {"bus": conn_row["bus"], "mbps": conn_row["link_mbps"], "driver": conn_row["usb_driver"]}
@@ -541,7 +555,7 @@ def status(conn, cfg) -> dict:
         "next_step": next_step(cards, devs, active, conn),
         "alerts": _alerts(conn, cards, devs, worker),
         "active_jobs": active,
-        "devices": [d for d in devs if d["state"] not in ("matched", "destination", "ignored")],
+        "devices": [d for d in devs if d["state"] not in ("matched", "destination", "mirror", "ignored")],
         "activity": events,
     }
 

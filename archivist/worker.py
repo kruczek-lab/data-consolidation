@@ -29,6 +29,11 @@ from archivist.jobs.context import JobContext, JobStopped
 from archivist.jobs.queue import queue_job
 from archivist.notify import Notifier
 from archivist.analysis.run import analyzed_rev, catalog_rev, run_analyze, run_resolve
+from archivist.archive import disks as archive_disks, mirror as archive_mirror, status as archive_status
+from archivist.archive.mirror import run_mirror
+from archivist.archive.purge import run_purge
+from archivist.archive.repair import run_repair
+from archivist.archive.verify import run_verify
 from archivist.copy import cover as copy_cover
 from archivist.copy.engine import destination as copy_destination, run_copy
 from archivist.copy.finish import run_finish
@@ -50,10 +55,16 @@ CATALOG_JOBS = ("analyze", "resolve", "plan")
 CRASH_LIMIT = 4               # restarts mid-job within the window before the job is paused instead
 CRASH_WINDOW_S = 2 * 3600
 JOB_NOUNS = {"inventory": "scan", "hash": "scan", "analyze": "search for duplicates", "resolve": "deciding what to keep",
-             "plan": "copy plan", "copy": "copying", "finish": "finishing the archive", "backup": "catalog backup"}
+             "plan": "copy plan", "copy": "copying", "finish": "finishing the archive", "backup": "catalog backup",
+             "verify": "check of the archive", "mirror": "second copy", "repair": "repair", "purge": "removal"}
 COPY_JOBS = ("copy", "finish")
+# Jobs that read or write the archive disks run one at a time, copying included.
+ARCHIVE_JOBS = ("verify", "mirror", "repair", "purge")
+DISK_JOBS = COPY_JOBS + ARCHIVE_JOBS
 JOB_FUNCS = {"inventory": run_inventory, "hash": run_hash, "backup": run_backup, "analyze": run_analyze,
-             "resolve": run_resolve, "plan": run_plan, "copy": run_copy, "finish": run_finish}
+             "resolve": run_resolve, "plan": run_plan, "copy": run_copy, "finish": run_finish,
+             "verify": run_verify, "mirror": run_mirror, "repair": run_repair, "purge": run_purge}
+ARCHIVE_CHECK_EVERY_S = 60     # how often the worker looks whether a check or the second copy is due
 
 
 class Worker:
@@ -81,6 +92,7 @@ class Worker:
         self.stopping = threading.Event()
         self._observer = None
         self._stall_noted: set[int] = set()
+        self._archive_looked = 0.0
         self.beat = Heartbeat(cfg)
 
     # ── lifecycle ───────────────────────────────────────────────────────────────
@@ -170,6 +182,14 @@ class Worker:
         auto = settings.get(self.conn, "auto_resume")
         for job in db.fetch_all(self.conn, "SELECT * FROM job WHERE state IN ('queued', 'waiting_for_drive') ORDER BY id"):
             if job["id"] in self.threads:
+                continue
+            if job["kind"] in DISK_JOBS and any(self._job_kind(j) in DISK_JOBS for j in running):
+                continue            # one job at a time on the archive disks
+            if job["kind"] == "mirror" and not archive_disks.connected(archive_disks.disk(self.conn, "destination")):
+                # The second copy is made from the destination: wait for both.
+                if job["state"] == "queued" or job.get("pause_reason") != "destination":
+                    self.conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason='destination' WHERE id=?",
+                                      (job["id"],))
                 continue
             if job["kind"] in COPY_JOBS:
                 # Copying writes to one destination: one copy job at a time, and only with the destination connected.
@@ -281,6 +301,8 @@ class Worker:
         ctx.report(force=True, stop_message=stop.message or None)
         if job["kind"] in COPY_JOBS and self._copy_stopped(conn, job, stop, label):
             return
+        if job["kind"] in ARCHIVE_JOBS and self._archive_stopped(conn, job, stop, label):
+            return
         if stop.reason == "pause":
             reason = "shutdown" if self.stopping.is_set() else "user"
             conn.execute("UPDATE job SET state='paused', pause_reason=?, requested=NULL WHERE id=?", (reason, jid))
@@ -348,6 +370,63 @@ class Worker:
             return True
         return False
 
+    def _archive_stopped(self, conn, job: dict, stop: JobStopped, label: str) -> bool:
+        """Stops of the jobs on the archive disks. False for the ones handled like any job's."""
+        jid = job["id"]
+        noun = JOB_NOUNS[job["kind"]]
+        if stop.reason in ("archive_disconnected", "drive_disconnected", "destination_disconnected"):
+            why = "destination" if stop.reason == "destination_disconnected" else "drive_disconnected"
+            conn.execute("UPDATE job SET state='waiting_for_drive', pause_reason=?, requested=NULL WHERE id=?", (why, jid))
+            text = f"The {noun} of “{label}” is waiting: {stop.message} It goes on when the disk is back."
+            log_event(conn, "warn", "job_waiting", text, job_id=jid, volume_id=job["volume_id"], dedup_key=f"waiting:{jid}")
+            return True
+        if stop.reason in ("archive_full", "archive_errors", "io_errors", "dry_run"):
+            advice = {"archive_full": "Make room on it (removing replaced files on the Archive page may help), or use "
+                                      "a larger disk, then press Resume.",
+                      "archive_errors": "Check the disk (chkdsk in Windows) before resuming.",
+                      "io_errors": "The disk may be failing: check it before resuming.",
+                      "dry_run": "Nothing is written while dry run is on."}[stop.reason]
+            text = f"Paused the {noun} of “{label}”: {stop.message} {advice}"
+            conn.execute("UPDATE job SET state='paused', pause_reason=?, error=?, requested=NULL WHERE id=?",
+                         (stop.reason, text, jid))
+            if stop.reason != "dry_run":
+                log_event(conn, "error", f"{job['kind']}_{stop.reason}", text, job_id=jid, volume_id=job["volume_id"])
+                self.notify("archive", f"{label}: {noun} paused", text)
+            return True
+        return False
+
+    def schedule_archive(self) -> None:
+        """The monthly check of each archive disk that's connected, and keeping the second copy
+        up to date when it's plugged in. Looked at once a minute."""
+        now = time.monotonic()
+        if now - self._archive_looked < ARCHIVE_CHECK_EVERY_S:
+            return
+        self._archive_looked = now
+        busy = self.conn.execute(f"SELECT 1 FROM job WHERE kind IN ({','.join('?' * len(DISK_JOBS))}) AND state IN "
+                                 "('queued','running','waiting_for_drive') LIMIT 1", DISK_JOBS).fetchone()
+        if busy:
+            return                  # copying or another archive job first
+        held = {r[0]: r[1] for r in self.conn.execute(
+            "SELECT volume_id, state FROM job WHERE kind IN ('verify','mirror') AND state IN ('paused','failed')")}
+        dest = archive_disks.disk(self.conn, "destination")
+        mir = archive_disks.disk(self.conn, "mirror")
+        if mir and archive_disks.connected(mir) and archive_disks.connected(dest) \
+                and not settings.get(self.conn, "dry_run") and mir["volume_id"] not in held:
+            synced = self.conn.execute("SELECT value FROM meta WHERE key='mirror_synced'").fetchone()
+            if (synced[0] if synced else None) != archive_mirror.fingerprint(self.conn, dest["volume_id"]):
+                queue_job(self.conn, "mirror", mir["volume_id"])
+                return
+        days = int(settings.get(self.conn, "scrub_days"))
+        if not days:
+            return
+        for d in (dest, mir):
+            if not d or not archive_disks.connected(d) or d["volume_id"] in held:
+                continue
+            base = parse_iso(archive_status.due_base(self.conn, d["volume_id"]))
+            if base and (datetime.now(timezone.utc) - base).total_seconds() > days * 86400:
+                queue_job(self.conn, "verify", d["volume_id"], params={"scheduled": True})
+                return
+
     # ── schedules ───────────────────────────────────────────────────────────────
     def schedule(self) -> None:
         row = self.conn.execute("SELECT value FROM meta WHERE key='last_backup_at'").fetchone()
@@ -365,6 +444,7 @@ class Worker:
             due = True
         if due:
             queue_job(self.conn, "backup")
+        self.schedule_archive()
         # Look for duplicates whenever the catalog has changed (after a scan, or after an update).
         if settings.get(self.conn, "auto_analyze") and analyzed_rev(self.conn) != catalog_rev(self.conn):
             busy = self.conn.execute("SELECT 1 FROM job WHERE kind='analyze' AND state IN "

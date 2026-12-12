@@ -33,6 +33,7 @@ from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
 from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
 from archivist.web import auth, duplicates, health, music, plan as plan_views, review, views
 from archivist.copy import control as copy_control
+from archivist.archive import control as archive_control, status as archive_status
 
 STATIC = Path(__file__).parent / "static"
 LABEL_RE = re.compile(r"^[^\x00-\x1f<>]{1,80}$")
@@ -237,16 +238,28 @@ def create_app(cfg: Config) -> FastAPI:
     def make_destination(kname: str, body: dict = Body(...)):
         c = conn()
         row = db.fetch_one(c, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+        role = str(body.get("role") or "destination")
+        if role not in ("destination", "mirror"):
+            error(400, "A new archive disk is the destination or the mirror (the second copy).")
+        what = "the destination" if role == "destination" else "the second copy"
         if not row or row["match_state"] not in ("new", "ambiguous"):
-            error(409, "Only a newly connected drive can become the destination.")
+            error(409, f"Only a newly connected drive can become {what}.")
+        have = {r[0] for r in c.execute("SELECT role FROM volume WHERE role IN ('destination', 'mirror')")}
+        if role in have:
+            error(409, f"There's already {what}. Archivist uses one of each.")
+        if role == "mirror" and "destination" not in have:
+            error(409, "Register the destination first: the second copy is a copy of it.")
         label = str(body.get("label") or "").strip()
         if not LABEL_RE.match(label):
-            error(400, "Give the destination a name of 1 to 80 characters.")
+            error(400, f"Give {what} a name of 1 to 80 characters.")
+        if db.fetch_one(c, "SELECT id FROM volume WHERE label=?", (label,)):
+            error(409, "Another drive already has that name.")
         if str(body.get("confirm") or "").strip() != label:
-            error(400, "Type the destination's name exactly to confirm. Everything else on that disk stays, "
+            error(400, f"Type the name of {what} exactly to confirm. Everything else on that disk stays, "
                        "but Archivist will write to it.")
         info = json.loads(row["info"])
         info["requested_label"] = label
+        info["requested_role"] = role
         c.execute("UPDATE attached_device SET match_state='dest_requested', info=?, updated_at=? WHERE kname=?",
                   (json.dumps(info), now_iso(), kname))
         return {"ok": True}
@@ -463,6 +476,47 @@ def create_app(cfg: Config) -> FastAPI:
         if not st.get("plan_id"):
             return {"total": 0, "items": [], "offset": 0}
         return copy_control.problems(conn(), st["plan_id"], max(0, offset))
+
+    # ── the archive once copied: checks, the second copy, repairs, replaced files ──
+    def _archive_call(fn, *args, **kw):
+        try:
+            return fn(*args, **kw)
+        except KeyError:
+            error(404, "That isn't an archive disk.")
+        except archive_control.ArchiveError as e:
+            error(409, str(e))
+
+    @app.get("/api/archive")
+    def archive_overview():
+        return archive_status.overview(conn())
+
+    @app.get("/api/archive/{vid}/problems")
+    def archive_problems(vid: int, offset: int = 0):
+        return _archive_call(archive_status.problems, conn(), vid, max(0, offset))
+
+    @app.get("/api/archive/{vid}/superseded")
+    def archive_superseded(vid: int, offset: int = 0):
+        return archive_status.superseded(conn(), vid, max(0, offset))
+
+    @app.get("/api/archive/{vid}/unexpected")
+    def archive_unexpected(vid: int):
+        return archive_status.unexpected(conn(), vid)
+
+    @app.post("/api/archive/{vid}/check")
+    def archive_check(vid: int):
+        return {"job_id": _archive_call(archive_control.check, conn(), vid)}
+
+    @app.post("/api/archive/{vid}/repair")
+    def archive_repair(vid: int):
+        return {"job_id": _archive_call(archive_control.repair, conn(), vid)}
+
+    @app.post("/api/archive/mirror")
+    def archive_mirror():
+        return {"job_id": _archive_call(archive_control.update_mirror, conn())}
+
+    @app.post("/api/archive/{vid}/purge")
+    def archive_purge(vid: int, body: dict = Body(...)):
+        return {"job_id": _archive_call(archive_control.purge, conn(), vid, str(body.get("confirm") or ""))}
 
     # ── review (Phase 4: decisions) ─────────────────────────────────────────────
     def _choice_error(e: Exception):

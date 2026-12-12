@@ -29,6 +29,8 @@ class FakeHardware:
         if not self.state_file.exists():
             self._save({k: bool(d.get("attached")) for k, d in self.devices.items()})
         self.dest_dir = self.root / "destination"
+        self.mirror_dir = self.root / "mirror"
+        self.roles_file = self.root / "archive_roles.json"
 
     # state -----------------------------------------------------------------
     def _load(self) -> dict:
@@ -69,17 +71,35 @@ class FakeHardware:
         return kname
 
     def is_destination(self, kname: str) -> bool:
+        """A blank disk: the destination or the mirror once registered."""
         return self.devices.get(kname, {}).get("drive", "").startswith("blank-")
+
+    def roles(self) -> dict[str, str]:
+        try:
+            return json.loads(self.roles_file.read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def set_role(self, kname: str, role: str) -> None:
+        roles = self.roles()
+        roles[kname] = role
+        self.roles_file.write_text(json.dumps(roles))
+
+    def archive_dir(self, kname: str) -> Path | None:
+        """Where a registered blank disk is "mounted": the destination's folder, or the mirror's."""
+        role = self.roles().get(kname)
+        return {"destination": self.dest_dir, "mirror": self.mirror_dir}.get(role)
 
     def _hidden_dir(self, kname: str) -> Path:
         return self.root / "drives" / f".unplugged-{self.devices[kname]['drive']}"
 
     def plug(self, kname: str) -> None:
         with _lock:
-            if self.is_destination(kname):
-                hidden = self.root / ".unplugged-destination"
-                if hidden.exists() and not self.dest_dir.exists():
-                    os.rename(hidden, self.dest_dir)
+            where = self.archive_dir(kname)
+            if where is not None:
+                hidden = self.root / f".unplugged-{where.name}"
+                if hidden.exists() and not where.exists():
+                    os.rename(hidden, where)
             hidden = self._hidden_dir(kname)
             if hidden.exists() and not self.drive_dir(kname).exists():
                 os.rename(hidden, self.drive_dir(kname))
@@ -90,8 +110,9 @@ class FakeHardware:
     def unplug(self, kname: str) -> None:
         """Yank the cable: the drive's files disappear immediately."""
         with _lock:
-            if self.is_destination(kname) and self.dest_dir.exists():
-                os.rename(self.dest_dir, self.root / ".unplugged-destination")
+            where = self.archive_dir(kname)
+            if where is not None and where.exists():
+                os.rename(where, self.root / f".unplugged-{where.name}")
             d = self.drive_dir(kname)
             if d.exists():
                 os.rename(d, self._hidden_dir(kname))
@@ -166,15 +187,17 @@ class FakeHelper:
             return {"exit_code": 2, "data": {}}
         return {"exit_code": 0, "data": data}
 
-    def register_destination(self, dev, label="") -> dict:
+    def register_destination(self, dev, label="", role="destination") -> dict:
         """Like the real helper: the disk goes on the writable-disks list, so it's known
-        as the destination when it's plugged in again."""
-        self.calls.append(("register_destination", dev))
-        d = self.hw.devices[self._kname(dev)]
+        as the destination (or the mirror) when it's plugged in again."""
+        self.calls.append(("register_destination", dev, role))
+        k = self._kname(dev)
+        d = self.hw.devices[k]
+        self.hw.set_role(k, role)
         if self.allowlist is not None:
             self.allowlist.parent.mkdir(parents=True, exist_ok=True)
             with open(self.allowlist, "a") as fh:
-                fh.write(f"ptuuid={d['ptuuid']} size={(d['size'] + 2 * 1048576) // 512} # destination {label}\n")
+                fh.write(f"ptuuid={d['ptuuid']} size={(d['size'] + 2 * 1048576) // 512} # {role} {label}\n")
         return {"registered": True, "ptuuid": d["ptuuid"]}
 
     def flush_destination(self, dev) -> None:
@@ -182,6 +205,7 @@ class FakeHelper:
         if getattr(self.hw, "dest_flush_error", None):
             raise HelperError(self.hw.dest_flush_error)
 
-    def mount_destination(self, dev, fstype) -> str:
-        self.hw.dest_dir.mkdir(exist_ok=True)
-        return str(self.hw.dest_dir)
+    def mount_destination(self, dev, fstype, role="destination") -> str:
+        where = self.hw.mirror_dir if role == "mirror" else self.hw.dest_dir
+        where.mkdir(exist_ok=True)
+        return str(where)

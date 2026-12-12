@@ -209,7 +209,8 @@ class HelperService:
 
     # ── commands ────────────────────────────────────────────────────────────────
     def cmd_status(self) -> dict:
-        return {"uid": os.getuid(), "source_root": str(self.cfg.source_root), "dest_root": str(self.cfg.dest_root)}
+        return {"uid": os.getuid(), "source_root": str(self.cfg.source_root), "dest_root": str(self.cfg.dest_root),
+                "mirror_root": str(self.cfg.mirror_root)}
 
     def cmd_setro(self, dev: str) -> dict:
         dev = self.check_dev(dev)
@@ -265,8 +266,8 @@ class HelperService:
     def cmd_unmount(self, path: str, lazy: bool = False) -> dict:
         real = os.path.realpath(path)
         src = os.path.realpath(self.cfg.source_root)
-        dst = os.path.realpath(self.cfg.dest_root)
-        if not (real.startswith(src + os.sep) or real == dst):
+        archive = {os.path.realpath(self.cfg.dest_root), os.path.realpath(self.cfg.mirror_root)}
+        if not (real.startswith(src + os.sep) or real in archive):
             raise HelperError(f"{path} is not an Archivist mount")
         if not any(m.target == real for m in self.mounts()):
             return {"unmounted": False, "reason": "not mounted"}
@@ -289,7 +290,17 @@ class HelperService:
             data = {}
         return {"exit_code": res.returncode, "data": data}
 
-    def cmd_register_destination(self, dev: str, label: str = "") -> dict:
+    def _archive_root(self, role: str) -> str:
+        if role == "destination":
+            return str(self.cfg.dest_root)
+        if role == "mirror":
+            return str(self.cfg.mirror_root)
+        raise HelperError(f"unknown archive disk role {role!r}")
+
+    def cmd_register_destination(self, dev: str, label: str = "", role: str = "destination") -> dict:
+        """Put the disk on the writable-disks list: the destination, or the mirror (a second
+        copy of the archive)."""
+        self._archive_root(role)
         dev = self.check_dev(dev)
         self._require_block(dev)
         disk = self.disk_of(self.kname(dev))
@@ -301,7 +312,7 @@ class HelperService:
                               "(the setup guide shows how).")
         if not self.allowlisted(disk):
             clean = re.sub(r"[^\w .-]", "", label)[:60]
-            line = f"ptuuid={ptuuid} size={size} # destination {clean} added {datetime.now():%Y-%m-%d}\n"
+            line = f"ptuuid={ptuuid} size={size} # {role} {clean} added {datetime.now():%Y-%m-%d}\n"
             path = self.cfg.writable_disks_file
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "a") as fh:
@@ -310,19 +321,22 @@ class HelperService:
             self.run(["blockdev", "--setrw", f"/dev/{name}"])
         return {"registered": True, "ptuuid": ptuuid}
 
-    def cmd_mount_destination(self, dev: str, fstype: str) -> dict:
+    def cmd_mount_destination(self, dev: str, fstype: str, role: str = "destination") -> dict:
+        target = self._archive_root(role)
+        other = self._archive_root("mirror" if role == "destination" else "destination")
         dev = self.check_dev(dev)
         self._require_block(dev)
         kname = self.kname(dev)
         disk = self.disk_of(kname)
         if not self.allowlisted(disk):
             raise HelperError("this disk isn't registered as a destination")
-        target = str(self.cfg.dest_root)
         for m in self.mounts():
             if m.target == target:
                 if m.source == f"/dev/{kname}":
                     return {"mount_path": target, "already": True}
                 raise HelperError(f"something else is mounted at {target}")
+            if m.target == other and m.source == f"/dev/{kname}":
+                raise HelperError(f"this disk is already mounted at {other}")
         os.makedirs(target, exist_ok=True)
         res = self.run(mountopts.dest_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid))
         if res.returncode != 0:

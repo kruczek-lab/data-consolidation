@@ -17,6 +17,10 @@ KINDS = {
     "plan": "Making the copy plan",
     "copy": "Copying",
     "finish": "Writing the archive's README, manifest and report",
+    "verify": "Checking the archive",
+    "mirror": "Updating the second copy",
+    "repair": "Repairing the archive",
+    "purge": "Removing replaced files",
 }
 ACTIVE = ("queued", "running", "paused", "waiting_for_drive")
 

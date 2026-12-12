@@ -16,7 +16,10 @@ def _apply_upto(path, last):
     for version, _name, sql in db._migrations():
         if version > last:
             break
+        if db.rebuilds_tables(sql):
+            conn.execute("PRAGMA foreign_keys=OFF")
         conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nINSERT INTO schema_version (version) VALUES ({version});\nCOMMIT;")
+        conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
@@ -101,3 +104,26 @@ INSERT INTO t (a) VALUES ('semi;colon');
     assert conn.execute("SELECT a, b FROM t").fetchall() == [("semi;colon", 2)]
     with pytest.raises(ValueError):
         list(db._statements("CREATE TABLE u (a TEXT DEFAULT 'unclosed;"))
+
+
+def test_rebuilding_the_drive_table_keeps_every_drive_and_what_points_at_it(tmp_path):
+    """0010 rebuilds the volume table to allow a mirror disk: same rows, same ids, the files
+    still on their drives, and foreign keys back on afterwards."""
+    conn = _apply_upto(tmp_path / "c.db", 9)
+    conn.execute("INSERT INTO volume (id, label, role, created_at) VALUES (3, 'Old laptop', 'source', 'x'), "
+                 "(7, 'Archive', 'destination', 'y')")
+    conn.execute("INSERT INTO dir (id, volume_id, parent_id, name_raw, name, path, path_raw, depth) "
+                 "VALUES (1, 3, NULL, x'', '', '', x'', 0)")
+    before = conn.execute("SELECT * FROM volume ORDER BY id").fetchall()
+    assert db.migrate(conn) == db._migrations()[-1][0]
+    assert conn.execute("SELECT * FROM volume ORDER BY id").fetchall() == before
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.execute("INSERT INTO volume (label, role, created_at) VALUES ('Second copy', 'mirror', 'z')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO volume (label, role, created_at) VALUES ('Nope', 'other', 'z')")
+    with pytest.raises(sqlite3.IntegrityError):        # still enforced: no dir on a drive that isn't there
+        conn.execute("INSERT INTO dir (volume_id, parent_id, name_raw, name, path, path_raw, depth) "
+                     "VALUES (99, NULL, x'', '', '', x'', 0)")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("DELETE FROM volume WHERE id=3")

@@ -15,8 +15,8 @@ class Helper(Protocol):
     def setro(self, dev: str) -> None: ...
     def read_signature(self, dev: str) -> dict: ...
     def smart(self, dev: str, dtype: str | None = None) -> dict: ...
-    def register_destination(self, dev: str, label: str = "") -> dict: ...
-    def mount_destination(self, dev: str, fstype: str) -> str: ...
+    def register_destination(self, dev: str, label: str = "", role: str = "destination") -> dict: ...
+    def mount_destination(self, dev: str, fstype: str, role: str = "destination") -> str: ...
     def flush_destination(self, dev: str) -> None: ...
 
 
@@ -64,11 +64,14 @@ class HelperClient:
     def smart(self, dev, dtype=None) -> dict:
         return self.call("smart", dev=dev, dtype=dtype)
 
-    def register_destination(self, dev, label="") -> dict:
-        return self.call("register_destination", dev=dev, label=label)
+    # The role is sent only for the mirror, so a helper from before mirrors still mounts the destination.
+    def register_destination(self, dev, label="", role="destination") -> dict:
+        extra = {"role": role} if role != "destination" else {}
+        return self.call("register_destination", dev=dev, label=label, **extra)
 
-    def mount_destination(self, dev, fstype) -> str:
-        return self.call("mount_destination", dev=dev, fstype=fstype)["mount_path"]
+    def mount_destination(self, dev, fstype, role="destination") -> str:
+        extra = {"role": role} if role != "destination" else {}
+        return self.call("mount_destination", dev=dev, fstype=fstype, **extra)["mount_path"]
 
     def flush_destination(self, dev) -> None:
         self.call("flush_destination", dev=dev)

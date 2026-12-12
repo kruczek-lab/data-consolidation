@@ -71,7 +71,8 @@ class Doctor:
             return Check("allowlist", "info", "Writable-disk list", "Simulated drives: not used in dev mode.")
         if lines:
             return Check("allowlist", "ok", "Writable-disk list in place",
-                         f"{len(lines)} disk(s) may be writable: the system disk and any destination you registered.")
+                         f"{len(lines)} disk(s) may be writable: the system disk, and the destination and second copy "
+                         "if you registered them.")
         return Check("allowlist", "fail", "No writable-disk list",
                      "Without it, the read-only rule can't tell the system disk apart and leaves every in-use disk alone.",
                      "Run the setup script again: it records the system disk.")
@@ -80,7 +81,7 @@ class Doctor:
         if not self.conn:
             return []
         return db.fetch_all(self.conn, "SELECT kname, disk_kname, mount_path, match_state FROM attached_device "
-                                       "WHERE match_state NOT IN ('destination', 'ignored')")
+                                       "WHERE match_state NOT IN ('destination', 'mirror', 'ignored')")
 
     def source_devices_ro(self) -> Check:
         rows = self._attached_sources()
@@ -274,6 +275,12 @@ class Doctor:
         att = db.fetch_one(self.conn, "SELECT mount_path FROM attached_device WHERE match_state='destination'")
         if not att:
             return Check("destination", "info", f"Destination “{reg['label']}”", "Not connected right now.")
+        mirror = db.fetch_one(self.conn, "SELECT a.mount_path, v.label FROM attached_device a JOIN volume v "
+                                         "ON v.id=a.volume_id WHERE a.match_state='mirror'")
+        if mirror:
+            return Check("destination", "ok", f"Destination “{reg['label']}” connected",
+                         f"{(reg['fs_type'] or '').upper()}, mounted writable at {att['mount_path']}. The second copy "
+                         f"“{mirror['label']}” is mounted writable at {mirror['mount_path']}. No other disk is writable.")
         return Check("destination", "ok", f"Destination “{reg['label']}” connected",
                      f"{(reg['fs_type'] or '').upper()}, mounted writable at {att['mount_path']}. It's the only writable disk.")
 

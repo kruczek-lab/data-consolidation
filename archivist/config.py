@@ -35,6 +35,7 @@ class Config:
     etc_dir: Path = Path("/etc/archivist")
     source_root: Path = Path("/srv/archivist/src")
     dest_root: Path = Path("/srv/archivist/dest")
+    mirror_root: Path = Path("/srv/archivist/mirror")   # the second copy of the archive, when you have one
     helper_socket: Path = Path("/run/archivist/helper.sock")
     web_host: str = "0.0.0.0"
     web_port: int = 8470
@@ -71,7 +72,7 @@ class Config:
             ensure_dir(d, forbidden=[self.source_root])
 
 
-_PATH_KEYS = {"data_dir", "etc_dir", "source_root", "dest_root", "helper_socket", "tls_cert", "tls_key", "fake_devices"}
+_PATH_KEYS = {"data_dir", "etc_dir", "source_root", "dest_root", "mirror_root", "helper_socket", "tls_cert", "tls_key", "fake_devices"}
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:
