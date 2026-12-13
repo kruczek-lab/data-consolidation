@@ -76,6 +76,14 @@
   {#if changed}<button class="btn quiet" onclick={reset}>Back to the defaults</button>{/if}
 </div>
 <label class="check">
+  <input type="checkbox" checked={s.music_write_tags} onchange={(e) => onsave({ music_write_tags: e.currentTarget.checked })} />
+  <span>Write missing tags into the archived songs<br /><span class="tiny muted">A song filed by tags it lacked (from the
+    version left out for it, or an old iTunes library) gets them written into its copy on the archive, so every player
+    shows them. The original is never touched, and each copy's sound is checked to be bit-for-bit the original's; if it
+    isn't, the original is copied unchanged. The copy is then no longer byte-for-byte the original: the manifest lists
+    those songs. MP3, FLAC, M4A, Ogg and Opus only; songs already copied stay as they are.</span></span>
+</label>
+<label class="check">
   <input type="checkbox" checked={s.music_keep_player_files} onchange={(e) => onsave({ music_keep_player_files: e.currentTarget.checked })} />
   <span>Keep old player files<br /><span class="tiny muted">iTunes, Windows Media Player and Winamp databases and artwork
     caches. Your playlists, ratings and play counts are read from them either way; the files themselves only mean

@@ -378,6 +378,9 @@
         For example <code>{LAYOUTS.find((l) => l[0] === o.photo_layout)?.[2]}</code>.
         {#if s.photo_estimated || s.photo_undated}{s.photo_estimated ? `${plural(s.photo_estimated, 'folder')} got a year from file dates. ` : ''}{s.photo_undated ? `${plural(s.photo_undated, 'folder')} had no date and go to Photos/_Undated.` : ''}{/if}
       </p>
+      {#if s.tagged_songs}
+        <p class="tiny">{plural(s.tagged_songs, 'song gets', 'songs get')} the tags {s.tagged_songs === 1 ? 'it' : 'they'} lacked written into the archived copy (<a href="/settings">Settings → Music</a>). The originals aren't touched.</p>
+      {/if}
     </section>
     {/if}
 

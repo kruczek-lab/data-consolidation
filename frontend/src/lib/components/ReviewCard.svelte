@@ -47,7 +47,7 @@
       const r = await api.post('/api/music/tag-source', { content_id: cidOf(m), donor });
       if (r.group) tagNow = Object.fromEntries(r.group.members.map((x) => [x.ref, x.tags]));
       toast(donor === null ? 'Worked out automatically again.' : donor === 0 ? 'Only its own tags will be used.'
-        : 'Its missing tags will come from that version.', 'neutral', 4000);
+        : "That version's tags will be used, and its own for the rest.", 'neutral', 4000);
     } catch (e) {
       toast(e.message, 'bad');
     } finally {
@@ -193,13 +193,13 @@
               <span class="tiny wrap">In the archive: {t.archive_path}</span>
               {#if t.from_version}<span class="tiny wrap">{t.from_version[0].toUpperCase() + t.from_version.slice(1)}</span>{/if}
               <label class="tiny row" style="gap:6px">
-                <span>Missing name and tags from</span>
+                <span>Name and tags from</span>
                 <select value={t.pick === null || t.pick === undefined ? 'auto' : String(t.pick)} disabled={busy || tagBusy}
                   onchange={(e) => setTagSource(m, e.currentTarget.value)}>
-                  <option value="auto">the best matching version (automatic)</option>
-                  <option value="0">nowhere: its own tags only</option>
+                  <option value="auto">automatic: what it lacks, from the best match</option>
+                  <option value="0">its own tags only</option>
                   {#each group.members.filter((o) => o.ref !== m.ref && o.ref.startsWith('content:')) as o (o.ref)}
-                    <option value={String(cidOf(o))}>version {o.number}: {o.audio?.quality || bytes(o.size)}</option>
+                    <option value={String(cidOf(o))}>version {o.number} ({o.audio?.quality || bytes(o.size)}): its tags first</option>
                   {/each}
                 </select>
               </label>

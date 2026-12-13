@@ -28,6 +28,7 @@ don't fit move on to the next archive disk (pack.repack), and this job stops cop
 from __future__ import annotations
 
 import errno
+import json
 import os
 import time
 from dataclasses import dataclass, field
@@ -39,7 +40,9 @@ from archivist import db, settings
 from archivist.catalog import log_event
 from archivist.copy import cover
 from archivist.helper.service import HelperError
+from archivist.integrity import av
 from archivist.jobs.context import RECHECK_DELAY, JobContext, JobStopped
+from archivist.music import retag
 from archivist.plan import preflight
 from archivist.plan.build import labels as drive_labels
 from archivist.plan.names import safe_name, with_number
@@ -94,6 +97,13 @@ class Work:
     quarantined: str | None = None
     tmp: Path | None = None     # the partial file, until it's checked and named
     errors: list = field(default_factory=list)
+    tags: str | None = None     # songs: the tags to write into the copy (JSON), or None to copy it as it is
+    ext: str = ""
+    lossless: bool = False
+    sound: str | None = None    # the original's sound checksum, measured when it was scanned
+    tagged: bool = False        # this copy has the tags written in (and differs from the original)
+    out_size: int | None = None  # its size then
+    ledger: bytes | None = None  # copied earlier: the BLAKE3 the archive's list has for it
 
 
 # ── the destination ────────────────────────────────────────────────────────────
@@ -200,7 +210,7 @@ def work_list(conn, plan_id: int, vid: int, no: int) -> list[Work]:
     unreadable = cover.UNREADABLE
     not_tried = "(p.tried IS NULL OR instr(p.tried, ',' || ? || ',') = 0)"
     cols = ("p.id AS item, p.content_id, p.size, p.mtime_ns, coalesce(p.copied_path, p.dest_path) AS target, "
-            "p.section, p.attempts, f.id AS fid, f.name_raw, f.name, f.inode, f.read_error, f.partial_hash, "
+            "p.section, p.attempts, p.tags, f.id AS fid, f.name_raw, f.name, f.inode, f.read_error, f.partial_hash, "
             "d.path_raw, d.path")
     rows = db.fetch_all(conn,
         f"SELECT {cols}, c.blake3 FROM plan_item p JOIN file f ON f.content_id=p.content_id JOIN dir d ON d.id=f.dir_id "
@@ -216,11 +226,28 @@ def work_list(conn, plan_id: int, vid: int, no: int) -> list[Work]:
         if cur is None or (bool(cur["read_error"]), cur["fid"]) > (bool(r["read_error"]), r["fid"]):
             best[r["item"]] = r
     out = []
+    sound = _sound_facts(conn, {r["content_id"] for r in best.values() if r["tags"] and r["content_id"]})
     for r in sorted(best.values(), key=lambda r: (r["inode"] or 0, r["fid"])):
         shown = f"{r['path']}/{r['name']}" if r["path"] else r["name"]
+        lossless, checksum = sound.get(r["content_id"], (False, None))
         out.append(Work(item=r["item"], content_id=r["content_id"], size=r["size"], mtime_ns=r["mtime_ns"],
                         target=r["target"], section=r["section"], fid=r["fid"], path_raw=r["path_raw"] or b"",
-                        name_raw=r["name_raw"], shown=shown, expect=r["blake3"], partial=r["partial_hash"]))
+                        name_raw=r["name_raw"], shown=shown, expect=r["blake3"], partial=r["partial_hash"],
+                        tags=r["tags"] if checksum else None, ext=r["name"].rpartition(".")[2].lower(),
+                        lossless=lossless, sound=checksum))
+    return out
+
+
+def _sound_facts(conn, cids: set) -> dict[int, tuple[bool, str | None]]:
+    """For songs to tag: whether each is lossless, and its sound checksum from the scan."""
+    out = {}
+    ids = sorted(cids)
+    for i in range(0, len(ids), 900):
+        chunk = ids[i:i + 900]
+        for cid, lossless, packets, pcm in conn.execute(
+                f"SELECT am.content_id, am.lossless, aa.audio_md5, aa.pcm_md5 FROM audio_meta am JOIN audio_analysis aa "
+                f"ON aa.content_id=am.content_id WHERE am.content_id IN ({','.join('?' * len(chunk))})", chunk):
+            out[cid] = (bool(lossless), pcm if lossless else packets)
     return out
 
 
@@ -258,7 +285,8 @@ class Copier:
         self.since_space_check = SPACE_CHECK_BYTES
         self.verify_failures = 0
         self.pending: list[Work] = []     # written this batch, not yet checked
-        self.stats = {"files": 0, "bytes": 0, "failed": 0, "quarantined": 0, "adopted": 0, "renamed": 0, "moved_on": 0}
+        self.stats = {"files": 0, "bytes": 0, "failed": 0, "quarantined": 0, "adopted": 0, "renamed": 0, "moved_on": 0,
+                      "tagged": 0, "untagged": 0}
         self.read_seconds = 0.0
         self.read_bytes = 0
         self._labels: dict[int, str] | None = None
@@ -336,11 +364,12 @@ class Copier:
             if taken != w.target.rpartition("/")[2]:
                 self._move_to(w, self._free_name(w.target))         # same name in other capitals: Windows would clash
             else:
-                row = self.conn.execute("SELECT blake3, state FROM archive_file WHERE volume_id=? AND dest_path=?",
-                                        (self.dest["volume_id"], w.target)).fetchone()
-                if row and row[1] == "ok" and w.expect is not None and row[0] == w.expect:
-                    w.adopt = True          # copied earlier, and verified then
-                    w.digest = w.expect
+                row = self.conn.execute("SELECT blake3, state, content_id, tags FROM archive_file WHERE volume_id=? "
+                                        "AND dest_path=?", (self.dest["volume_id"], w.target)).fetchone()
+                if row and row[1] == "ok" and w.expect is not None and (
+                        row[0] == w.expect or (row[3] is not None and row[2] == w.content_id)):
+                    w.adopt = True          # copied earlier (as it is, or with tags written in), and verified then
+                    w.digest = w.ledger = row[0]
                     return
                 if row and row[1] == "ok":
                     self._move_to(w, self._free_name(w.target))     # the archive has something else there
@@ -358,6 +387,10 @@ class Copier:
             head = bytearray()
             tail = bytearray()
             total = 0
+            # A song getting tags is read whole first: they're written in memory, once its
+            # bytes are known to be the ones scanned.
+            whole = bytearray() if (w.tags and w.expect is not None and w.sound
+                                    and retag.can_tag(w.ext, w.size)) else None
             t0 = time.monotonic()
             chunks = self.reader.read_chunks(self._source_path(w), CHUNK)
             while True:
@@ -380,10 +413,13 @@ class Copier:
                         tail += rest
                         if len(tail) > PARTIAL_SPAN:
                             del tail[:len(tail) - PARTIAL_SPAN]
-                try:
-                    self.writer.write(fd, chunk)
-                except OSError as e:
-                    raise DestError(e) from None
+                if whole is not None:
+                    whole += chunk
+                else:
+                    try:
+                        self.writer.write(fd, chunk)
+                    except OSError as e:
+                        raise DestError(e) from None
                 self.ctx.check_stop()
             self.read_seconds += time.monotonic() - t0
             self.read_bytes += total
@@ -398,6 +434,8 @@ class Copier:
                     raise Changed()
                 target = self._quarantine_path(w)
                 w.quarantined = target
+            if whole is not None:
+                self._write_whole(fd, w, bytes(whole), tag=not changed)
             try:
                 self.writer.seal(fd, w.mtime_ns)
             except OSError as e:
@@ -409,6 +447,42 @@ class Copier:
         except BaseException:
             self.writer.abort(fd, tmp)
             raise
+
+    def _write_whole(self, fd: int, w: Work, data: bytes, tag: bool) -> None:
+        """Write a song read whole: with its tags written in when that works, else as it is."""
+        if tag:
+            try:
+                data = retag.apply(data, w.ext, json.loads(w.tags))
+                w.tagged = True
+                w.digest = blake3(data).digest()
+                w.out_size = len(data)
+            except (retag.RetagError, ValueError) as e:
+                self._untagged(w, f"the tags couldn't be written into it ({e})")
+        view = memoryview(data)
+        for i in range(0, len(data), CHUNK):
+            try:
+                self.writer.write(fd, view[i:i + CHUNK])
+            except OSError as e:
+                raise DestError(e) from None
+            self.ctx.check_stop()
+
+    def _untagged(self, w: Work, why: str) -> None:
+        """This song is copied as it is, without the tags (they still name its place in the archive)."""
+        w.tags = None
+        w.tagged = False
+        w.out_size = None
+        self.stats["untagged"] += 1
+        log_event(self.conn, "warn", "tags_not_written", f"{w.shown}: {why}. It's copied unchanged; its place and name "
+                  "in the archive still come from the tags it lacked.", job_id=self.ctx.job_id, volume_id=self.vid,
+                  dedup_key=f"untagged:{self.ctx.job_id}")
+
+    def _sound_ok(self, w: Work) -> bool:
+        """The tagged copy's sound is bit-for-bit the original's (as measured when it was scanned)."""
+        try:
+            got = av.sound_checksum(str(self.writer.resolve(w.tmp)), w.lossless, timeout=max(300.0, w.size / 1e6))
+        except OSError:
+            return False
+        return got is not None and got == w.sound
 
     def _quarantine_path(self, w: Work) -> str:
         if self._labels is None:
@@ -492,7 +566,8 @@ class Copier:
     def _verify_each(self, batch: list[Work], again: list[Work], good: list[Work]) -> None:
         for w in batch:
             self.ctx.check_stop()
-            if w.adopt and w.digest is not None and w.digest == w.expect and self._ledger_ok(w.target, w.expect):
+            if w.adopt and w.digest is not None and w.digest == (w.ledger or w.expect) and \
+                    self._ledger_ok(w.target, w.ledger or w.expect):
                 good.append(w)
                 continue
             try:
@@ -519,7 +594,17 @@ class Copier:
                     self._move_to(w, self._free_name(w.target))
                     again.append(w)
                 continue
-            if got == w.digest and n == (w.written if w.quarantined else w.size):
+            if got == w.digest and n == (w.written if w.quarantined else (w.out_size if w.tagged else w.size)):
+                if w.tagged and not self._sound_ok(w):
+                    # Never kept: the original is copied unchanged instead.
+                    self.writer.abort(None, w.tmp)
+                    w.tmp = None
+                    folder, _, name = w.target.rpartition("/")
+                    self._folder(folder).pop(name.casefold(), None)
+                    self._untagged(w, "with the tags written in, its sound didn't check out as the original's")
+                    w.digest = None
+                    again.append(w)
+                    continue
                 good.append(w)
                 continue
             # It didn't read back right: remove our copy and try once more.
@@ -552,7 +637,7 @@ class Copier:
         err: OSError | None = None
         for w in good:
             if w.adopt:
-                named.append((w, w.target, not self._ledger_ok(w.target, w.expect)))
+                named.append((w, w.target, not self._ledger_ok(w.target, w.ledger or w.expect)))
                 continue
             target = w.quarantined or w.target
             try:
@@ -598,14 +683,16 @@ class Copier:
                 if new:
                     self.conn.execute(
                         "INSERT INTO archive_file (volume_id, dest_path, content_id, blake3, size, kind, source_file_id, "
-                        "plan_id, copied_at, verified_at, state) VALUES (?,?,?,?,?,'copy',?,?,?,?,'ok') "
+                        "plan_id, copied_at, verified_at, state, tags) VALUES (?,?,?,?,?,'copy',?,?,?,?,'ok',?) "
                         "ON CONFLICT(volume_id, dest_path) DO UPDATE SET content_id=excluded.content_id, "
                         "blake3=excluded.blake3, size=excluded.size, kind='copy', source_file_id=excluded.source_file_id, "
                         "plan_id=excluded.plan_id, copied_at=excluded.copied_at, verified_at=excluded.verified_at, state='ok', "
-                        "problem=NULL, found=NULL",
+                        "problem=NULL, found=NULL, tags=excluded.tags",
                         (self.dest["volume_id"], where, None if w.quarantined else w.content_id, digest,
-                         w.written if w.quarantined else w.size, w.fid,
-                         self.plan["id"], now, now))
+                         w.written if w.quarantined else (w.out_size if w.tagged else w.size), w.fid,
+                         self.plan["id"], now, now, w.tags if w.tagged else None))
+                    if w.tagged:
+                        self.stats["tagged"] += 1
                 if w.quarantined:
                     self.conn.execute(
                         "UPDATE plan_item SET copy_state='quarantined', copied_path=?, copied_from=?, error=? WHERE id=?",
@@ -633,6 +720,11 @@ class Copier:
                 f"“{self.vol['label']}” to archive disk {self.no} “{self.dest['label']}”, each read back and checked.")
         if self.full:
             text += f" That disk is full: the rest goes on archive disk {self.no + 1}."
+        if s["tagged"]:
+            text += (f" {s['tagged']:,} song{'s' if s['tagged'] != 1 else ''} got the tags they lacked written in, "
+                     "each checked to sound bit-for-bit like the original.")
+        if s["untagged"]:
+            text += f" {s['untagged']:,} couldn't take their tags and were copied unchanged."
         if s["quarantined"]:
             text += f" {s['quarantined']:,} read differently from when they were scanned and went to quarantine."
         if s["failed"]:

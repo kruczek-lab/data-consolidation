@@ -19,6 +19,8 @@ dependencies = [
   "pillow-heif>=0.18",
   "rawpy>=0.21",
   "numpy>=1.26",
+  # Phase 5: writing missing tags into archived songs (only when switched on)
+  "mutagen>=1.47",
 ]
 
 [project.optional-dependencies]

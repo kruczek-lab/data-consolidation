@@ -44,6 +44,7 @@ DEFAULTS: dict[str, Any] = {
     "spotcheck_off": [],            # spot-checks you've stopped, by rule (set from the Review screen)
     "music_templates": {},          # folder templates for albums and compilations ({} = the defaults)
     "music_keep_player_files": False,  # also archive old iTunes / Windows Media Player / Winamp databases
+    "music_write_tags": False,      # write the tags a song lacked into its archived copy (the original is never changed)
     "photo_layout": "folder",       # folder | date | origin
     "dest_margin_percent": 5,       # space kept free on the destination: this much of its size...
     "dest_margin_gb": 10,           # ...plus this many GB
@@ -104,7 +105,7 @@ def validate_update(key: str, value: Any) -> Any:
             raise ValueError("hash_mode must be 'full' or 'smart'")
         return value
     if key in ("include_trash", "auto_resume", "health_checks", "video_full_decode", "audio_clips", "auto_analyze",
-               "music_keep_player_files"):
+               "music_keep_player_files", "music_write_tags"):
         return bool(value)
     if key in ("junk_files", "junk_dirs", "trash_dirs"):
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):

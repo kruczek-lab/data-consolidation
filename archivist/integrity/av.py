@@ -415,6 +415,19 @@ def _packet_md5(path: str, timeout: float) -> str | None:
     return out.removeprefix("MD5=") if r.returncode == 0 and out.startswith("MD5=") else None
 
 
+def sound_checksum(path: str, lossless: bool, timeout: float = 600.0) -> str | None:
+    """The same checksum of the sound the scan keeps (``audio_md5`` for lossy files, the decoded
+    samples' ``pcm_md5`` for lossless ones), for a file the copy job wrote. None if it can't be read."""
+    if not FFMPEG:
+        return None
+    if not lossless:
+        return _packet_md5(path, timeout)
+    r = _run([FFMPEG, "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "md5", "-"],
+             timeout)
+    out = (r.stdout or "").strip()
+    return out.removeprefix("MD5=") if r.returncode == 0 and out.startswith("MD5=") else None
+
+
 def check_audio(path: str, ext: str, want_clip: bool = True) -> Result:
     r = Result("audio", level=DECODED)
     if not FFPROBE or not FFMPEG:

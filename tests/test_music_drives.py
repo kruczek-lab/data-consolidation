@@ -280,6 +280,11 @@ def test_the_playlist_and_history_screens(filed):
 
 
 # Last: it changes what's decided.
+def _group(conn, cid):
+    return conn.execute("SELECT m.group_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id WHERE "
+                        "g.kind='music' AND m.ref_type='content' AND m.ref_id=?", (cid,)).fetchone()[0]
+
+
 def test_keeping_a_rip_over_its_mp3_keeps_the_mp3s_tags(filed):
     """Your situation: the better file has no tags and a name that says nothing. Once you keep
     it in Review, it's filed and named by the tags (or the file name) of the one left out."""
@@ -288,8 +293,7 @@ def test_keeping_a_rip_over_its_mp3_keeps_the_mp3s_tags(filed):
     conn, ds, idx = filed
     for c in ds.music["choose"]:
         keep, out = _cid(idx, *c["keep"]), _cid(idx, *c["leave_out"])
-        gid = conn.execute("SELECT m.group_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id WHERE "
-                           "g.kind='music' AND m.ref_type='content' AND m.ref_id=?", (keep,)).fetchone()[0]
+        gid = _group(conn, keep)
         assert conn.execute("SELECT confidence FROM relation WHERE ? IN (a, b) AND ? IN (a, b)",
                             (keep, out)).fetchone()[0] == "medium"        # no name in common
         choices.choose(conn, gid, "keep", [f"content:{keep}"])
@@ -306,3 +310,49 @@ def test_keeping_a_rip_over_its_mp3_keeps_the_mp3s_tags(filed):
     assert rip["from_version"].endswith("01 Quiet Harbour.mp3") and rip["before"]["path"] == "Music/Rips/CD 3/Track01.flac"
     named = next(x for x in web_music.search(conn, "Low Lamps")["songs"] if x["name"].endswith(".flac"))
     assert named["from_version"].startswith("its file name from another version: MP3")
+
+
+def test_the_plan_writes_the_tags_only_when_you_switch_it_on(filed):
+    """Settings → Music → Write missing tags into the archived songs: off, every song is copied
+    as it is; on, a song the layout filed by tags it lacked gets those tags in its plan item,
+    if its kind of file can be tagged and its sound was measured, so its copy can be checked."""
+    import json
+    from archivist import settings
+    from archivist.plan import build
+    from archivist.resolve import choices
+    conn, ds, idx = filed
+    for c in ds.music["choose"]:
+        keep = _cid(idx, *c["keep"])
+        choices.choose(conn, _group(conn, keep), "keep", [f"content:{keep}"])
+    layout.ensure(conn)
+
+    def planned():
+        b = build.Builder(conn).run()
+        return {c.content_id: c for c in b.cands if c.content_id}, build.summarise(b)
+
+    got, summary = planned()
+    assert not any(c.tags for c in got.values()) and not summary["tagged_songs"]
+    assert "write_tags" not in build.plan_settings(conn)          # plans made before stay as they are
+    settings.put(conn, "music_write_tags", True)
+    try:
+        got, summary = planned()
+        assert build.plan_settings(conn)["write_tags"]
+        quiet = _cid(idx, "laptop", "Music/Rips/CD 3/Track01.flac")
+        t = json.loads(got[quiet].tags)
+        assert (t["title"], t["artist"], t["album"]) == ("Quiet Harbour", "Lia Fenn", "Dusk Songs")
+        assert {"date", "genre", "track"} <= set(t)
+        # Named after the other version's file name: a file name isn't a tag, so nothing is written.
+        assert got[_cid(idx, "laptop", "Music/Rips/CD 3/Track02.flac")].tags is None
+        tagged = {cid for cid, c in got.items() if c.tags}
+        for cid in tagged:
+            row = db.fetch_one(conn, "SELECT m.borrowed, f.name, c.health FROM music_place m JOIN file f ON "
+                                     "f.id=m.file_id JOIN content c ON c.id=m.content_id WHERE m.content_id=?", (cid,))
+            assert row["borrowed"] and row["health"] not in ("corrupt", "suspect"), row
+            assert row["name"].rpartition(".")[2].lower() in ("mp3", "flac", "m4a", "ogg", "oga", "opus"), row
+        # WAV files are copied unchanged, even when filed by another version's tags.
+        wavs = [cid for cid, in conn.execute("SELECT m.content_id FROM music_place m JOIN file f ON f.id=m.file_id "
+                                             "WHERE m.borrowed IS NOT NULL AND lower(f.name) LIKE '%.wav'")]
+        assert wavs and not tagged & set(wavs)
+        assert summary["tagged_songs"] == len(tagged) > 0
+    finally:
+        settings.put(conn, "music_write_tags", False)

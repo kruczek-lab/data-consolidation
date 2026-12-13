@@ -511,8 +511,8 @@ the playlists on drives you've already scanned; the Music screen fills in when i
 - **Tags from another version**: when the kept song is the better-sounding one but has
   fewer tags (a FLAC rip called `Track03.flac` kept over a well-tagged MP3 of it), the
   tags it lacks are taken from the version left out, so it's filed and named as the MP3
-  would have been. Its own tags are never changed: only empty ones are filled, all from
-  one version, and only from a version that's certainly the same recording (identical
+  would have been. Only empty tags are filled, all from one version, and only from a
+  version that's certainly the same recording (identical
   sound, a lower-quality copy or a damaged copy; never a remaster, live take or remix).
   A version whose tags disagree with the song's gives nothing. A song with no tags
   anywhere and a name that says nothing takes the other version's file name if that
@@ -520,8 +520,24 @@ the playlists on drives you've already scanned; the Music screen fills in when i
   Box.mp3`) are only *probably* the same until you keep one of them in **Review**; then
   the same applies. Each song on the Music screen says what it took and from where
   (*title, artist, album from another version: MP3, 192 kbit/s on “Old PC” · …*), and in
-  **Review** each kept song has **Missing name and tags from**: automatic, nowhere (its
-  own tags only), or a version you pick.
+  **Review** each kept song has **Name and tags from**: automatic (what it lacks, from
+  the best match), its own tags only, or a version you pick, whose tags then come first,
+  over the song's own. This decides the archive's folders and names; the song's file is
+  copied as it is, unless you switch on the next setting.
+- **Writing the tags into the copies** (off unless you switch it on: **Settings → Music
+  → Write missing tags into the archived songs**): a song filed by tags it lacked (from
+  a version left out for it, an old iTunes library or iTunes' folder names) gets them
+  written into its copy on the archive, so every player shows them, not just the folder
+  names. The original on the source drive is never touched. Only the tag block changes:
+  each tagged copy is read back as every copy is, and its sound is checked to be
+  bit-for-bit the original's (the scan measured it); if it isn't, the copy is thrown away
+  and the original copied unchanged instead. MP3, FLAC, M4A (AAC and ALAC), Ogg and Opus
+  only; WAV and AIFF files, damaged songs and songs already on the archive are copied as
+  they are. Such a copy is no longer byte-for-byte the original: the plan says how many
+  songs get tags, and the archive's `README.txt` and manifest list them (with the tags
+  written and the original's checksum). A repair makes the copy again from the original
+  with the same tags, which gives the same bytes; if it ever can't, it puts the original
+  back unchanged and says so.
 - **Playlists**: `.m3u`, `.pls`, `.wpl`, `.xspf` files and iTunes playlists, rebuilt to
   point at the kept songs (an MP3 left out for its FLAC plays the FLAC). Old Windows
   paths like `C:\Users\Ann\Music\...` are found on whichever drive has the song. Each
@@ -587,9 +603,13 @@ Each file is archived once. Identical copies come from the place the rules chose
   again after a change and the newer plan replaces the older; until then the Plan screen
   shows what changed: files new, moved, or no longer in it.
 
-Archived files will be byte-for-byte the same as on the old drives: Archivist never
-writes tags into songs or photos. Folder and file names come from the tags; the files
+Archived files will be byte-for-byte the same as on the old drives: Archivist doesn't
+write tags into songs or photos. Folder and file names come from the tags; the files
 themselves are untouched, which is what lets every copy be checked against its source.
+The one exception is a setting you switch on yourself: **Write missing tags into the
+archived songs** (see *Your Music folder* above). Those songs' copies get the tags they
+lacked; their sound is checked against the original instead, and the plan, the README
+and the manifest say which they are.
 
 Files already in the archive stay where they are: a later plan never moves them, and a
 new file never takes their name.
@@ -636,7 +656,7 @@ of `Photos`, `Music`, `Files` and `_Quarantine`, and:
 |---|---|
 | `README.txt` | which disk this is, what's on it and on the other disks, readable without Archivist |
 | `_Archivist/report.html` | the archive disks, totals per drive, and everything that went wrong |
-| `_Archivist/manifest.csv.gz` | every file in the whole archive: size, BLAKE3 hash, the archive disk it's on, the drive and path it came from |
+| `_Archivist/manifest.csv.gz` | every file in the whole archive: size, BLAKE3 hash, the archive disk it's on, the drive and path it came from (and for a song with tags written in, which tags and the original's hash) |
 | `_Archivist/every-file.csv.gz` | every file on every drive and what became of it |
 | `_Quarantine/QUARANTINE.html` | the damaged files and why (on the disk that holds them) |
 | `Music/_Playlists/` | the rebuilt playlists and `library-history.csv` (on the disk with the music) |

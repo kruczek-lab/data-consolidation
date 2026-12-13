@@ -105,7 +105,7 @@ def _reset(w, hw) -> None:
     d.mkdir()
     w.conn.execute("DELETE FROM archive_file")
     w.conn.execute("UPDATE plan_item SET copy_state=NULL, tried=NULL, copied_path=NULL, copied_from=NULL, attempts=0, "
-                   "error=NULL, source_volume_id=NULL, pinned=0")
+                   "error=NULL, source_volume_id=NULL, pinned=0, tags=NULL")
     w.conn.execute("DELETE FROM meta WHERE key IN ('copy_plan_id', 'copy_started_at')")
     settings.put(w.conn, "dry_run", True)
     settings.put(w.conn, "dest_margin_gb", 10)
@@ -162,11 +162,12 @@ def _check_archive(w, hw):
     items = db.fetch_all(conn, "SELECT p.*, c.blake3 FROM plan_item p LEFT JOIN content c ON c.id=p.content_id "
                                "WHERE p.plan_id=?", (pid,))
     assert items
+    tagged = {r[0] for r in conn.execute("SELECT dest_path FROM archive_file WHERE tags IS NOT NULL AND state='ok'")}
     for it in items:
         assert it["copy_state"] in ("done", "quarantined") or it["pinned"], (it["dest_path"], it["copy_state"], it["error"])
         where = _dest(hw, it["disk_no"] or 1) / (it["copied_path"] or it["dest_path"])
         assert where.is_file(), where
-        if it["copy_state"] == "done" and it["blake3"] is not None:
+        if it["copy_state"] == "done" and it["blake3"] is not None and (it["copied_path"] or it["dest_path"]) not in tagged:
             assert _b3(where) == it["blake3"], where
             assert where.stat().st_size == it["size"]
             if it["mtime_ns"]:
@@ -461,6 +462,69 @@ def test_a_destination_that_keeps_reading_back_wrong_stops_copying(fresh, monkey
     _wait_idle(w)
     _check_archive(w, hw)
     assert control.status(conn)["finished"]
+
+
+def _tag_songs(conn, n: int = 3) -> list[dict]:
+    """Songs in the plan given tags to write, as the plan does with "write missing tags" on."""
+    rows = db.fetch_all(conn,
+        "SELECT p.id, p.dest_path, p.content_id, am.lossless FROM plan_item p JOIN audio_meta am ON "
+        "am.content_id=p.content_id JOIN audio_analysis aa ON aa.content_id=p.content_id JOIN content c ON "
+        "c.id=p.content_id WHERE p.plan_id=? AND p.pinned=0 AND c.health='healthy' AND "
+        "(lower(p.dest_path) LIKE '%.mp3' OR lower(p.dest_path) LIKE '%.flac' OR lower(p.dest_path) LIKE '%.m4a') "
+        "AND (CASE WHEN am.lossless THEN aa.pcm_md5 ELSE aa.audio_md5 END) IS NOT NULL ORDER BY p.id LIMIT ?",
+        (_plan_id(conn), n))
+    assert rows, "the test drives have songs"
+    for r in rows:
+        conn.execute("UPDATE plan_item SET tags=? WHERE id=?",
+                     (json.dumps({"artist": "Marta Reyes", "album": "Night Trains", "date": "2009"}), r["id"]))
+    return rows
+
+
+def test_songs_get_their_missing_tags_written_into_the_copy(fresh):
+    """The archive's copy gets the tags; the original is untouched (checked by ``fresh``), and
+    the copy's sound is the original's."""
+    import mutagen
+    from archivist.integrity import av
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    songs = _tag_songs(conn)
+    _copy_all(w)
+    _check_archive(w, hw)
+    for s in songs:
+        row = db.fetch_one(conn, "SELECT a.*, c.blake3 AS original, aa.audio_md5, aa.pcm_md5 FROM archive_file a "
+                                 "JOIN content c ON c.id=a.content_id JOIN audio_analysis aa ON aa.content_id=a.content_id "
+                                 "WHERE a.dest_path=? AND a.state='ok'", (s["dest_path"],))
+        path = _dest(hw) / s["dest_path"]
+        assert row["tags"] and row["blake3"] != row["original"] and _b3(path) == row["blake3"]
+        assert row["size"] == path.stat().st_size
+        f = mutagen.File(path, easy=True)
+        assert f["artist"] == ["Marta Reyes"] and f["album"] == ["Night Trains"], path
+        assert av.sound_checksum(str(path), bool(s["lossless"])) == (row["pcm_md5"] if s["lossless"] else row["audio_md5"])
+    job = conn.execute("SELECT summary FROM job WHERE kind='copy' AND summary LIKE '%tags they lacked%'").fetchone()
+    assert job, "the copy job says how many songs got tags"
+    with gzip.open(_dest(hw) / "_Archivist" / "manifest.csv.gz", "rt", encoding="utf-8-sig") as fh:
+        rows = {r["path"]: r for r in csv.DictReader(fh)}
+    m = rows[songs[0]["dest_path"]]
+    assert m["tags_written"] == "artist, album, year" and m["original_blake3"]
+    readme = (_dest(hw) / "README.txt").read_text(encoding="utf-8")
+    assert f"except for {len(songs)} songs that got the" in readme
+
+
+def test_a_tagged_copy_whose_sound_differs_is_never_kept(fresh, monkeypatch):
+    from archivist.integrity import av
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    songs = _tag_songs(conn, 2)
+    monkeypatch.setattr(av, "sound_checksum", lambda path, lossless, timeout=600.0: "not the same")
+    since = conn.execute("SELECT coalesce(max(id), 0) FROM event").fetchone()[0]      # the module shares one log
+    _copy_all(w)
+    _check_archive(w, hw)
+    for s in songs:
+        row = db.fetch_one(conn, "SELECT a.tags, a.blake3, c.blake3 AS original FROM archive_file a JOIN content c "
+                                 "ON c.id=a.content_id WHERE a.dest_path=? AND a.state='ok'", (s["dest_path"],))
+        assert row["tags"] is None and row["blake3"] == row["original"]       # the original, unchanged
+    assert conn.execute("SELECT count(*) FROM event WHERE code='tags_not_written' AND id>?", (since,)).fetchone()[0]
+    assert not conn.execute("SELECT count(*) FROM event WHERE code='verify_failed' AND id>?", (since,)).fetchone()[0]
 
 
 def test_files_already_on_the_destination_are_never_replaced(fresh):

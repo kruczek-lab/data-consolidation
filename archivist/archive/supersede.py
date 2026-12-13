@@ -44,12 +44,15 @@ def find(conn, vid: int, plan_id: int) -> list[tuple[dict, str, int]]:
                               "ON f.id=a.source_file_id WHERE a.volume_id=? AND a.kind='copy' AND a.state='ok' "
                               "ORDER BY a.dest_path", (vid,))
     healthy: dict[bytes, int] = {}          # bytes -> a kept, healthy row holding them, on any disk of the set
-    for rid, path, blake in conn.execute(
-            "SELECT id, dest_path, blake3 FROM archive_file WHERE volume_id IN (SELECT id FROM volume WHERE role="
-            "(SELECT role FROM volume WHERE id=?)) AND kind='copy' AND state='ok' AND problem IS NULL "
+    healthy_c: dict[int, int] = {}          # content -> such a row (a song with tags written in has bytes of its own)
+    for rid, path, blake, content in conn.execute(
+            "SELECT id, dest_path, blake3, content_id FROM archive_file WHERE volume_id IN (SELECT id FROM volume WHERE "
+            "role=(SELECT role FROM volume WHERE id=?)) AND kind='copy' AND state='ok' AND problem IS NULL "
             "ORDER BY volume_id=? DESC, id", (vid, vid)):
         if path in keep:
             healthy.setdefault(bytes(blake), rid)
+            if content is not None:
+                healthy_c.setdefault(content, rid)
     out = [r for r in rows if r["dest_path"] not in keep and disks.listed(r["dest_path"])
            and not r["dest_path"].startswith(disks.SUPERSEDED + "/")]
     if not out:
@@ -63,10 +66,16 @@ def find(conn, vid: int, plan_id: int) -> list[tuple[dict, str, int]]:
             hashes[cid] = bytes(row[0]) if row else b""
         return hashes[cid] or None
 
+    def kept_row(cid: int) -> int | None:
+        h = hash_of(cid)
+        return (healthy.get(h) if h is not None else None) or healthy_c.get(cid)
+
     found = []
     for r in out:
         mine = bytes(r["blake3"])
         by = healthy.get(mine)
+        if by is None and r["content_id"] is not None:
+            by = healthy_c.get(r["content_id"])
         if by is not None and by != r["id"]:
             found.append((r, "duplicate", by))
             continue
@@ -81,15 +90,15 @@ def find(conn, vid: int, plan_id: int) -> list[tuple[dict, str, int]]:
         if cid is None:
             continue
         if quarantined:
-            h = hash_of(cid)
-            if h is not None and h in healthy:
-                found.append((r, "replaced", healthy[h]))
+            k = kept_row(cid)
+            if k is not None:
+                found.append((r, "replaced", k))
                 continue
         b, hops = better.get(cid), 0
         while b is not None and hops < 50:
-            h = hash_of(b)
-            if h is not None and h in healthy:
-                found.append((r, "replaced", healthy[h]))
+            k = kept_row(b)
+            if k is not None:
+                found.append((r, "replaced", k))
                 break
             b, hops = better.get(b), hops + 1
     return found

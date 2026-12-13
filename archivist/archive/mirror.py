@@ -288,13 +288,13 @@ def _sync(ctx: JobContext, mir: dict, writer, t: Transfer, dest: dict, stats: Co
             now = now_iso()
             conn.execute(
                 "INSERT INTO archive_file (volume_id, dest_path, content_id, blake3, size, kind, source_file_id, plan_id, "
-                "copied_at, verified_at, checked_at, state, copy_of) VALUES (?,?,?,?,?,?,?,?,?,?,?,'ok',?) "
+                "copied_at, verified_at, checked_at, state, copy_of, tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,'ok',?,?) "
                 "ON CONFLICT(volume_id, dest_path) DO UPDATE SET content_id=excluded.content_id, blake3=excluded.blake3, "
                 "size=excluded.size, kind=excluded.kind, source_file_id=excluded.source_file_id, plan_id=excluded.plan_id, "
                 "copied_at=excluded.copied_at, verified_at=excluded.verified_at, checked_at=excluded.checked_at, "
-                "state='ok', problem=NULL, found=NULL, copy_of=excluded.copy_of",
+                "state='ok', problem=NULL, found=NULL, copy_of=excluded.copy_of, tags=excluded.tags",
                 (mvid, where, d["content_id"], d["blake3"], d["size"], d["kind"], d["source_file_id"], d["plan_id"],
-                 now, now, now, d["id"]))
+                 now, now, now, d["id"], d.get("tags")))
             if d["id"] in aside_of:         # its old version, moved aside, was replaced by this
                 conn.execute("UPDATE archive_file SET superseded_by=(SELECT id FROM archive_file WHERE volume_id=? "
                              "AND dest_path=?) WHERE id=?", (mvid, where, aside_of[d["id"]]))
@@ -305,8 +305,9 @@ def _sync(ctx: JobContext, mir: dict, writer, t: Transfer, dest: dict, stats: Co
             now = now_iso()
             conn.execute("UPDATE archive_file SET dest_path=?, content_id=?, blake3=?, size=?, kind=?, source_file_id=?, "
                          "plan_id=?, copied_at=?, verified_at=?, checked_at=?, state='ok', problem=NULL, found=NULL, "
-                         "copy_of=? WHERE id=?", (where, d["content_id"], d["blake3"], d["size"], d["kind"],
-                                                  d["source_file_id"], d["plan_id"], now, now, now, d["id"], m["id"]))
+                         "copy_of=?, tags=? WHERE id=?", (where, d["content_id"], d["blake3"], d["size"], d["kind"],
+                                                          d["source_file_id"], d["plan_id"], now, now, now, d["id"],
+                                                          d.get("tags"), m["id"]))
         return on_done
 
     def damaged_aside(m: dict):
@@ -339,10 +340,10 @@ def _sync(ctx: JobContext, mir: dict, writer, t: Transfer, dest: dict, stats: Co
             if _same(writer, d["dest_path"], piece.expect, d["size"]):
                 now = now_iso()
                 conn.execute("INSERT INTO archive_file (volume_id, dest_path, content_id, blake3, size, kind, "
-                             "source_file_id, plan_id, copied_at, verified_at, checked_at, state, copy_of) "
-                             "VALUES (?,?,?,?,?,?,?,?,?,?,?,'ok',?)",
+                             "source_file_id, plan_id, copied_at, verified_at, checked_at, state, copy_of, tags) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?,?,'ok',?,?)",
                              (mvid, d["dest_path"], d["content_id"], d["blake3"], d["size"], d["kind"],
-                              d["source_file_id"], d["plan_id"], now, now, now, d["id"]))
+                              d["source_file_id"], d["plan_id"], now, now, now, d["id"], d.get("tags")))
                 stats["adopted"] += 1
                 done_bytes += d["size"]
                 continue

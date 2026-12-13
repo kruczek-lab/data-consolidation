@@ -228,6 +228,48 @@ def test_03_repair_says_which_drives_to_connect(arc):
     _sources_unchanged(arc)
 
 
+def test_03b_a_song_with_tags_written_in_is_repaired_with_the_same_tags(arc):
+    """A song whose copy got the tags it lacked (Settings → Music → Write missing tags into the
+    archived songs) is made again from the original on its source drive, with the same tags:
+    the same bytes as were archived. If they can't be written the same way, the original goes
+    back unchanged."""
+    from archivist.music import retag
+    w, conn = arc.w, arc.w.conn
+    r = db.fetch_one(conn, "SELECT a.* FROM archive_file a JOIN content c ON c.id=a.content_id WHERE a.volume_id=? "
+                           "AND a.kind='copy' AND a.state='ok' AND a.problem IS NULL AND c.health='healthy' AND "
+                           "(lower(a.dest_path) LIKE '%.mp3' OR lower(a.dest_path) LIKE '%.flac' OR lower(a.dest_path) "
+                           "LIKE '%.m4a') ORDER BY a.id LIMIT 1", (arc.dvid,))
+    assert r, "the test drives have songs"
+    path = arc.root / r["dest_path"]
+    tags = {"artist": "Marta Reyes", "album": "Night Trains"}
+    tagged = retag.apply(path.read_bytes(), r["dest_path"].rpartition(".")[2].lower(), tags)
+    path.chmod(0o644)
+    path.write_bytes(tagged)
+    conn.execute("UPDATE archive_file SET blake3=?, size=?, tags=? WHERE id=?",
+                 (blake3(tagged).digest(), len(tagged), json.dumps(tags), r["id"]))
+
+    def damage_and_repair():
+        _damage(path)
+        _run(w, "verify", arc.dvid)
+        assert _row(conn, r["id"])["problem"] == "mismatch"
+        job = _run(w, "repair", arc.dvid)
+        assert job["state"] == "done" and "Repaired 1 file " in job["summary"], job
+        return _row(conn, r["id"])
+
+    got = damage_and_repair()
+    assert got["problem"] is None and got["tags"] and bytes(got["blake3"]) == blake3(tagged).digest() == _b3(path)
+    # The archived bytes no longer match what its tags give (a newer tag writer, say).
+    conn.execute("UPDATE archive_file SET tags=? WHERE id=?", (json.dumps({"artist": "Someone Else"}), r["id"]))
+    got = damage_and_repair()
+    original = conn.execute("SELECT blake3, size FROM content WHERE id=?", (r["content_id"],)).fetchone()
+    assert got["problem"] is None and got["tags"] is None
+    assert bytes(got["blake3"]) == bytes(original[0]) == _b3(path) and got["size"] == original[1]
+    assert conn.execute("SELECT 1 FROM event WHERE code='repaired_untagged'").fetchone()
+    job = _run(w, "verify", arc.dvid)
+    assert "every file is exactly as it was copied" in job["summary"], job["summary"]
+    _sources_unchanged(arc)
+
+
 # ── the second copy ────────────────────────────────────────────────────────────
 def test_04_a_second_disk_becomes_the_second_copy(arc):
     w, conn, hw = arc.w, arc.w.conn, arc.hw

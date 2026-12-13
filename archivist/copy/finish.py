@@ -40,7 +40,7 @@ from archivist.archive import disks as archive_disks, pack, supersede
 from archivist.catalog import Flags, log_event
 from archivist.copy.engine import approved_plan, dest_failure, disk_needed, open_destination
 from archivist.jobs.context import JobContext, JobStopped
-from archivist.music import output as music_output
+from archivist.music import output as music_output, retag
 from archivist.music.layout import PLAYLISTS
 from archivist.plan.names import with_number
 from archivist.util import human_bytes, now_iso
@@ -210,13 +210,25 @@ def manifest_bytes(conn) -> bytes:
     """manifest.csv.gz: every file of the whole archive, the archive disk it's on, and where it came from."""
     rows = conn.execute(
         "SELECT a.dest_path, a.size, a.blake3, v.label, d.path, f.name, a.copied_at, a.verified_at, "
-        "coalesce(dv.set_no, 1), dv.label FROM archive_file a JOIN volume dv ON dv.id=a.volume_id "
+        "coalesce(dv.set_no, 1), dv.label, a.tags, c.blake3 FROM archive_file a JOIN volume dv ON dv.id=a.volume_id "
         "LEFT JOIN file f ON f.id=a.source_file_id LEFT JOIN dir d ON d.id=f.dir_id LEFT JOIN volume v ON v.id=f.volume_id "
+        "LEFT JOIN content c ON c.id=a.content_id "
         "WHERE dv.role='destination' AND a.state='ok' AND a.kind='copy' ORDER BY a.dest_path")
+    # A song with tags written in differs from its original: which tags, and the original's own BLAKE3.
     return _gz(_csv_rows(
         ["path", "size", "blake3", "from_drive", "from_path", "copied_at", "verified_at", "archive_disk",
-         "archive_disk_name"],
-        ((p, s, b.hex(), lab or "", _src(dp, fn), c, v, n, dl) for p, s, b, lab, dp, fn, c, v, n, dl in rows)))
+         "archive_disk_name", "tags_written", "original_blake3"],
+        ((p, s, b.hex(), lab or "", _src(dp, fn), c, v, n, dl, _written(tags), ob.hex() if tags and ob else "")
+         for p, s, b, lab, dp, fn, c, v, n, dl, tags, ob in rows)))
+
+
+def _written(tags: str | None) -> str:
+    if not tags:
+        return ""
+    try:
+        return retag.describe(json.loads(tags))
+    except ValueError:
+        return ""
 
 
 def set_mark(conn) -> str:
@@ -264,7 +276,7 @@ def parts_text(parts: list[dict], sep: str = "\\") -> list[str]:
 
 
 def readme(totals: dict, dest_label: str, quarantined: int, superseded: int = 0, *, no: int = 1, of: int = 1,
-           disks: dict[int, dict] | None = None, playlists_here: bool = True) -> bytes:
+           disks: dict[int, dict] | None = None, playlists_here: bool = True, tagged: int = 0) -> bytes:
     disks = disks or {}
     if of > 1:
         intro = [f"This disk, \"{dest_label}\", is archive disk {no} of {of} of an archive made by Archivist.",
@@ -322,13 +334,29 @@ def readme(totals: dict, dest_label: str, quarantined: int, superseded: int = 0,
             "                superseded\\          files a better copy replaced later, kept until you remove them",
             "                                     (the report lists them, and what replaced each)",
         ]
+    if tagged:
+        lines += [
+            "",
+            "Every file is a byte-for-byte copy of the original, except for "
+            f"{tagged:,} song{'s' if tagged != 1 else ''} that got the",
+            "tags they lacked (artist, album, title...) written in, as you chose in Settings. Their sound",
+            "is bit-for-bit the original's, which was checked after each was written; the manifest lists",
+            "them (tags_written) with the original's BLAKE3 hash. Nothing else was edited or re-saved.",
+            "Each file was read back from this disk after it was written and checked against its",
+            "BLAKE3 hash. Names were changed only where Windows couldn't use them, or where two files",
+            "would have had the same name; the manifest gives each file's original name.",
+            "",
+        ]
+    else:
+        lines += [
+            "",
+            "Every file is a byte-for-byte copy of the original: nothing was edited, re-saved or",
+            "tagged. Each was read back from this disk after it was written and checked against the",
+            "original's BLAKE3 hash. Names were changed only where Windows couldn't use them, or where",
+            "two files would have had the same name; the manifest gives each file's original name.",
+            "",
+        ]
     lines += [
-        "",
-        "Every file is a byte-for-byte copy of the original: nothing was edited, re-saved or",
-        "tagged. Each was read back from this disk after it was written and checked against the",
-        "original's BLAKE3 hash. Names were changed only where Windows couldn't use them, or where",
-        "two files would have had the same name; the manifest gives each file's original name.",
-        "",
         "To check a file yourself, compare its BLAKE3 hash (the b3sum tool) with the manifest.",
         "",
         "The disk is formatted NTFS: Windows reads and writes it, Macs read it.",
@@ -576,7 +604,9 @@ def run_finish(ctx: JobContext) -> str:
     ctx.report(force=True, phase="Writing the README", step=8, steps=steps)
     out.put("README.txt", readme({"when": when, "files": tot[0], "bytes": tot[1], "drives": drives,
                                   "all_files": all_tot[0], "all_bytes": all_tot[1]}, dest["label"],
-                                 len(here), moved_here, no=no, of=of, disks=disks, playlists_here=playlists_here))
+                                 len(here), moved_here, no=no, of=of, disks=disks, playlists_here=playlists_here,
+                                 tagged=conn.execute("SELECT count(*) FROM archive_file WHERE volume_id=? AND "
+                                                     "state='ok' AND tags IS NOT NULL", (dvid,)).fetchone()[0]))
     conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                  (f"disk_files:{dvid}", set_mark(conn)))
     archive_disks.note_free(conn, dvid, dest["mount_path"])

@@ -792,6 +792,12 @@ templates change (the Music screen checks first), so it always follows the revie
   that, iTunes' own `iTunes Music/Artist/Album/1-02 Title` folders. No artist, or neither title nor album:
   `_Unsorted/<drive>/<original folder>/<own name>`. Artist and title without album:
   `Artist/Unknown Album/`.
+- *Writing the tags* (setting `music_write_tags`, off by default; `archivist.music.retag`):
+  the plan gives a kept song's item the tags in `music_place.borrowed` (`plan_item.tags`,
+  JSON; a file name isn't a tag) when its file is MP3, FLAC, M4A, Ogg or Opus, at most
+  400 MB, not corrupt or suspect, and the scan measured its sound (`audio_md5` for lossy,
+  `pcm_md5` for lossless). Items already archived (pinned) never get tags. The plan's
+  settings include `write_tags` only when it's on, so plans made before it stay current.
 - *Names*: `<>:"/\|?*` become `_`, control characters go, no trailing dot or space, no
   reserved device names, folders at most 100 characters and file names 120 before the
   extension. Clashes (compared without case, as on NTFS) are numbered `(2)`, `(3)`, the
@@ -1029,14 +1035,29 @@ Archive/
   destination makes the jobs wait and go on by themselves when it's back. The writer remembers the disk its folder was on, and won't write once
   that folder isn't on it any more, so nothing lands on the system disk in an empty
   mount folder.
+- **Songs with tags written in.** An item with `tags` is read whole into memory, its
+  bytes checked against the scan's hash as usual, then mutagen writes the tags into a
+  copy in memory (only the tag block changes; ID3 keeps its version, 2.3 when there was
+  none). That is what's written and read back, checked against its own BLAKE3 and size,
+  and then the sound of the partial file is measured again (`av.sound_checksum`: packet
+  MD5 for lossy, decoded-sample MD5 for lossless) and compared with the scan's. A copy
+  that can't be tagged, or whose sound differs, is removed and the original written
+  unchanged instead (event `tags_not_written`, not counted as a failed read-back). The
+  ledger keeps the tagged bytes' BLAKE3 and size and the tags (`archive_file.tags`);
+  `content.blake3` stays the original's. Verify, the mirror and repair go by the ledger's
+  BLAKE3; repair makes a tagged copy again from a source drive (matched by the original's
+  hash) with the same tags, which gives the same bytes (checked), or puts the original
+  back and clears `tags` (event `repaired_untagged`). Moving files aside matches a tagged
+  copy to its song by `content_id` as well as by bytes.
 - **Names on the destination.** A file already at the planned name is kept: if its
   bytes are the same it's taken as the copy (read back and recorded), otherwise ours
   takes the next ` (2)` name. The same goes for a name differing only in capitals,
   which Windows would treat as the same file. The final path is in
   `plan_item.copied_path` and the manifest.
 - **The finish job** writes, each read back and recorded as `generated` in the
-  ledger: `README.txt` (CRLF, readable without the app), `_Archivist/manifest.csv.gz`
-  (every file: path, size, BLAKE3, source drive and path),
+  ledger: `README.txt` (CRLF, readable without the app; it says which songs got tags
+  written in), `_Archivist/manifest.csv.gz` (every file: path, size, BLAKE3, source drive
+  and path; `tags_written` and `original_blake3` for songs with tags written in),
   `_Archivist/every-file.csv.gz` (every file on every source drive and what became of
   it: archived, identical copy archived, quarantined, left out and why, couldn't be
   copied), `_Archivist/report.html` (per drive, plus what failed, what's quarantined,
@@ -1584,7 +1605,9 @@ CREATE TABLE playlist_entry (playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL,
 -- dest_path, the file it's read from, section, flagged, renamed, pinned), plan_folder
 -- (totals per folder, for browsing) and archive_file (the ledger: what's on the
 -- destination, with the BLAKE3 verified by reading it back). Left-out files aren't rows:
--- they're counted in the plan's summary. The sketch below was the starting point.
+-- they're counted in the plan's summary. Migration 0013 adds plan_item.tags and
+-- archive_file.tags (JSON: the tags written into a song's copy; NULL for an exact copy).
+-- The sketch below was the starting point.
 CREATE TABLE plan (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL,
   status TEXT NOT NULL,                      -- draft | approved | running | done | stale | superseded
   settings TEXT, catalog_rev INTEGER NOT NULL, totals TEXT, approved_at TEXT);

@@ -13,8 +13,11 @@ again by the finish job instead. Repairing the mirror is just bringing it up to 
 
 from __future__ import annotations
 
+import json
 import os
 from collections import Counter
+
+from blake3 import blake3
 
 from archivist import db
 from archivist.archive import disks, supersede
@@ -24,8 +27,9 @@ from archivist.catalog import log_event
 from archivist.copy.cover import UNREADABLE
 from archivist.jobs.context import JobContext
 from archivist.jobs.queue import queue_job
+from archivist.music import retag
 from archivist.safety.io import SourceReader
-from archivist.util import human_bytes, now_iso
+from archivist.util import CHUNK, human_bytes, now_iso
 
 
 def good_copies(conn, row: dict, vid: int) -> tuple[list[tuple[str, bytes, int | None]], set[str]]:
@@ -49,6 +53,11 @@ def good_copies(conn, row: dict, vid: int) -> tuple[list[tuple[str, bytes, int |
                 out.append((who, os.fsencode(os.path.join(other["mount_path"], path)), None))
         else:
             waiting.add(other["label"])
+    if row.get("tags") and row.get("content_id"):
+        # A song with tags written in: its original, from a source drive, is tagged again.
+        c = conn.execute("SELECT blake3 FROM content WHERE id=?", (row["content_id"],)).fetchone()
+        if c:
+            expect = bytes(c[0])
     seen: set[int] = set()
     for fid, vid, label, path_raw, name_raw, mount, state in conn.execute(
             "SELECT f.id, f.volume_id, v.label, d.path_raw, f.name_raw, a.mount_path, a.match_state FROM file f "
@@ -126,6 +135,10 @@ def run_repair(ctx: JobContext) -> str:
                               read=lambda path=path, reader=reader: reader.read_chunks(path), shown=row["dest_path"],
                               on_done=on_done_for(row, box),
                               before_place=move_damaged(row) if row["problem"] != "missing" else None)
+                if row.get("tags") and fid is not None:
+                    piece = _tagged_again(conn, ctx, row, reader, path, piece)
+                    if piece is None:
+                        continue        # that drive's copy isn't the original either: the next one
                 try:
                     t.write(piece)
                     fixed = True
@@ -164,6 +177,44 @@ def run_repair(ctx: JobContext) -> str:
                   volume_id=vid, job_id=ctx.job_id)
     ctx.notify("archive", f"{d['label']}: repair finished", text)
     return text
+
+
+def _tagged_again(conn, ctx: JobContext, row: dict, reader: SourceReader, path: bytes, piece: Piece) -> Piece | None:
+    """The tagged copy made again from the original: the same tags written into the same bytes
+    give the same bytes, checked against what was archived. If they don't (a newer tag writer),
+    the original is put back unchanged instead, and the list says so: its sound is never at risk."""
+    c = conn.execute("SELECT blake3, size FROM content WHERE id=?", (row["content_id"],)).fetchone()
+    if not c:
+        return None
+    try:
+        data = b"".join(reader.read_chunks(path))
+    except OSError:
+        return None
+    if len(data) != c[1] or blake3(data).digest() != bytes(c[0]):
+        return None
+    ext = row["dest_path"].rpartition(".")[2].lower()
+    try:
+        tagged = retag.apply(data, ext, json.loads(row["tags"]))
+    except (retag.RetagError, ValueError):
+        tagged = None
+    if tagged is not None and blake3(tagged).digest() == bytes(row["blake3"]):
+        data = tagged
+    else:
+        done = piece.on_done
+
+        def on_done(p: Piece, where: str) -> None:
+            done(p, where)
+            conn.execute("UPDATE archive_file SET blake3=?, size=?, tags=NULL WHERE id=?",
+                         (bytes(c[0]), c[1], row["id"]))
+
+        piece.on_done = on_done
+        piece.expect, piece.size = bytes(c[0]), c[1]
+        log_event(conn, "warn", "repaired_untagged", f"{row['dest_path']} was put back as the original, without the "
+                  "tags written into it before: they couldn't be written the same way again.", job_id=ctx.job_id,
+                  volume_id=row["volume_id"], dedup_key=f"untaggedrepair:{ctx.job_id}")
+    piece.size = len(data)
+    piece.read = lambda data=data: (data[i:i + CHUNK] for i in range(0, len(data), CHUNK))
+    return piece
 
 
 def _mtime(path: bytes) -> int | None:

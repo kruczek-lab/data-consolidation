@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 from archivist import db, settings
 from archivist.catalog import NOT_CONTENT, Flags
-from archivist.music import layout as music_layout
+from archivist.music import layout as music_layout, retag
 from archivist.plan import photos as P
 from archivist.plan.names import Namer, safe_name, stem_key, units
 from archivist.util import now_iso
@@ -62,11 +62,15 @@ class Cand:
     dest: str = ""
     pinned: bool = False
     disk: int | None = None    # the archive disk it goes on
+    tags: str | None = None    # songs: the tags its copy gets (JSON), with "write missing tags" on
 
 
 def plan_settings(conn: sqlite3.Connection) -> dict:
-    return {"photo_layout": settings.get(conn, "photo_layout"),
-            "keep_player_files": bool(settings.get(conn, "music_keep_player_files"))}
+    out = {"photo_layout": settings.get(conn, "photo_layout"),
+           "keep_player_files": bool(settings.get(conn, "music_keep_player_files"))}
+    if settings.get(conn, "music_write_tags"):
+        out["write_tags"] = True        # only when on, so plans made before the setting existed stay as they are
+    return out
 
 
 def labels(conn: sqlite3.Connection) -> dict[int, str]:
@@ -213,6 +217,21 @@ class Builder:
         p = self._dpath.get(d, "")
         return f"{self.labels.get(vol, vol)}: {p + '/' if p else ''}{name}"
 
+    def _tags_to_write(self, bad: dict) -> dict[int, str]:
+        """Songs whose copies get the tags the layout took from elsewhere: only healthy files
+        whose sound was measured when they were scanned, so each copy's sound can be checked."""
+        if not retag.available():
+            return {}
+        out = {}
+        for cid, borrowed, lossless, packets, pcm in self.conn.execute(
+                "SELECT m.content_id, m.borrowed, am.lossless, aa.audio_md5, aa.pcm_md5 FROM music_place m "
+                "JOIN audio_meta am ON am.content_id=m.content_id JOIN audio_analysis aa ON aa.content_id=m.content_id "
+                "WHERE m.borrowed IS NOT NULL"):
+            tags = retag.tags_to_write(borrowed)
+            if tags and cid not in bad and (pcm if lossless else packets):
+                out[cid] = json.dumps(tags, sort_keys=True)
+        return out
+
     # ── what's kept ────────────────────────────────────────────────────────────
     def run(self) -> "Builder":
         conn = self.conn
@@ -249,13 +268,15 @@ class Builder:
                     "SELECT f.id, f.volume_id, f.dir_id, f.name, f.size, f.mtime_ns FROM file f "
                     "JOIN music_place m ON m.file_id=f.id"):
                 info[row[0]] = row
+        tagging = self._tags_to_write(bad) if self.settings.get("write_tags") else {}
         for cid, (folder, name, fid) in music.items():
             r = info.get(fid)
             if not r:
                 continue
             self.cands.append(Cand(fid, cid, r[4], oldest.get(cid, r[5]), "music", r[1], r[2],
                                    ["Music", *[safe_name(s)[0] for s in folder.split("/") if s]], safe_name(name)[0],
-                                   self._original(r[1], r[2], r[3]), flagged=outcome.get(cid) == "keep_flagged"))
+                                   self._original(r[1], r[2], r[3]), flagged=outcome.get(cid) == "keep_flagged",
+                                   tags=tagging.get(cid) if retag.can_tag(name.rpartition(".")[2], r[4]) else None))
         # Cover pictures and cue sheets go with their album.
         for e in extras:
             if e["content_id"] not in extra_cids or not e["folder"]:
@@ -566,9 +587,9 @@ def build_plan(conn: sqlite3.Connection, check=None) -> int:
             (now_iso(), json.dumps(base, sort_keys=True), json.dumps(b.settings), dest["id"] if dest else None,
              json.dumps(summary), json.dumps(pre), approved[0] if approved else None)).lastrowid
         rows = ((pid, c.dest, c.dest.rpartition("/")[0], c.content_id, c.file_id, c.size, c.mtime, c.section,
-                 int(c.flagged), c.renamed, int(c.pinned), c.disk) for c in b.cands)
+                 int(c.flagged), c.renamed, int(c.pinned), c.disk, None if c.pinned else c.tags) for c in b.cands)
         conn.executemany("INSERT INTO plan_item (plan_id, dest_path, dest_dir, content_id, file_id, size, mtime_ns, "
-                         "section, flagged, renamed, pinned, disk_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                         "section, flagged, renamed, pinned, disk_no, tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         conn.executemany("INSERT INTO plan_folder (plan_id, path, parent, files, bytes, new_files, new_bytes) "
                          "VALUES (?,?,?,?,?,?,?)", [(pid, *row) for row in folder_sums(b.cands)])
         if approved:
@@ -674,4 +695,5 @@ def summarise(b: Builder) -> dict:
         "photo_estimated": sum(1 for g in groups if g.estimated and not g.pinned),
         "photo_undated": sum(1 for g in groups if g.folder[1] == P.UNDATED),
         "photo_layout": b.settings["photo_layout"],
+        "tagged_songs": sum(1 for c in b.cands if c.tags and not c.pinned),
     }
