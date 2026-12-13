@@ -39,6 +39,37 @@ def test_a_catalog_from_any_earlier_version_upgrades(tmp_path):
         conn.close()
 
 
+def test_suggestions_decided_before_the_update_get_their_reason(tmp_path):
+    """0014: the Review filter "why it's asking" works for suggestions made before it existed."""
+    conn = _apply_upto(tmp_path / "c.db", 13)
+    asks = {
+        1: ("near_photo", "savings", "Keep 1. 2 looks like a smaller copy of it, but both have the same picture and "
+                                     "neither is clearly better, so I'm asking."),
+        2: ("near_photo", "savings", "Keep 1. 2 looks like a re-saved copy of it, but the pictures don't match "
+                                     "closely enough to be certain, so I'm asking."),
+        3: ("music", "savings", "Keep 1. 2 looks like the same song, but nothing else says it's the same song "
+                                "(a matching title), so I'm asking."),
+        4: ("music", "savings", "Keep 1. 2 is a lossless file, so it sounds no better than 1. Lossless files are "
+                                "only left out when you say so. Leaving it out saves 25.0 MB."),
+        5: ("music", "savings", "Keep 1. 2 looks like the same song with identical sound of it, but the sound is "
+                                "identical but their tags disagree, so I'm asking."),
+        6: ("music", "savings", "Keep 1. 2 looks like the same song in lower quality of it, but you've asked to be "
+                                "asked about these, so I'm asking."),
+        7: ("near_video", "savings", "Keep 1. 2 looks like a smaller re-encoded copy of it, but nothing else says "
+                                     "it's a copy (a matching name), so I'm asking."),
+        8: ("near_photo", "conflict", "Choose which to keep, or keep both."),
+    }
+    for gid, (kind, reason, text) in asks.items():
+        conn.execute("INSERT INTO dgroup (id, kind, key, n_members, status, review_reason, suggestion) "
+                     "VALUES (?,?,?,2,'review',?,?)", (gid, kind, f"k{gid}", reason, text))
+    conn.execute("INSERT INTO dgroup_member (group_id, ref_type, ref_id, suggested, decision, reason_code) "
+                 "VALUES (7, 'content', 70, 'drop', 'keep', 'reencode')")
+    db.migrate(conn)
+    got = dict(conn.execute("SELECT id, doubt FROM dgroup").fetchall())
+    assert got == {1: "neither_better", 2: "not_close", 3: "no_match", 4: "lossless", 5: "tags_differ",
+                   6: "your_rule", 7: "always_ask", 8: None}
+
+
 def test_two_upgrades_at_once_do_not_trip_over_each_other(tmp_path):
     """Setup upgrading while a service starts: the second waits, then skips what's done."""
     path = tmp_path / "c.db"

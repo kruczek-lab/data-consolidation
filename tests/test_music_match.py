@@ -178,6 +178,14 @@ def test_a_lossless_file_made_from_an_mp3_is_offered_not_dropped():
     m = d.members[("content", 2)]
     assert m.decision == "keep" and m.suggested == "drop" and d.status == "review"
     assert "Lossless files are only left out when you say so" in d.suggestion and "saves 25.0 MB" in d.suggestion
+    assert d.doubt == "lossless"
+    low = AM.Track(2, size=3_000_000, health="healthy", codec="mp3", bitrate=96_000, cutoff=15000, channels=2,
+                   tags={"title": "Harbour Lights"})
+    tags = decide_music([mp3, low], [Edge(1, 2, "same_audio", 1, "medium", ["the same title"])], R.DEFAULT_RULES)
+    rules = json.loads(json.dumps(R.DEFAULT_RULES))
+    rules["auto_drop"]["transcode"] = False
+    mine = decide_music([mp3, low], [Edge(1, 2, "transcode", 1, "high", ["the same title"])], rules)
+    assert (tags.doubt, mine.doubt) == ("tags_differ", "your_rule"), (tags.suggestion, mine.suggestion)
 
 
 def test_a_damaged_better_sounding_file_is_a_conflict():

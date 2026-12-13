@@ -118,6 +118,39 @@ def choose(conn: sqlite3.Connection, gid: int, action: str, keep: list[str] | No
     return db.fetch_one(conn, "SELECT * FROM choice WHERE id=?", (cid,))
 
 
+def choose_many(conn: sqlite3.Connection, gids: list[int], action: str, *, actor: str = "bulk",
+                bulk_id: int | None = None) -> list[int]:
+    """The same choice for many groups, recorded and applied in one go: all of them or, if
+    anything fails, none. Groups it doesn't apply to (gone, or nothing to choose) are
+    skipped. Returns the new choices' ids."""
+    rows, done, kinds = [], [], set()
+    ts = now_iso()
+    for gid in dict.fromkeys(gids):
+        g = db.fetch_one(conn, "SELECT * FROM dgroup WHERE id=?", (gid,))
+        if not g or g["kind"] not in REF_TYPES:
+            continue
+        try:
+            decisions = decisions_for(conn, g, action)
+        except ChoiceError:
+            continue
+        if not any(v == "keep" for v in decisions.values()):
+            continue
+        summary, saves = _describe(conn, g, decisions)
+        rows.append((ts, actor, bulk_id, "group", g["kind"], g["key"], group_title(conn, g), json.dumps(decisions),
+                     summary, saves))
+        done.append(gid)
+        kinds.add(g["kind"])
+    if not rows:
+        return []
+    with db.tx(conn):
+        ids = [conn.execute("INSERT INTO choice (ts, actor, bulk_id, scope, group_kind, group_key, title, decisions, "
+                            "summary, saves_bytes) VALUES (?,?,?,?,?,?,?,?,?,?)", r).lastrowid for r in rows]
+        engine.resolve_groups(conn, done)
+    if kinds & {"folder", "atomic"}:
+        queue_job(conn, "resolve")
+    return ids
+
+
 def choose_copy(conn: sqlite3.Connection, content_id: int, file_ids: list[int], *, actor: str = "user") -> dict:
     """Identical files: archive from these copies (the first gives the name, folder and date)."""
     ids = [int(f) for f in file_ids]
@@ -239,11 +272,7 @@ def apply_similar(conn: sqlite3.Connection, gid: int, action: str, pattern: str)
                            (now_iso(), p["text"].split(":")[0], json.dumps({"kind": found["kind"], "action": action,
                                                                             "pattern": pattern, "from": g["key"]}),
                             p["groups"], p["saves"])).lastrowid
-    for i in [gid] + p["_ids"]:
-        try:
-            choose(conn, i, action, actor="bulk", bulk_id=bid, requeue=False)
-        except ChoiceError:
-            pass
+    choose_many(conn, [gid] + p["_ids"], action, bulk_id=bid)
     return db.fetch_one(conn, "SELECT * FROM bulk WHERE id=?", (bid,))
 
 
@@ -251,7 +280,17 @@ def undo_bulk(conn: sqlite3.Connection, bulk_id: int) -> dict:
     b = db.fetch_one(conn, "SELECT * FROM bulk WHERE id=?", (bulk_id,))
     if not b:
         raise ChoiceError("No such decision.")
-    for (cid,) in conn.execute("SELECT id FROM choice WHERE bulk_id=? AND undone_at IS NULL", (bulk_id,)).fetchall():
-        undo(conn, cid, requeue=False)
-    conn.execute("UPDATE bulk SET undone_at=? WHERE id=?", (now_iso(), bulk_id))
+    rows = db.fetch_all(conn, "SELECT scope, group_kind, group_key FROM choice WHERE bulk_id=? AND undone_at IS NULL",
+                        (bulk_id,))
+    ts = now_iso()
+    with db.tx(conn):
+        conn.execute("UPDATE choice SET undone_at=? WHERE bulk_id=? AND undone_at IS NULL", (ts, bulk_id))
+        _bump(conn)
+        gids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT g.id FROM choice c JOIN dgroup g ON g.kind=c.group_kind AND g.key=c.group_key "
+            "WHERE c.bulk_id=? AND c.scope='group' AND c.undone_at=?", (bulk_id, ts))]
+        engine.resolve_groups(conn, gids)
+        conn.execute("UPDATE bulk SET undone_at=? WHERE id=?", (ts, bulk_id))
+    if any(r["scope"] == "content" or r["group_kind"] in ("folder", "atomic") for r in rows):
+        queue_job(conn, "resolve")
     return db.fetch_one(conn, "SELECT * FROM bulk WHERE id=?", (bulk_id,))

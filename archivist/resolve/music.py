@@ -221,17 +221,21 @@ def _words(order: list[Track], rank: dict, dec: Decision, edges: list[Edge], con
                 parts.append("Both kept for now." if len(order) == 2 else "All kept for now.")
             what = (f"a {t.quality_words().split(',')[0]} made from a {t.source_kbps()} kbit/s lossy file"
                     if t.fake_lossless else "a lossless file")
+            dec.doubt = "lossless"
             return " ".join(parts), (
                 f"Keep {n(best)}. {n(t)} is {what}, so it sounds no better than {n(best)} while taking more space. "
                 f"Lossless files are only left out when you say so. Leaving it out saves {human_bytes(dec.could_save)}.")
         if e and e.kind not in allowed:
-            doubt = "you've asked to be asked about these"
+            dec.doubt, doubt = "your_rule", "you've asked to be asked about these"
         elif e and e.kind == "same_audio":
-            doubt = "the sound is identical but their tags disagree, so you may want the other one's tags"
+            dec.doubt, doubt = ("tags_differ", "the sound is identical but their tags disagree, so you may want the "
+                                               "other one's tags")
         elif e and not any(s in CORROBORATING for s in e.signals):
-            doubt = "nothing else says it's the same song (a matching title, file name, or album and track)"
+            dec.doubt, doubt = ("no_match", "nothing else says it's the same song (a matching title, file name, or "
+                                            "album and track)")
         else:
-            doubt = "they don't match closely enough to be certain (length, loudness or channels differ a little)"
+            dec.doubt, doubt = ("not_close", "they don't match closely enough to be certain (length, loudness or "
+                                             "channels differ a little)")
         if not dropped:
             parts.append("Both kept for now." if len(order) == 2 else "All kept for now.")
         others = ", ".join(n(x) for x in pending)

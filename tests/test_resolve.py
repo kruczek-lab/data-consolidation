@@ -121,6 +121,13 @@ def test_unsure_cases_keep_both_and_ask_when_worth_it():
     assert all(m.decision == "keep" for m in d.members.values())
     assert d.members[("content", 2)].suggested == "drop"
     assert d.status == "review" and d.review_reason == "savings" and d.could_save == 6_000_000
+    assert d.doubt == "no_match" and "nothing else says it's a copy" in d.suggestion
+    signed = [Edge(1, 2, "downscaled", 1, "medium", ["the same name"])]
+    assert decide_versions("near_photo", pics, signed, R.DEFAULT_RULES).doubt == "not_close"
+    same = decide_versions("near_photo", pics, [Edge(1, 2, "downscaled", None, "high")], R.DEFAULT_RULES)
+    assert same.doubt == "neither_better" and "neither is clearly better" in same.suggestion
+    video = decide_versions("near_video", pics, [Edge(1, 2, "reencode", 1, "high", ["the same name"])], R.DEFAULT_RULES)
+    assert video.doubt == "always_ask" and "never left out without asking" in video.suggestion
     small = [Pic(1, "healthy", 640, 480, True, 90_000), Pic(2, "healthy", 320, 240, False, 20_000)]
     d = decide_versions("near_photo", small, edges, R.DEFAULT_RULES)
     assert d.status == "auto" and d.could_save == 20_000       # under the threshold: kept without asking
@@ -134,6 +141,7 @@ def test_switched_off_drop_kind_becomes_a_suggestion():
     rules["auto_drop"]["resave"] = False
     d = decide_versions("near_photo", pics, edges, rules)
     assert d.members[("content", 2)].decision == "keep" and d.status == "review"
+    assert d.doubt == "your_rule" and "asked to be asked" in d.suggestion
 
 
 def test_damaged_largest_is_a_conflict():
@@ -325,6 +333,20 @@ def test_review_choices_undo_and_bulk(analysed, worker, app, cfg):
     assert s["suggestions"] == 5 and "5 suggestions for you" in s["text"]
     q = get("/api/review/queue")
     assert [g["could_save"] for g in q["items"]] == sorted((g["could_save"] for g in q["items"]), reverse=True)
+    assert conn.execute("SELECT count(*) FROM dgroup WHERE status='review' AND review_reason='savings' "
+                        "AND doubt IS NULL").fetchone()[0] == 0
+
+    # Re-deciding many groups at once gives what deciding everything gives.
+    def snapshot():
+        return (conn.execute("SELECT id, status, review_reason, doubt, decided_by, decision, suggestion, saves_bytes, "
+                             "could_save, priority FROM dgroup ORDER BY id").fetchall(),
+                conn.execute("SELECT group_id, ref_type, ref_id, decision, suggested, reason_code, reason, rank, "
+                             "merge_into FROM dgroup_member ORDER BY 1, 2, 3").fetchall(),
+                conn.execute("SELECT * FROM outcome ORDER BY content_id").fetchall())
+    before = snapshot()
+    every = [r[0] for r in conn.execute("SELECT id FROM dgroup")]
+    assert len(engine.resolve_groups(conn, every)) == len(every)
+    assert snapshot() == before
 
     # Accept one: the smaller version is left out; undo puts it back.
     g = next(x for x in q["items"] if x["kind"] == "near_photo" and x["label"] == "downscaled")
@@ -365,6 +387,44 @@ def test_review_choices_undo_and_bulk(analysed, worker, app, cfg):
     assert b["bulk"]["n_groups"] == 2 and b["summary"]["suggestions"] == 3
     post(f"/api/review/bulk/{b['bulk']['id']}/undo")
     assert get("/api/review")["suggestions"] == 5
+
+    # Filters: how many suggestions each would show, given the others you've chosen.
+    q = get("/api/review/queue?limit=100")
+    assert q["total"] == q["all"] == 5 and set(q["facets"]) == {"kind", "what", "why", "drive"}
+    what = {x["value"]: x["count"] for x in q["facets"]["what"]}
+    assert what["resave"] == 2 and sum(what.values()) == 5
+    kinds = q["facets"]["kind"]
+    assert [x["text"] for x in kinds] == ["Photos", "Videos"] and sum(x["count"] for x in kinds) == 5
+    rs = get("/api/review/queue?what=resave")
+    assert rs["total"] == 2 and rs["all"] == 5 and {x["label"] for x in rs["items"]} == {"resave"}
+    assert {x["value"]: x["count"] for x in rs["facets"]["what"]} == what     # not narrowed by its own filter
+    assert sum(x["count"] for x in rs["facets"]["why"]) == 2
+    drive = rs["facets"]["drive"][0]
+    assert drive["text"] in {r[0] for r in conn.execute("SELECT label FROM volume")}
+    both = get(f"/api/review/facets?what=resave&drive={drive['value']}")
+    assert both["total"] == drive["count"] and both["filters"] == {"what": "resave", "drive": drive["value"]}
+    assert get("/api/review/queue?kind=music")["total"] == 0
+
+    # Accept all shown: a preview first, then one decision, undone in one go.
+    everything = get("/api/review/bulk-preview")
+    assert everything["groups"] + sum(everything["skipped"].values()) == 5
+    pv = get("/api/review/bulk-preview?what=resave")
+    assert pv["groups"] == 2 and pv["saves"] == rs["could_save"] > 0 and "_ids" not in pv
+    assert len(pv["samples"]) == 2 and pv["by_what"] == [{"value": "resave", "text": "Re-saved copies", "count": 2}]
+    assert pv["text"] == "Accepted all 2 shown: Re-saved copies"
+    post("/api/review/bulk-accept", {"filters": {"what": "resave"}, "token": "stale"}, code=409)
+    b = post("/api/review/bulk-accept", {"filters": {"what": "resave"}, "token": pv["token"]})
+    assert b["bulk"]["n_groups"] == 2 and b["summary"]["suggestions"] == 3
+    after = get("/api/review/queue?what=resave")
+    assert after["total"] == 0 and {"value": "resave", "text": "Re-saved copies", "count": 0} in after["facets"]["what"]
+    left = conn.execute("SELECT count(*) FROM outcome WHERE action='drop' AND rule='user'").fetchone()[0]
+    assert left == 2 and engine.check_no_loss(conn) == []
+    hist = get("/api/review/history")["items"]
+    assert [h["bulk_text"] for h in hist[:2]] == [pv["text"]] * 2
+    post("/api/review/bulk-accept", {"filters": {"what": "resave"}, "token": pv["token"]}, code=409)   # nothing left
+    post(f"/api/review/bulk/{b['bulk']['id']}/undo")
+    assert get("/api/review")["suggestions"] == 5
+    assert conn.execute("SELECT count(*) FROM outcome WHERE action='drop' AND rule='user'").fetchone()[0] == 0
 
     # A folder choice: keep the backup copy instead. Identical files inside follow the folder.
     fg = db.fetch_one(conn, "SELECT g.id FROM dgroup g JOIN dgroup_member m ON m.group_id=g.id JOIN dir d ON d.id=m.ref_id "

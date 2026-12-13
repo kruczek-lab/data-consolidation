@@ -4,14 +4,17 @@ file. Changing anything goes through :mod:`archivist.resolve.choices`."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import random
+from collections import Counter, defaultdict
 
 from archivist import db
 from archivist.analysis.structure import KIND_LABELS
 from archivist.catalog import NOT_CONTENT
 from archivist.music import layout as music_layout
 from archivist.resolve import choices, engine, rules as R, spotcheck
-from archivist.util import human_bytes
+from archivist.util import human_bytes, now_iso
 from archivist.web import duplicates as dup, music as music_views
 from archivist.web.health import _cached
 
@@ -176,11 +179,185 @@ def _rule_text(key: str | None) -> str | None:
     return {"keep_all": "Not certain: everything kept", "never_drop": "Bursts and edits are always kept"}.get(key, key)
 
 
-def queue(conn, offset: int = 0, limit: int = 20) -> dict:
-    total, could = conn.execute("SELECT count(*), coalesce(sum(could_save), 0) FROM dgroup WHERE status='review'").fetchone()
-    ids = [r[0] for r in conn.execute("SELECT id FROM dgroup WHERE status='review' ORDER BY priority DESC, id "
-                                      "LIMIT ? OFFSET ?", (limit, offset))]
-    return {"total": total, "could_save": could, "offset": offset, "items": [group_card(conn, i) for i in ids]}
+# ── the queue, its filters, and accepting everything shown ───────────────────────
+FACETS = ("kind", "what", "why", "drive")
+FACET_KINDS = {"music": "Songs", "near_photo": "Photos", "near_video": "Videos", "folder": "Folders",
+               "atomic": "Libraries"}
+WHAT_TEXT = {**{k: v["label"] for k, v in R.DROP_KINDS.items()}, "reencode": "Re-encoded videos",
+             "remaster": "Other masterings", "mixed": "More than one kind"}
+WHY_TEXT = {"no_match": "Nothing else says it's a copy", "not_close": "Not a close enough match",
+            "neither_better": "Neither is clearly better", "tags_differ": "Same sound, different tags",
+            "lossless": "Lossless files", "your_rule": "You asked to be asked", "always_ask": "Always asked about",
+            "conflict": "The rules disagree", "changed": "Changed since you decided", "other": "Other"}
+# Less certain than the rest: worth a look at the samples before accepting them all.
+UNSURE = ("no_match", "not_close", "neither_better")
+
+
+def _queue_rows(conn) -> list[dict]:
+    """Every suggestion with what it can be filtered by, best first. Cached until the next
+    decision."""
+    def compute():
+        rows = db.fetch_all(conn, "SELECT id, kind, review_reason, doubt, could_save FROM dgroup WHERE status='review' "
+                                  "ORDER BY priority DESC, id")
+        whats: dict[int, set] = defaultdict(set)
+        for gid, code in conn.execute(
+                "SELECT m.group_id, m.reason_code FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id "
+                "WHERE g.status='review' AND m.suggested='drop' AND m.decision<>'drop'"):
+            whats[gid].add(code or "")
+        # The drives with the copies that would be left out; for a group with nothing to leave
+        # out, the drives with any of its copies.
+        left: dict[int, set] = defaultdict(set)
+        anywhere: dict[int, set] = defaultdict(set)
+        for gid, vol, pending in conn.execute(
+                "SELECT DISTINCT m.group_id, f.volume_id, (m.suggested='drop' AND m.decision<>'drop') "
+                "FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id JOIN file f ON f.content_id=m.ref_id "
+                "WHERE g.status='review' AND m.ref_type='content' AND (f.flags & ?)=0", (NC,)):
+            (left if pending else anywhere)[gid].add(str(vol))
+        for gid, vol in conn.execute(
+                "SELECT m.group_id, d.volume_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id "
+                "JOIN dir d ON d.id=m.ref_id WHERE g.status='review' AND m.ref_type='dir' UNION "
+                "SELECT m.group_id, a.volume_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id "
+                "JOIN atomic_item a ON a.id=m.ref_id WHERE g.status='review' AND m.ref_type='atomic'"):
+            anywhere[gid].add(str(vol))
+        out = []
+        for r in rows:
+            w = whats.get(r["id"], set())
+            reason = r["review_reason"]
+            out.append({"id": r["id"], "kind": r["kind"], "reason": reason, "could_save": r["could_save"] or 0,
+                        "why": reason if reason in ("conflict", "changed") else (r["doubt"] or "other"),
+                        "what": (next(iter(w)) or "mixed") if len(w) == 1 else ("mixed" if w else None),
+                        "drives": frozenset(left.get(r["id"]) or anywhere.get(r["id"]) or ())})
+        return out
+    return _cached(conn, ("review_rows",), compute)
+
+
+def clean_filters(raw: dict | None) -> dict:
+    out = {}
+    for k in FACETS:
+        v = (raw or {}).get(k)
+        if v not in (None, ""):
+            out[k] = str(v)
+    return out
+
+
+def _matches(r: dict, f: dict, skip: str | None = None) -> bool:
+    for k, v in f.items():
+        if k == skip:
+            continue
+        if not (v in r["drives"] if k == "drive" else r[k] == v):
+            return False
+    return True
+
+
+def _facet_text(conn, name: str, value: str, labels: dict) -> str:
+    if name == "kind":
+        return FACET_KINDS.get(value, KIND_TEXT.get(value, value))
+    if name == "what":
+        return WHAT_TEXT.get(value, value or "Other")
+    if name == "why":
+        return WHY_TEXT.get(value, value)
+    return labels.get(value) or f"Drive {value}"
+
+
+def _facets(conn, rows: list[dict], f: dict) -> dict:
+    """For each filter, its choices and how many suggestions each would show, given the
+    other filters you've chosen. A chosen one is listed even when nothing is left in it,
+    so it can be cleared."""
+    labels = {str(i): lab for i, lab in conn.execute("SELECT id, label FROM volume")}
+    order = list(FACET_KINDS)
+    out = {}
+    for name in FACETS:
+        counts: Counter = Counter()
+        for r in rows:
+            if _matches(r, f, skip=name):
+                for v in (r["drives"] if name == "drive" else (r[name],)):
+                    if v is not None:
+                        counts[v] += 1
+        if f.get(name) and f[name] not in counts:
+            counts[f[name]] = 0
+        items = [{"value": v, "text": _facet_text(conn, name, v, labels), "count": n} for v, n in counts.items()]
+        if name == "kind":
+            items.sort(key=lambda x: order.index(x["value"]) if x["value"] in order else 99)
+        else:
+            items.sort(key=lambda x: (-x["count"], x["text"].casefold()))
+        out[name] = items
+    return out
+
+
+def facets(conn, filters: dict | None = None) -> dict:
+    rows = _queue_rows(conn)
+    f = clean_filters(filters)
+    shown = [r for r in rows if _matches(r, f)]
+    return {"total": len(shown), "all": len(rows), "could_save": sum(r["could_save"] for r in shown), "filters": f,
+            "facets": _facets(conn, rows, f)}
+
+
+def queue(conn, offset: int = 0, limit: int = 20, filters: dict | None = None) -> dict:
+    rows = _queue_rows(conn)
+    f = clean_filters(filters)
+    shown = [r for r in rows if _matches(r, f)]
+    return {"total": len(shown), "all": len(rows), "could_save": sum(r["could_save"] for r in shown),
+            "offset": offset, "filters": f, "facets": _facets(conn, rows, f),
+            "items": [c for c in (group_card(conn, r["id"]) for r in shown[offset:offset + limit]) if c]}
+
+
+def _token(ids: list[int]) -> str:
+    return hashlib.sha1(",".join(map(str, sorted(ids))).encode()).hexdigest()[:16]
+
+
+def _bulk_text(conn, f: dict, n: int) -> str:
+    labels = {str(i): lab for i, lab in conn.execute("SELECT id, label FROM volume")}
+    bits = [_facet_text(conn, k, f[k], labels) for k in FACETS if k in f]
+    if "drive" in f:
+        bits[-1] = f"on “{bits[-1]}”"
+    return f"Accepted all {n:,} shown" + (f": {' · '.join(bits)}" if bits else "")
+
+
+def bulk_preview(conn, filters: dict | None = None) -> dict:
+    """What "accept all shown" would do: the suggestions it takes (those with a copy to
+    leave out that the rules were only unsure about), what it skips, and a few samples."""
+    f = clean_filters(filters)
+    shown = [r for r in _queue_rows(conn) if _matches(r, f)]
+    take = [r for r in shown if r["reason"] == "savings" and r["what"] is not None]
+    taken = {r["id"] for r in take}
+    skipped = Counter("other" if r["reason"] == "savings" else r["reason"] for r in shown if r["id"] not in taken)
+    pick = random.Random(len(take)).sample(take, min(8, len(take)))
+    samples = []
+    for r in sorted(pick, key=lambda r: -r["could_save"]):
+        g = db.fetch_one(conn, "SELECT * FROM dgroup WHERE id=?", (r["id"],))
+        if g:
+            samples.append({"id": r["id"], "title": choices.group_title(conn, g),
+                            "kind_text": FACET_KINDS.get(r["kind"], r["kind"]),
+                            "what_text": WHAT_TEXT.get(r["what"] or "", ""), "could_save": r["could_save"],
+                            "why_text": WHY_TEXT.get(r["why"], "")})
+    by_what = Counter(r["what"] for r in take)
+    by_why = Counter(r["why"] for r in take)
+    return {"groups": len(take), "saves": sum(r["could_save"] for r in take), "filters": f,
+            "token": _token([r["id"] for r in take]), "text": _bulk_text(conn, f, len(take)),
+            "by_what": [{"value": k, "text": WHAT_TEXT.get(k, k), "count": n} for k, n in by_what.most_common()],
+            "by_why": [{"value": k, "text": WHY_TEXT.get(k, k), "count": n, "unsure": k in UNSURE}
+                       for k, n in by_why.most_common()],
+            "skipped": {"conflict": skipped.get("conflict", 0), "changed": skipped.get("changed", 0),
+                        "other": skipped.get("other", 0)},
+            "samples": samples, "_ids": [r["id"] for r in take]}
+
+
+def bulk_accept(conn, filters: dict | None, token: str) -> dict:
+    """Accept every suggestion the preview listed, as one decision you can undo in one go.
+    Refused when the suggestions changed since the preview (``token`` no longer matches)."""
+    p = bulk_preview(conn, filters)
+    if not p["groups"]:
+        raise choices.ChoiceError("There's nothing here to accept any more.")
+    if token != p["token"]:
+        raise choices.ChoiceError("The suggestions changed since you looked. Have a look at the new list and "
+                                  "try again.")
+    with db.tx(conn):
+        bid = conn.execute("INSERT INTO bulk (ts, description, pattern, n_groups, saves_bytes) VALUES (?,?,?,?,?)",
+                           (now_iso(), p["text"], json.dumps({"action": "accept", "filters": p["filters"]}),
+                            p["groups"], p["saves"])).lastrowid
+        done = choices.choose_many(conn, p["_ids"], "accept", bulk_id=bid)
+        conn.execute("UPDATE bulk SET n_groups=? WHERE id=?", (len(done), bid))
+    return db.fetch_one(conn, "SELECT * FROM bulk WHERE id=?", (bid,))
 
 
 def exact_card(conn, cid: int) -> dict | None:
@@ -206,7 +383,8 @@ def exact_card(conn, cid: int) -> dict | None:
 # ── history ────────────────────────────────────────────────────────────────────
 def history(conn, offset: int = 0, limit: int = 50) -> dict:
     total = conn.execute("SELECT count(*) FROM choice").fetchone()[0]
-    rows = db.fetch_all(conn, "SELECT c.*, b.description AS bulk_text, b.n_groups AS bulk_groups FROM choice c "
+    rows = db.fetch_all(conn, "SELECT c.*, b.description AS bulk_text, b.n_groups AS bulk_groups, "
+                              "b.undone_at AS bulk_undone FROM choice c "
                               "LEFT JOIN bulk b ON b.id=c.bulk_id ORDER BY c.id DESC LIMIT ? OFFSET ?", (limit, offset))
     for r in rows:
         r.pop("decisions", None)

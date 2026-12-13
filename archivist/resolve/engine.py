@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from archivist import db
@@ -43,6 +44,8 @@ KIND_WORDS = {"downscaled": "a smaller copy", "resave": "a re-saved copy", "dama
               "transcode": "the same song in lower quality", "damaged_audio": "a damaged copy of a song",
               "remaster": "another mastering of the song"}
 CORROBORATING = ("the same name", "the same folder name", "the same camera time", "the lesser copy")
+# Why a suggestion asks you rather than leaving the copy out by itself.
+DOUBTS = ("no_match", "not_close", "neither_better", "tags_differ", "lossless", "your_rule", "always_ask")
 
 
 # ── results ────────────────────────────────────────────────────────────────────
@@ -73,6 +76,7 @@ class Decision:
     could_save: int = 0
     priority: float = 0.0
     members: dict = field(default_factory=dict)        # ref -> Member
+    doubt: str | None = None                           # why a suggestion asks (DOUBTS)
 
     def kept(self) -> list[Member]:
         return [m for m in self.members.values() if m.decision in KEPT]
@@ -352,7 +356,7 @@ def decide_versions(kind: str, pics: list[Pic], edges: list[Edge], rules: dict, 
     dec.priority = (1e15 if dec.review_reason == "changed" else
                     max(dec.could_save, rules["review_min_bytes"]) * 1.5 if dec.review_reason == "conflict" else
                     dec.could_save * weight)
-    dec.text, dec.suggestion = _version_words(kind, order, rank, dec, edges, conflict, best, largest)
+    dec.text, dec.suggestion = _version_words(kind, order, rank, dec, edges, conflict, best, largest, allowed)
     return dec
 
 
@@ -398,7 +402,7 @@ def _safety_net(dec: Decision, by_id: dict | None = None) -> None:
 
 
 def _version_words(kind: str, order: list[Pic], rank: dict, dec: Decision, edges: list[Edge], conflict: bool,
-                   best: Pic, largest: Pic) -> tuple[str, str | None]:
+                   best: Pic, largest: Pic, allowed: set | frozenset = frozenset()) -> tuple[str, str | None]:
     n = lambda p: str(rank[p.id] + 1)  # noqa: E731
     what = "video" if kind == "near_video" else "photo"
     if dec.status == "user":
@@ -440,11 +444,15 @@ def _version_words(kind: str, order: list[Pic], rank: dict, dec: Decision, edges
         e = next((e for e in edges if {e.a, e.b} == {p.id, best.id}), None)
         k = KIND_WORDS.get(e.kind if e else "", "a worse copy")
         if e and e.better is None:
-            doubt = "both have the same picture and neither is clearly better"
+            dec.doubt, doubt = "neither_better", "both have the same picture and neither is clearly better"
+        elif e and e.kind not in R.DROP_KINDS:
+            dec.doubt, doubt = "always_ask", "copies like this are never left out without asking"
+        elif e and e.kind not in allowed:
+            dec.doubt, doubt = "your_rule", "you've asked to be asked about these"
         elif e and any(any(s.startswith(c) for c in CORROBORATING) for s in e.signals):
-            doubt = "the pictures don't match closely enough to be certain"
+            dec.doubt, doubt = "not_close", "the pictures don't match closely enough to be certain"
         else:
-            doubt = "nothing else says it's a copy (a matching name, folder or camera time)"
+            dec.doubt, doubt = "no_match", "nothing else says it's a copy (a matching name, folder or camera time)"
         if not dropped:
             parts.append("Both kept for now." if len(order) == 2 else "All kept for now.")
         others = ", ".join(n(x) for x in pending)
@@ -457,13 +465,15 @@ def _version_words(kind: str, order: list[Pic], rank: dict, dec: Decision, edges
 # ── the resolver ───────────────────────────────────────────────────────────────
 class Resolver:
     """Computes every decision (``run``) and writes them (``write``). With ``only`` set to
-    a group id, it re-decides just that group from the stored decisions around it (used
-    right after you make a choice, before the full re-run catches up)."""
+    a group id, or a set of them, it re-decides just those groups from the stored decisions
+    around them (used right after you make a choice, before the full re-run catches up)."""
 
-    def __init__(self, conn: sqlite3.Connection, rule_set: tuple[int, dict] | None = None, *, only: int | None = None):
+    def __init__(self, conn: sqlite3.Connection, rule_set: tuple[int, dict] | None = None, *,
+                 only: int | Iterable[int] | None = None):
         self.conn = conn
         self.version, self.rules = rule_set or R.current(conn)
-        self.only = only
+        self.only: frozenset[int] | None = (None if only is None else frozenset([only]) if isinstance(only, int)
+                                            else frozenset(int(g) for g in only))
         self.tiers = R.drive_tiers(conn)
         self.labels = {vid: t["label"] for vid, t in self.tiers.items()}
         self.groups: dict[int, Decision] = {}
@@ -540,10 +550,14 @@ class Resolver:
                 "WHERE g.kind='folder' AND m.decision IS NOT NULL"):
             self._dir_decision[ref_id] = ("keep" if decision in KEPT else "drop", gid)
 
+    def _only_sql(self) -> tuple[str, tuple]:
+        if self.only is None:
+            return "", ()
+        return "AND g.id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(self.only)),)
+
     # ── 1. folders ─────────────────────────────────────────────────────────────
     def folders(self) -> None:
-        where = "AND g.id=?" if self.only else ""
-        args = (self.only,) if self.only else ()
+        where, args = self._only_sql()
         groups = db.fetch_all(self.conn, f"SELECT g.id, g.key, g.label, g.details, g.size_bytes, g.savings_bytes "
                                          f"FROM dgroup g WHERE g.kind='folder' {where} ORDER BY g.size_bytes DESC, g.id",
                               args)
@@ -575,8 +589,7 @@ class Resolver:
 
     # ── 2. libraries ───────────────────────────────────────────────────────────
     def libraries(self) -> None:
-        where = "AND g.id=?" if self.only else ""
-        args = (self.only,) if self.only else ()
+        where, args = self._only_sql()
         groups = db.fetch_all(self.conn, f"SELECT g.id, g.key, g.label, g.size_bytes, g.savings_bytes FROM dgroup g "
                                          f"WHERE g.kind='atomic' {where} ORDER BY g.size_bytes DESC, g.id", args)
         rows = defaultdict(list)
@@ -676,8 +689,7 @@ class Resolver:
     # ── 3. versions of the same photo or video; bursts and edits ──────────────
     def versions(self) -> None:
         kinds = ("near_photo", "near_video", "burst", "edit")
-        where = "AND g.id=?" if self.only else ""
-        args = (self.only,) if self.only else ()
+        where, args = self._only_sql()
         groups = db.fetch_all(self.conn, f"SELECT g.id, g.kind, g.key, g.details, g.explanation FROM dgroup g "
                                          f"WHERE g.kind IN ({','.join('?' * len(kinds))}) {where}", (*kinds, *args))
         if not groups:
@@ -749,8 +761,7 @@ class Resolver:
     def music(self) -> None:
         from archivist.analysis import music as AM
         from archivist.resolve.music import decide_music
-        where = "AND g.id=?" if self.only else ""
-        args = (self.only,) if self.only else ()
+        where, args = self._only_sql()
         groups = db.fetch_all(self.conn, f"SELECT g.id, g.key, g.details FROM dgroup g WHERE g.kind='music' {where}",
                               args)
         if not groups:
@@ -875,20 +886,21 @@ class Resolver:
 
     # ── run and write ──────────────────────────────────────────────────────────
     def run(self, check=None) -> "Resolver":
-        if self.only:
-            self._stored_dir_decisions()
-            kind = self.conn.execute("SELECT kind FROM dgroup WHERE id=?", (self.only,)).fetchone()
-            if not kind:
+        if self.only is not None:
+            where, args = self._only_sql()
+            kinds = {r[0] for r in self.conn.execute(f"SELECT DISTINCT g.kind FROM dgroup g WHERE 1=1 {where}", args)}
+            if not kinds:
                 return self
-            if kind[0] == "folder":
-                self._dir_decision = {k: v for k, v in self._dir_decision.items() if v[1] != self.only}
+            self._stored_dir_decisions()
+            if "folder" in kinds:
+                self._dir_decision = {k: v for k, v in self._dir_decision.items() if v[1] not in self.only}
                 self.folders()
-            elif kind[0] == "atomic":
+            if "atomic" in kinds:
                 self.libraries()
-            elif kind[0] == "music":
-                self.music()
-            else:
+            if kinds & {"near_photo", "near_video", "burst", "edit"}:
                 self.versions()
+            if "music" in kinds:
+                self.music()
             return self
         self._load_dirs()
         self.folders()
@@ -910,23 +922,24 @@ class Resolver:
         with db.tx(conn):
             conn.executemany(
                 "UPDATE dgroup SET status=?, review_reason=?, decision_confidence=?, decided_by=?, decision=?, "
-                "suggestion=?, rule_trace=?, saves_bytes=?, could_save=?, priority=?, rules_version=? WHERE id=?",
+                "suggestion=?, rule_trace=?, saves_bytes=?, could_save=?, priority=?, rules_version=?, doubt=? "
+                "WHERE id=?",
                 [(d.status, d.review_reason, d.confidence, d.decided_by, d.text, d.suggestion, json.dumps(d.trace),
-                  d.saves, d.could_save, d.priority, self.version, d.gid) for d in self.groups.values()])
+                  d.saves, d.could_save, d.priority, self.version, d.doubt, d.gid) for d in self.groups.values()])
             conn.executemany(
                 "UPDATE dgroup_member SET decision=?, suggested=?, reason_code=?, reason=?, rank=?, merge_into=? "
                 "WHERE group_id=? AND ref_type=? AND ref_id=?",
                 [(m.decision, m.suggested, m.reason_code, m.reason, m.rank, m.merge_into, d.gid, m.ref[0], m.ref[1])
                  for d in self.groups.values() for m in d.members.values()])
-            if self.only:
-                d = self.groups.get(self.only)
-                if d and d.kind in VERSION_KINDS:
-                    cids = [m.ref[1] for m in d.members.values()]
-                    conn.execute(f"DELETE FROM outcome WHERE content_id IN ({','.join('?' * len(cids))})", cids)
+            if self.only is not None:
+                cids = sorted({m.ref[1] for d in self.groups.values() if d.kind in VERSION_KINDS
+                               for m in d.members.values()})
+                if cids:
+                    conn.execute("DELETE FROM outcome WHERE content_id IN (SELECT value FROM json_each(?))",
+                                 (json.dumps(cids),))
                     self.health_for(cids)
                     conn.executemany("INSERT OR REPLACE INTO outcome (content_id, action, group_id, better_id, rule, "
-                                     "reason) VALUES (?,?,?,?,?,?)",
-                                     [(c, *o) for c, o in self.outcomes.items() if c in set(cids)])
+                                     "reason) VALUES (?,?,?,?,?,?)", [(c, *o) for c, o in self.outcomes.items()])
             else:
                 conn.execute("DELETE FROM keeper")
                 conn.executemany("INSERT OR IGNORE INTO keeper (content_id, file_id, main, rule, copies) "
@@ -948,11 +961,11 @@ class Resolver:
 
     def health_for(self, cids: list[int]) -> None:
         """Quarantine and flags for a few contents (after one group changed)."""
-        saved = self.outcomes
-        self.outcomes = {c: o for c, o in saved.items() if c in cids and o[0] == "drop"}
+        wanted = set(cids)
+        self.outcomes = {c: o for c, o in self.outcomes.items() if c in wanted and o[0] == "drop"}
         rows = self.conn.execute(
-            f"SELECT c.id, c.health, c.health_reasons FROM content c WHERE c.id IN ({','.join('?' * len(cids))}) "
-            f"AND c.health IN ('corrupt','suspect')", cids).fetchall()
+            "SELECT c.id, c.health, c.health_reasons FROM content c WHERE c.id IN (SELECT value FROM json_each(?)) "
+            "AND c.health IN ('corrupt','suspect')", (json.dumps(sorted(wanted)),)).fetchall()
         for cid, health, reasons in rows:
             if cid not in self.outcomes:
                 self.outcomes[cid] = _health_outcome(health, reasons)
@@ -995,11 +1008,18 @@ def resolve_all(conn: sqlite3.Connection, check=None) -> dict:
 
 
 def resolve_group(conn: sqlite3.Connection, gid: int) -> Decision | None:
-    r = Resolver(conn, only=gid).run()
-    if gid not in r.groups:
-        return None
-    r.write()
-    return r.groups[gid]
+    return resolve_groups(conn, [gid]).get(gid)
+
+
+def resolve_groups(conn: sqlite3.Connection, gids: Iterable[int]) -> dict[int, Decision]:
+    """Re-decide these groups (after your choices for them) in one go."""
+    gids = list(gids)
+    if not gids:
+        return {}
+    r = Resolver(conn, only=gids).run()
+    if r.groups:
+        r.write()
+    return r.groups
 
 
 def summary_line(t: dict) -> str:

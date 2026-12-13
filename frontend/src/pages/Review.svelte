@@ -22,6 +22,38 @@
   let similar = $state(null); // { action, data, loading }
   let hist = $state(null);
   let lastUndo = null;
+  // Filters: one choice per row, kept in the address so a reload keeps them.
+  const FACETS = [
+    ['kind', 'Type'],
+    ['what', 'Suggested'],
+    ['why', 'Why it asks'],
+    ['drive', 'Drive'],
+  ];
+  const fromQuery = query();
+  let filters = $state(Object.fromEntries(FACETS.map(([k]) => [k, fromQuery.get(k) || ''])));
+  let facets = $state(null);
+  let all = $state(0);
+  let shownSave = $state(0);
+  let bulk = $state(null); // { data, loading }
+  const filtered = $derived(FACETS.some(([k]) => filters[k]));
+  const activeWords = $derived(
+    FACETS.filter(([k]) => filters[k])
+      .map(([k]) => facets?.[k]?.find((o) => o.value === filters[k])?.text || filters[k])
+      .join(' · '),
+  );
+  const bd = $derived(bulk?.data || null);
+  const unsure = $derived(bd ? bd.by_why.filter((w) => w.unsure) : []);
+  const skippedWords = $derived.by(() => {
+    if (!bd) return '';
+    const s = bd.skipped;
+    return [
+      s.conflict && `${count(s.conflict)} where the rules disagree`,
+      s.changed && `${count(s.changed)} that changed since you decided`,
+      s.other && `${count(s.other)} with nothing to leave out`,
+    ]
+      .filter(Boolean)
+      .join(', ');
+  });
   // /review?group=12 shows one decision (from a file's details, your choices, or Duplicates).
   const oneId = $derived(Number(new URLSearchParams(route.search).get('group')) || null);
   let one = $state(null);
@@ -64,6 +96,7 @@
     }
   }
   const narrow = typeof matchMedia === 'function' && matchMedia('(max-width: 760px)').matches;
+  let facetsOpen = $state(!narrow); // folded on a phone, so the suggestion stays in view
 
   const TABS = [
     ['queue', 'To review'],
@@ -79,18 +112,59 @@
       err = e.message;
     }
   }
-  async function loadQueue(focusId = null) {
+  function filterQS() {
+    const q = new URLSearchParams();
+    for (const [k] of FACETS) if (filters[k]) q.set(k, filters[k]);
+    return q.toString();
+  }
+  function setFilter(k, v) {
+    filters[k] = filters[k] === v ? '' : v;
+    setQuery({ [k]: filters[k] || null });
+    skipped = new Set();
+    idx = 0;
+    loadQueue(null, true);
+  }
+  function clearFilters() {
+    for (const [k] of FACETS) filters[k] = '';
+    setQuery(Object.fromEntries(FACETS.map(([k]) => [k, null])));
+    skipped = new Set();
+    idx = 0;
+    loadQueue(null, true);
+  }
+  let qseq = 0;
+  async function loadQueue(focusId = null, fresh = false) {
+    const seq = ++qseq;
     try {
-      const keep = focusId ?? items[idx]?.id;
-      const r = await api.get('/api/review/queue?limit=100');
+      const keep = fresh ? null : (focusId ?? items[idx]?.id);
+      const qs = filterQS();
+      const r = await api.get(`/api/review/queue?limit=100${qs ? `&${qs}` : ''}`);
+      if (seq !== qseq) return; // a newer request is on its way
       items = r.items;
       total = r.total;
+      all = r.all;
+      facets = r.facets;
+      shownSave = r.could_save;
       const at = keep != null ? items.findIndex((g) => g.id === keep) : -1;
       idx = at >= 0 ? at : Math.min(idx, Math.max(0, items.length - 1));
       loaded = true;
       err = '';
     } catch (e) {
       err = e.message;
+    }
+  }
+  // The counts after a choice, without reloading the cards.
+  async function loadFacets() {
+    const seq = qseq;
+    try {
+      const qs = filterQS();
+      const r = await api.get(`/api/review/facets${qs ? `?${qs}` : ''}`);
+      if (seq !== qseq) return;
+      facets = r.facets;
+      all = r.all;
+      total = r.total;
+      shownSave = r.could_save;
+    } catch {
+      // the counts catch up on the next load
     }
   }
   async function loadHistory(more = false) {
@@ -141,6 +215,8 @@
         if (skipped.has(gid)) skipped = new Set([...skipped].filter((x) => x !== gid));
       }
       idx = nextUnskipped(Math.min(i, items.length - 1));
+      if (!items.length && total > 0) loadQueue();
+      else loadFacets();
       const choiceId = r.choice.id;
       let tid = 0;
       const run = () => {
@@ -217,15 +293,7 @@
       const run = async () => {
         dismissToast(tid);
         if (lastUndo === run) lastUndo = null;
-        try {
-          const u = await api.post(`/api/review/bulk/${bid}/undo`);
-          sum = u.summary;
-          reviewInfo.suggestions = sum.suggestions;
-          await loadQueue(gid);
-          toast('Undone.');
-        } catch (e) {
-          toast(e.message, 'bad');
-        }
+        await undoBulk(bid, gid);
       };
       lastUndo = run;
       tid = toast(`Done for ${plural(r.bulk.n_groups, 'group')}.`, 'neutral', 8000, { label: 'Undo', run });
@@ -237,8 +305,61 @@
     }
   }
 
+  async function undoBulk(bid, focus = null) {
+    try {
+      const u = await api.post(`/api/review/bulk/${bid}/undo`);
+      sum = u.summary;
+      reviewInfo.suggestions = sum.suggestions;
+      await loadQueue(focus);
+      if (tab === 'history') loadHistory();
+      toast('Undone.');
+    } catch (e) {
+      toast(e.message, 'bad');
+    }
+  }
+
+  // Accept all shown: a preview first (what it takes, what it skips, a few examples), then one decision.
+  async function openBulk() {
+    bulk = { data: null, loading: true };
+    try {
+      const qs = filterQS();
+      const data = await api.get(`/api/review/bulk-preview${qs ? `?${qs}` : ''}`);
+      bulk = { data, loading: false };
+    } catch (e) {
+      bulk = null;
+      toast(e.message, 'bad');
+    }
+  }
+  async function acceptAll() {
+    const d = bulk?.data;
+    if (!d || busy) return;
+    busy = true;
+    try {
+      const r = await api.post('/api/review/bulk-accept', { filters: d.filters, token: d.token });
+      sum = r.summary;
+      reviewInfo.suggestions = sum.suggestions;
+      bulk = null;
+      const bid = r.bulk.id;
+      let tid = 0;
+      const run = async () => {
+        dismissToast(tid);
+        if (lastUndo === run) lastUndo = null;
+        await undoBulk(bid);
+      };
+      lastUndo = run;
+      tid = toast(`Accepted ${plural(r.bulk.n_groups, 'suggestion')}.`, 'neutral', 10000, { label: 'Undo', run });
+      skipped = new Set();
+      await loadQueue(null, true);
+    } catch (e) {
+      toast(e.message, 'bad');
+      if (e.status === 409) openBulk(); // the list changed: show the new preview
+    } finally {
+      busy = false;
+    }
+  }
+
   function key(e) {
-    if (tab !== 'queue' || oneId || compareAt >= 0 || similar || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (tab !== 'queue' || oneId || compareAt >= 0 || similar || bulk || e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target;
     if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
     const k = e.key.toLowerCase();
@@ -341,7 +462,7 @@
   <div class="tabs" role="tablist">
     {#each TABS as [id, name]}
       <button role="tab" aria-selected={tab === id} onclick={() => (tab = id)}>
-        {name}{id === 'queue' && total ? ` (${count(total)})` : ''}
+        {name}{id === 'queue' && (all || total) ? ` (${count(all || total)})` : ''}
       </button>
     {/each}
   </div>
@@ -349,7 +470,7 @@
   {#if tab === 'queue'}
     {#if !loaded}
       <p class="muted">Loading…</p>
-    {:else if !items.length}
+    {:else if !all}
       <section class="card stack">
         <h2>Nothing to review</h2>
         <p class="muted">
@@ -366,10 +487,50 @@
         {/if}
       </section>
     {:else}
+      <section class="filters" aria-label="Filter the suggestions">
+        <details class="facets" bind:open={facetsOpen}>
+          <summary class="small"><strong>Filter</strong>{#if filtered}<span class="muted">{` · ${activeWords}`}</span>{/if}</summary>
+          <div class="facet-rows">
+        {#each FACETS as [k, name] (k)}
+          {#if (facets?.[k]?.length || 0) > 1 || filters[k]}
+            <div class="facet">
+              <span class="tiny muted facet-name">{name}</span>
+              <div class="facet-chips" role="group" aria-label={name}>
+                {#each facets?.[k] || [] as o (o.value)}
+                  <button class="chip" aria-pressed={filters[k] === o.value} disabled={busy || (!o.count && filters[k] !== o.value)}
+                    onclick={() => setFilter(k, o.value)}>
+                    {o.text} <span class="num chip-n">{count(o.count)}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        {/each}
+          </div>
+        </details>
+        <div class="row between filter-foot">
+          <span class="small muted num">
+            {filtered ? `${count(total)} of ${count(all)} shown` : `All ${count(all)} shown`}{shownSave
+              ? ` · ${bytes(shownSave)} could be saved`
+              : ''}
+          </span>
+          <span class="row" style="gap:6px">
+            {#if filtered}<button class="btn small" onclick={clearFilters}>Show all</button>{/if}
+            <button class="btn small" disabled={!total || busy} onclick={openBulk}>Accept all {count(total)} shown…</button>
+          </span>
+        </div>
+      </section>
+
+      {#if !items.length}
+        <section class="card stack">
+          <p>{filtered ? 'Nothing left with these filters.' : 'Nothing left to review.'}</p>
+          {#if filtered}<div class="row"><button class="btn" onclick={clearFilters}>Show all suggestions</button></div>{/if}
+        </section>
+      {:else}
       <div class="row between small">
         <span class="muted num">
-          {`${idx + 1} of ${count(total)}`}{sum?.could_save ? ` · ${bytes(sum.could_save)} could be saved in all` : ''}{sum?.top
-            ? ` · the first ${sum.top.groups} hold ${sum.top.share}% of it`
+          {`${idx + 1} of ${count(total)}`}{!filtered && sum?.top
+            ? ` · the first ${sum.top.groups} hold ${sum.top.share}% of what could be saved`
             : ''}
         </span>
         <span class="row" style="gap:4px">
@@ -405,7 +566,7 @@
 
       {#if items.length > 1}
         <section class="stack" style="gap:6px" aria-label="Up next">
-          <h3 class="small muted">All suggestions</h3>
+          <h3 class="small muted">{filtered ? 'These suggestions' : 'All suggestions'}</h3>
           <ul class="upnext">
             {#each items as x, i (x.id)}
               <li>
@@ -418,6 +579,7 @@
           </ul>
           {#if total > items.length}<p class="tiny muted">and {count(total - items.length)} more after these.</p>{/if}
         </section>
+      {/if}
       {/if}
     {/if}
   {:else if tab === 'spot'}
@@ -445,7 +607,12 @@
                 </span>
               </div>
               {#if !h.undone_at && !hist.plan_locked}
-                <button class="btn small" onclick={() => undo(h.id, h.group_id, false)}>Undo</button>
+                <span class="row" style="gap:6px">
+                  <button class="btn small" onclick={() => undo(h.id, h.group_id, false)}>Undo</button>
+                  {#if h.bulk_id && !h.bulk_undone && h.bulk_groups > 1}
+                    <button class="btn small" onclick={() => undoBulk(h.bulk_id)}>Undo all {count(h.bulk_groups)}</button>
+                  {/if}
+                </span>
               {/if}
             </li>
           {/each}
@@ -461,6 +628,62 @@
 
   {#if compareGroup}
     <PhotoCompare group={compareGroup} onclose={() => (compareAt = -1)} />
+  {/if}
+
+  {#if bulk}
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="bulk-h" tabindex="-1"
+      onclick={(e) => e.target === e.currentTarget && !busy && (bulk = null)} onkeydown={(e) => e.key === 'Escape' && !busy && (bulk = null)}>
+      <div class="card stack sheet-body">
+        <div class="row between">
+          <h2 id="bulk-h">Accept all shown</h2>
+          <button class="btn small" disabled={busy} onclick={() => (bulk = null)}>Close</button>
+        </div>
+        {#if bulk.loading}
+          <p class="muted">Counting…</p>
+        {:else if !bd.groups}
+          <p>None of these can be accepted all at once{skippedWords ? `: ${skippedWords}` : ''}. They need a look one at a time.</p>
+        {:else}
+          <p>
+            <strong>Leaves out the worse copy in {plural(bd.groups, 'suggestion')}</strong>{bd.saves ? `, saving ${bytes(bd.saves)}` : ''}.
+            The better copy of each is kept, as each suggestion says.
+          </p>
+          <ul class="small plain">
+            {#each bd.by_what as w (w.value)}<li><span class="num">{count(w.count)}</span> · {w.text}</li>{/each}
+          </ul>
+          {#if unsure.length}
+            <p class="note">
+              The rules were less sure about {count(unsure.reduce((n, w) => n + w.count, 0))} of these
+              ({unsure.map((w) => `${w.text.toLowerCase()}: ${count(w.count)}`).join('; ')}). Look at a few of the
+              examples below first.
+            </p>
+          {/if}
+          {#if skippedWords}<p class="small muted">Not included, because they need a look one at a time: {skippedWords}.</p>{/if}
+          {#if bd.samples.length}
+            <section class="stack" style="gap:4px" aria-label="Examples">
+              <h3 class="small muted">Examples (open in a new tab)</h3>
+              <ul class="upnext">
+                {#each bd.samples as x (x.id)}
+                  <li class="sample">
+                    <a class="wrap" href="/review?group={x.id}" target="_blank" rel="noopener">{x.title}</a>
+                    <span class="tiny muted nowrap">{x.what_text}{x.could_save ? ` · ${bytes(x.could_save)}` : ''}</span>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/if}
+          <div class="row">
+            <button class="btn primary" disabled={busy} onclick={acceptAll}>
+              {busy ? 'Accepting…' : `Accept ${plural(bd.groups, 'suggestion')}`}
+            </button>
+            <button class="btn" disabled={busy} onclick={() => (bulk = null)}>Cancel</button>
+          </div>
+          <p class="tiny muted">
+            One decision you can undo in one go: with Undo in the message that follows, Z, or under “Your choices”.
+            Nothing is copied until you approve a plan.
+          </p>
+        {/if}
+      </div>
+    </div>
   {/if}
 
   {#if similar}
@@ -632,6 +855,80 @@
   .pattern {
     border-top: 1px solid var(--border);
     padding-top: 12px;
+  }
+  .filters {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .facets summary {
+    cursor: pointer;
+    min-height: 32px;
+    display: list-item;
+  }
+  .facet-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 6px;
+  }
+  .facet {
+    display: flex;
+    gap: 10px;
+    align-items: baseline;
+  }
+  .facet-name {
+    flex: 0 0 92px;
+  }
+  .facet-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+  .facet-chips .chip {
+    min-height: 34px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .chip-n {
+    font-weight: 500;
+    opacity: 0.7;
+    margin-left: 2px;
+  }
+  .filter-foot {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+  .plain {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .sample {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: baseline;
+    padding: 8px 4px;
+  }
+  @media (max-width: 760px) {
+    .facet {
+      flex-direction: column;
+      gap: 4px;
+    }
+    .facet-name {
+      flex: none;
+    }
+    .facet-chips {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      max-width: 100%;
+      padding-bottom: 2px;
+    }
+    .facet-chips .chip {
+      flex: none;
+    }
   }
   .sheet {
     position: fixed;

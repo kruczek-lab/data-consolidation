@@ -1376,6 +1376,21 @@ Summary banner: **"4,812 groups resolved automatically · 37 suggestions for you
   changed applies to the members it still names and puts the group back in the queue
   (*Changed since you decided*). *Same for similar* writes one choice per group under a
   `bulk` record, undone together.
+- **Filters and accept all shown:** the queue filters by type (group kind), what's
+  suggested (the pending members' relation kind, or *more than one*), why it asks
+  (`review_reason` for conflicts and changes; otherwise `dgroup.doubt`, set where the
+  suggestion's wording is chosen: `no_match`, `not_close`, `neither_better`,
+  `tags_differ`, `lossless`, `your_rule`, `always_ask`) and drive (where the copies to
+  be left out are; for a group with none, where its copies are). Each choice's count
+  applies the other filters, not its own. The per-group facts are worked out in a few
+  queries and cached until the next decision. *Accept all shown* takes the shown
+  suggestions whose reason is `savings` and that have something to leave out; its
+  preview returns a token (a hash of those group ids), and accepting is refused unless
+  the token still matches, so it applies to exactly what you saw. It writes one `bulk`
+  record and one choice per group, then re-decides all of them in one resolver pass
+  (`Resolver(only={ids})`) inside the same transaction: all or nothing. Undoing a
+  `bulk` re-decides its groups in one pass too. Catalogs from before 0014 get their
+  `doubt` from the stored suggestion wording; the next full decide sets it directly.
 - **Safety net, whoever decided:** every group keeps something; a version is never left
   out while only worse-conditioned versions are kept; bursts and edits are never left
   out by the rules. `check_no_loss` runs inside the write transaction and refuses to
@@ -1585,7 +1600,8 @@ CREATE TABLE spot_check (id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, rule
 -- reason_code, reason, rank, merge_into. decision_log became `choice` (keyed by group
 -- kind + stable key, so it survives re-analysis) and `bulk`; rule became `rule_set`
 -- (one JSON rule set per version); identical files' keepers are in `keeper`, and drop /
--- quarantine / keep_flagged per content in `outcome`.
+-- quarantine / keep_flagged per content in `outcome`. Migration 0014 adds dgroup.doubt
+-- (why a suggestion asks, for the Review filters) and an index on dgroup(kind, key).
 
 -- ───────────── Music ─────────────
 CREATE TABLE album (id INTEGER PRIMARY KEY, album_artist TEXT, title TEXT, year INTEGER,
@@ -1692,7 +1708,7 @@ https://claude.ai/artifact/D5BW38ZgnB5xPYbtqjbB2H
 | 8 | **Health** | Grade counts by type. Damaged files with a thumbnail of the damage and *"good copy exists: yes/no"*. |
 | 9 | **Duplicates overview** | The summary banner, then tabs: Exact · Similar photos · Folders · Libraries · Music. Each tab shows counts, space saved and a drill-down to any decision and its explanation, with an override. *As built in Phase 3 (read-only, nothing decided):* tiles for Folders, Similar photos (Same photo · Bursts · Edits · Videos), Exact copies and Libraries; a photo group opens a compare sheet, side by side or one at a time (tap or Space to flip, ← → between groups, swipe on a phone). *Phase 4:* each folder and photo group shows its decision, and opens it to change. |
 | 10 | **Folder duplicates** | "This 40 GB folder exists on 3 drives": side-by-side tree diff and one-click resolve. *As built in Phase 3:* each copy with what only it has and what it lacks; files not in every copy (whole folders rolled up into one row) with ✓/– per copy; the same files under other names. *Phase 4:* "What happens" with **Keep this copy** per copy, **Keep all copies separately**, and back to the automatic choice. |
-| 11 | **Review queue** | The fast review screen (wireframes below). *As built in Phase 4:* the summary banner; one suggestion at a time, biggest savings first, with Keep / Leave out switches per version; keys 1 accept · 2 keep everything · S skip · ← → · Z undo · C compare · A same for similar; swipe right/left on a phone; an undo message after every choice; *Your choices* with undo; `/review?group=N` opens any decision. |
+| 11 | **Review queue** | The fast review screen (wireframes below). *As built in Phase 4:* the summary banner; one suggestion at a time, biggest savings first, with Keep / Leave out switches per version; keys 1 accept · 2 keep everything · S skip · ← → · Z undo · C compare · A same for similar; swipe right/left on a phone; an undo message after every choice; *Your choices* with undo; `/review?group=N` opens any decision. Later: filters with counts (type, what's suggested, why it asks, drive; folded on a phone) and *Accept all N shown…* with a preview and one undo. |
 | 12 | **Spot-check** | Same UI as the review queue, showing auto-decisions with ✓ correct / ✗ wrong, and per-rule accuracy. *As built in Phase 4:* a tab of Review; *Looks right / Not right / Not sure*, fix it in place, per-rule counts and an on/off switch per rule. |
 | 13 | **Music** | Browse by artist and album as it *will* be. Before→after folder and tag diff, unsorted list, playlists and unmatched entries, summary line. *As built in Phase 5:* the summary line and tiles for Library, Unsorted, Playlists and Not archived; the Music folder as a folder browser (album header with cover, each song with its new name, where it comes from, its sound quality and clip, and where its tags came from), search; each playlist entry with ✓/?/✕ and where it now points; play history; old player files. Templates in Settings → Music with live examples. |
 | 14 | **Plan** | Final archive tree with totals, pre-flight results, flagged and quarantined items, layout options, Export, **Approve**. |

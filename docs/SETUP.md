@@ -405,6 +405,35 @@ Tap **Keep** / **Leave out** under a version to choose yourself, then **Save my
 choice**. Every choice is listed under **Your choices** with an undo, and survives new
 scans, new duplicate searches and rule changes.
 
+**With thousands of suggestions**, narrow them down and decide them together. Above the
+suggestion, **Filter** has a row of choices for each of these, with how many
+suggestions each would show (on a phone, tap **Filter** to open it):
+
+- **Type**: songs, photos, videos, folders, libraries.
+- **Suggested**: what would be left out, for example *Songs in lower quality*, *Songs
+  with identical sound*, *Smaller copies*, *Re-saved copies*.
+- **Why it asks**: why the rules didn't decide by themselves, for example *Not a close
+  enough match*, *Nothing else says it's a copy*, *Same sound, different tags*,
+  *Lossless files*, *You asked to be asked*, *The rules disagree*.
+- **Drive**: where the copy that would be left out is.
+
+Tap a choice to filter by it, tap it again (or **Show all**) to clear it. The filters
+stay in the page address, so a reload keeps them.
+
+**Accept all N shown…** first shows what it would do: how many suggestions it takes and
+the space it saves, what kinds of copies it leaves out, how many the rules were less
+sure about, what it leaves out of the batch, and a few examples you can open in a new
+tab. Suggestions where the rules disagree, or that changed since you decided, are never
+included: those need a look one at a time. **Accept** records it as one decision: undo
+it with **Undo** in the message that follows, **Z**, or **Undo all** next to any of its
+choices under **Your choices**. If the suggestions changed in the meantime (a new
+duplicate search, say), it refuses and shows you the new list instead.
+
+A good way through a long list: pick **Type** and **Suggested**, open a few of the
+examples, accept all shown, then do the same for the next kind. Leave the ones the
+rules were less sure about for one at a time, or for later: whatever you don't decide
+is kept.
+
 Elsewhere:
 
 - A file's sheet (Search, Browse, Health) says what happens to it: *archived from
@@ -425,7 +454,7 @@ Elsewhere:
 1. Open **Review** and read the summary. Open a few decisions from it (the file sheets,
    or **Duplicates**), and check that the *reason* makes sense.
 2. Do a few minutes of suggestions on your phone: swipe, undo once, try **Same for
-   similar…**.
+   similar…**, and filter down to one kind and try **Accept all shown…** (then undo it).
 3. **Spot-check** five or ten automatic decisions. A *Not right* is the most useful
    thing to tell me about, with what it should have been.
 

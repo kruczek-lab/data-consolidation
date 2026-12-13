@@ -546,9 +546,35 @@ def create_app(cfg: Config) -> FastAPI:
     def review_summary():
         return review.summary(conn())
 
+    def _filters(kind, what, why, drive) -> dict:
+        return {"kind": kind, "what": what, "why": why, "drive": drive}
+
     @app.get("/api/review/queue")
-    def review_queue(offset: int = 0, limit: int = 20):
-        return review.queue(conn(), max(0, offset), min(max(1, limit), 100))
+    def review_queue(offset: int = 0, limit: int = 20, kind: str | None = None, what: str | None = None,
+                     why: str | None = None, drive: str | None = None):
+        return review.queue(conn(), max(0, offset), min(max(1, limit), 100), _filters(kind, what, why, drive))
+
+    @app.get("/api/review/facets")
+    def review_facets(kind: str | None = None, what: str | None = None, why: str | None = None,
+                      drive: str | None = None):
+        return review.facets(conn(), _filters(kind, what, why, drive))
+
+    @app.get("/api/review/bulk-preview")
+    def review_bulk_preview(kind: str | None = None, what: str | None = None, why: str | None = None,
+                            drive: str | None = None):
+        p = review.bulk_preview(conn(), _filters(kind, what, why, drive))
+        p.pop("_ids", None)
+        return p
+
+    @app.post("/api/review/bulk-accept")
+    def review_bulk_accept(body: dict = Body(...)):
+        c = conn()
+        raw = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+        try:
+            b = review.bulk_accept(c, raw, str(body.get("token") or ""))
+        except (choices.ChoiceError, ValueError) as e:
+            _choice_error(e)
+        return {"bulk": b, "summary": review.summary(c)}
 
     @app.get("/api/review/groups/{gid}")
     def review_group(gid: int):
