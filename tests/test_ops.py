@@ -111,3 +111,50 @@ def test_settings_validation_accepts():
     assert settings.validate_update("hash_mode", "smart") == "smart"
     assert settings.validate_update("home_tz", "Europe/London") == "Europe/London"
     assert settings.validate_update("dry_run", True) is True
+
+
+def test_the_music_layout_is_worked_out_again_in_the_background(worker, monkeypatch):
+    """Review reads the Music folder's layout as last worked out and never waits for it; the
+    worker works it out again once your choices pause, and not while finding duplicates or
+    deciding (those work it out themselves)."""
+    import threading
+    from archivist import worker as worker_mod
+    from archivist.music import layout
+    conn = worker.conn
+
+    def changed():
+        conn.execute("INSERT INTO meta (key, value) VALUES ('decisions_rev', '1') "
+                     "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER) + 1")
+
+    def settle():
+        t = worker._layout_thread
+        if t is not None:
+            t.join(30)
+
+    worker.refresh_music_layout()
+    assert layout.saved_key(conn) is None            # never worked out: finding duplicates does that first
+    layout.ensure(conn)
+    assert layout.is_current(conn)
+    changed()
+    assert not layout.is_current(conn)
+    # Choices in quick succession: it waits for a pause.
+    for _ in range(3):
+        worker.refresh_music_layout()
+        changed()
+    settle()
+    assert not layout.is_current(conn)
+    monkeypatch.setattr(worker_mod, "LAYOUT_QUIET_S", 0.0)
+    # Not while the duplicates are being decided.
+    jid = conn.execute("INSERT INTO job (kind, state, created_at) VALUES ('resolve', 'running', 'now')").lastrowid
+    worker.threads[jid] = threading.Thread()
+    try:
+        for _ in range(3):
+            worker.refresh_music_layout()
+        settle()
+        assert not layout.is_current(conn)
+    finally:
+        del worker.threads[jid]
+    worker.refresh_music_layout()                    # notes the change
+    worker.refresh_music_layout()                    # paused long enough
+    settle()
+    assert layout.is_current(conn)

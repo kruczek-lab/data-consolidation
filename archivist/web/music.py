@@ -398,10 +398,16 @@ def set_tag_source(conn, cid: int, donor: int | None) -> None:
 
 
 def tag_facts(conn, cids: list[int]) -> dict[int, dict]:
-    """For each kept song: where it will be filed, what was taken from another version, and your choice."""
+    """For each kept song: where it will be filed, what was taken from another version, and your choice.
+
+    Read from the layout as it was last worked out, never waiting for it to be worked out again
+    (that takes seconds with a large library, and every choice in Review changes it): the worker
+    does that in the background once your choices pause. ``current`` says whether your latest
+    choices are in it yet; a song kept by a choice not in it yet has no place (``archive_path``
+    None) until then."""
     if not cids:
         return {}
-    layout.ensure(conn)
+    current = layout.is_current(conn)
     q = ",".join("?" * len(cids))
     places = {r["content_id"]: r for r in db.fetch_all(
         conn, f"SELECT content_id, folder, name, tags_donor, borrowed, status FROM music_place "
@@ -414,5 +420,9 @@ def tag_facts(conn, cids: list[int]) -> dict[int, dict]:
         taken = borrowed_words(p["borrowed"])
         out[cid] = {"archive_path": f"Music/{p['folder']}/{p['name']}", "unsorted": p["status"] == "unsorted",
                     "donor": p["tags_donor"], "from_version": _from_version(taken, donors.get(p["tags_donor"])),
-                    "taken": taken.get("version", []), "pick": picks.get(cid)}
+                    "taken": taken.get("version", []), "pick": picks.get(cid), "current": current}
+    if not current:
+        for cid in cids:
+            out.setdefault(cid, {"archive_path": None, "unsorted": False, "donor": None, "from_version": None,
+                                 "taken": [], "pick": picks.get(cid), "current": False})
     return out

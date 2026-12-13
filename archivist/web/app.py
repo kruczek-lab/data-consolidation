@@ -557,6 +557,13 @@ def create_app(cfg: Config) -> FastAPI:
             error(404, "That group no longer exists: the duplicates were looked for again. Reload the page.")
         return g
 
+    @app.get("/api/review/groups/{gid}/tags")
+    def review_group_tags(gid: int):
+        got = review.group_tags(conn(), gid)
+        if got is None:
+            error(404, "That group no longer exists: the duplicates were looked for again. Reload the page.")
+        return got
+
     @app.post("/api/review/groups/{gid}")
     def review_decide(gid: int, body: dict = Body(...)):
         c = conn()

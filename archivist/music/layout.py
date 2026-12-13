@@ -957,6 +957,23 @@ def state_key(conn) -> str:
             + json.dumps(templates(conn), sort_keys=True))
 
 
+def saved_key(conn) -> str | None:
+    """The state the saved layout was worked out from; None if it never was."""
+    row = conn.execute("SELECT value FROM meta WHERE key='music_layout'").fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row[0]).get("key")
+    except (ValueError, AttributeError):
+        return None
+
+
+def is_current(conn) -> bool:
+    """The saved layout is up to date (your latest choices are in it). Review reads the saved one
+    as it is, never waiting for it: the worker works it out again in the background."""
+    return saved_key(conn) == state_key(conn)
+
+
 def ensure(conn, *, force: bool = False) -> dict:
     """The layout's summary, rebuilt first if anything changed since it was worked out."""
     key = state_key(conn)

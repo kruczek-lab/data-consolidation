@@ -39,6 +39,35 @@
   $effect(() => {
     tagNow = Object.fromEntries(group.members.map((m) => [m.ref, m.tags]));
   });
+  // Where songs go is worked out again in the background after each choice (it takes a few
+  // seconds with a large library, so nothing waits for it): until then this card shows the last
+  // one and asks again now and then.
+  $effect(() => {
+    if (!isSong || !Object.values(tagNow).some((t) => t && t.current === false)) return;
+    const gid = group.id;
+    let wait = 1500;
+    let timer = 0;
+    let gone = false;
+    const ask = async () => {
+      try {
+        const r = await api.get(`/api/review/groups/${gid}/tags`);
+        if (gone) return;
+        if (r.current) {
+          tagNow = r.tags;
+          return;
+        }
+      } catch {
+        if (gone) return;
+      }
+      wait = Math.min(wait * 1.5, 15000);
+      timer = setTimeout(ask, wait);
+    };
+    timer = setTimeout(ask, wait);
+    return () => {
+      gone = true;
+      clearTimeout(timer);
+    };
+  });
   const cidOf = (m) => Number(m.ref.split(':')[1]);
   async function setTagSource(m, value) {
     tagBusy = true;
@@ -190,7 +219,11 @@
           {#if tagNow[m.ref] && p === 'keep'}
             {@const t = tagNow[m.ref]}
             <div class="tagsrc stack">
-              <span class="tiny wrap">In the archive: {t.archive_path}</span>
+              {#if t.archive_path}
+                <span class="tiny wrap">In the archive: {t.archive_path}{#if t.current === false}<span class="muted">{' · updating after your latest choices…'}</span>{/if}</span>
+              {:else}
+                <span class="tiny muted">Working out where it goes in the archive…</span>
+              {/if}
               {#if t.from_version}<span class="tiny wrap">{t.from_version[0].toUpperCase() + t.from_version.slice(1)}</span>{/if}
               <label class="tiny row" style="gap:6px">
                 <span>Name and tags from</span>

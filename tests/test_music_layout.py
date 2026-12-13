@@ -418,9 +418,10 @@ def test_choosing_the_version_for_the_tags_in_review(cat):
     for cid, role in ((flac, "best"), (mp3, "lower_quality")):
         cat.conn.execute("INSERT INTO dgroup_member (group_id, ref_type, ref_id, role) VALUES (?, 'content', ?, ?)",
                          (gid, cid, role))
+    layout.ensure(cat.conn)                                      # the worker keeps it worked out
     card = review.group_card(cat.conn, gid)
     t = next(m for m in card["members"] if m["ref"] == f"content:{flac}")["tags"]
-    assert t["archive_path"] == "Music/Marta Reyes/Night Trains (2009)/03 - Signal Box.flac"
+    assert t["archive_path"] == "Music/Marta Reyes/Night Trains (2009)/03 - Signal Box.flac" and t["current"]
     assert t["donor"] == mp3 and t["pick"] is None and "artist" in t["taken"]
     assert t["from_version"].startswith("title, artist, album, year, genre, track number from another version: ")
     assert t["from_version"].endswith("on Old PC · Music/Marta Reyes/Night Trains/03 Signal Box.mp3")
@@ -429,9 +430,19 @@ def test_choosing_the_version_for_the_tags_in_review(cat):
     assert song["from_version"] == t["from_version"] and song["tags_from"] is None
 
     web_music.set_tag_source(cat.conn, flac, 0)                   # its own tags only
+    # The card never waits for the layout to be worked out again: it shows the last one, and says so.
+    saved = layout.saved_key(cat.conn)
     card = review.group_card(cat.conn, gid)
+    assert layout.saved_key(cat.conn) == saved
     t = next(m for m in card["members"] if m["ref"] == f"content:{flac}")["tags"]
+    assert t["pick"] == 0 and not t["current"] and t["archive_path"].endswith("03 - Signal Box.flac")
+    assert review.group_tags(cat.conn, gid)["current"] is False
+    layout.ensure(cat.conn)                                      # the worker, once your choices pause
+    got = review.group_tags(cat.conn, gid)
+    assert got["current"] and got["tags"][f"content:{mp3}"] is None
+    t = got["tags"][f"content:{flac}"]
     assert t["pick"] == 0 and t["donor"] is None and t["archive_path"] == "Music/_Unsorted/Laptop/Rips/CD1/Track03.flac"
+    assert t == next(m for m in review.group_card(cat.conn, gid)["members"] if m["ref"] == f"content:{flac}")["tags"]
     web_music.set_tag_source(cat.conn, flac, None)                # automatic again
     assert cat.conn.execute("SELECT count(*) FROM tag_source").fetchone()[0] == 0
     layout.ensure(cat.conn)

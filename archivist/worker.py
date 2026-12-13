@@ -38,6 +38,7 @@ from archivist.copy import control as copy_control, cover as copy_cover, finish 
 from archivist.copy.engine import destination as copy_destination, disk_needed, disk_words, run_copy
 from archivist.copy.finish import run_finish
 from archivist.integrity.runner import POOLS, clear_staging
+from archivist.music import layout as music_layout
 from archivist.plan import build as plan_build
 from archivist.plan.job import run_plan, stale as plan_stale
 from archivist.scan.hashing import run_hash
@@ -52,6 +53,7 @@ def run_backup(ctx: JobContext) -> str:
 
 
 CATALOG_JOBS = ("analyze", "resolve", "plan")
+LAYOUT_QUIET_S = 2.0          # the Music folder's layout is worked out again once your choices pause this long
 CRASH_LIMIT = 4               # restarts mid-job within the window before the job is paused instead
 CRASH_WINDOW_S = 2 * 3600
 JOB_NOUNS = {"inventory": "scan", "hash": "scan", "analyze": "search for duplicates", "resolve": "deciding what to keep",
@@ -93,6 +95,8 @@ class Worker:
         self._observer = None
         self._stall_noted: set[int] = set()
         self._archive_looked = 0.0
+        self._layout_thread: threading.Thread | None = None
+        self._layout_wait: tuple[str, float] | None = None
         self.beat = Heartbeat(cfg)
 
     # ── lifecycle ───────────────────────────────────────────────────────────────
@@ -172,7 +176,42 @@ class Worker:
         self.dispatch()
         self.schedule()
         self.watch_stalls()
+        self.refresh_music_layout()
         self.beat.loop_done()
+
+    # ── the Music folder's layout ───────────────────────────────────────────────
+    def refresh_music_layout(self) -> None:
+        """Work the Music folder's layout out again in the background once your choices pause, so
+        Review never waits for it (it reads the layout as last worked out) and the Music screen
+        and the plan rarely do."""
+        t = self._layout_thread
+        if t is not None and t.is_alive():
+            return
+        saved = music_layout.saved_key(self.conn)
+        key = music_layout.state_key(self.conn)
+        if saved is None or saved == key:
+            self._layout_wait = None            # never worked out (finding duplicates does that first), or current
+            return
+        if any(self._job_kind(j) in CATALOG_JOBS for j in list(self.threads)):
+            return                              # they work it out themselves
+        now = time.monotonic()
+        if self._layout_wait is None or self._layout_wait[0] != key:
+            self._layout_wait = (key, now)      # another choice: wait for the next pause
+            return
+        if now - self._layout_wait[1] < LAYOUT_QUIET_S:
+            return
+        self._layout_wait = None
+        self._layout_thread = threading.Thread(target=self._work_out_layout, name="music-layout", daemon=True)
+        self._layout_thread.start()
+
+    def _work_out_layout(self) -> None:
+        conn = db.connect(self.cfg.db_path)
+        try:
+            music_layout.ensure(conn)
+        except Exception:  # noqa: BLE001
+            log.exception("working out the music layout failed")    # it's worked out again when next needed
+        finally:
+            conn.close()
 
     # ── jobs ────────────────────────────────────────────────────────────────────
     def dispatch(self) -> None:

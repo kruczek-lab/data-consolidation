@@ -762,7 +762,13 @@ versions step. Steps 3 and 4 of the plan, with these details:
 the plan, in `music/layout.py`, `music/playlists.py` and `music/output.py` (migration
 0006). The analyze job reads playlists after *Matching songs* and files music after
 *Deciding what to keep*; the layout is worked out again whenever the decisions or the
-templates change (the Music screen checks first), so it always follows the review.
+templates change (the Music screen and the plan check first), so it always follows the
+review. That takes about a second per 20,000 songs on a fast PC, and every choice in Review
+changes it, so Review never waits for it: its song cards read the layout as last worked out
+(`tags.current` says whether your latest choices are in it; `GET
+/api/review/groups/{id}/tags` asks again), and the worker works it out again in the
+background once the state has stood still for 2 s (`LAYOUT_QUIET_S`), not while finding
+duplicates, deciding or making a plan, which work it out themselves.
 
 - *What's filed*: the archived copy of each kept content whose file is categorised
   music (the `keeper`, or its only loose copy), not left out or quarantined. A song kept
@@ -2086,7 +2092,7 @@ every drive, with nothing copied yet.
 | **3. Duplicates** | Exact groups, units, atomic items, perceptual hashing and relations, bursts and edits, folder duplicates. Duplicates overview and Folder duplicates screens (read-only, "what we found"). | Scan two overlapping drives; look at "this folder is on both" and similar photos. |
 | **4. Resolution and review** | Rule chains, confidence, explanations, review queue (desktop and phone), bulk actions, spot-checks, undo, rule settings with a diff preview. | Let it auto-resolve, check the summary, do a few minutes of review on your phone. |
 | **5. Music** | Tags, fingerprints, version separation, quality preference, optional AcoustID/MusicBrainz, organization templates, art, playlists, Music screen. | Scan a messy music drive and walk through the before→after view. |
-| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine. Verify job. Mirror job to a second copy. Reports, manifest, archive README. The archive split across several blank disks, and a second copy made of disks of any size. (No tag writing: archived files stay byte-identical to their sources.) | Turn off dry-run on a small approved plan for one drive, then run verify. |
+| **6. Plan, execute, verify** | Layout, pre-flight, plan tree, export, approval and stale-plan handling. Executor with verification, drive-swap planner, quarantine. Verify job. Mirror job to a second copy. Reports, manifest, archive README. The archive split across several blank disks, and a second copy made of disks of any size. (Tags are written into songs' copies only if you switch that on: Settings → Music; otherwise archived files stay byte-identical to their sources.) | Turn off dry-run on a small approved plan for one drive, then run verify. |
 
 ---
 

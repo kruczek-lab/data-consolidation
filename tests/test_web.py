@@ -349,3 +349,4 @@ def test_tag_source_endpoint_checks_the_song_and_version(app, cfg):
     r = c.post("/api/music/tag-source", json={"content_id": 12345, "donor": 0}, headers=H)
     assert r.status_code == 409 and "no other versions" in r.json()["error"]
     assert c.post("/api/music/tag-source", json={"content_id": 1, "donor": None}).status_code == 403  # no CSRF header
+    assert c.get("/api/review/groups/12345/tags").status_code == 404                       # no such song group

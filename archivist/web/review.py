@@ -9,6 +9,7 @@ import json
 from archivist import db
 from archivist.analysis.structure import KIND_LABELS
 from archivist.catalog import NOT_CONTENT
+from archivist.music import layout as music_layout
 from archivist.resolve import choices, engine, rules as R, spotcheck
 from archivist.util import human_bytes
 from archivist.web import duplicates as dup, music as music_views
@@ -126,10 +127,9 @@ def group_card(conn, gid: int) -> dict | None:
                     "dir_id": a.get("root_dir_id"), "files": a.get("n_files"), "bytes": a.get("n_bytes")}
         members.append({**card, **base})
     if g["kind"] == "music":
-        facts = music_views.tag_facts(conn, [int(m["ref"].split(":")[1]) for m in members
-                                             if m["ref"].startswith("content:")])
+        tags = _member_tags(conn, [m["ref"] for m in members])
         for m in members:
-            m["tags"] = facts.get(int(m["ref"].split(":")[1])) if m["ref"].startswith("content:") else None
+            m["tags"] = tags.get(m["ref"])
     choice = db.fetch_one(conn, "SELECT id, ts, actor, summary, bulk_id FROM choice WHERE group_kind=? AND group_key=? "
                                 "AND undone_at IS NULL ORDER BY id DESC LIMIT 1", (g["kind"], g["key"]))
     details = json.loads(g["details"] or "{}")
@@ -148,6 +148,20 @@ def group_card(conn, gid: int) -> dict | None:
                 "keep": g["kind"] in choices.REF_TYPES},
         "choice": choice,
     }
+
+
+def _member_tags(conn, refs: list[str]) -> dict[str, dict | None]:
+    facts = music_views.tag_facts(conn, [int(r.split(":")[1]) for r in refs if r.startswith("content:")])
+    return {r: facts.get(int(r.split(":")[1])) if r.startswith("content:") else None for r in refs}
+
+
+def group_tags(conn, gid: int) -> dict | None:
+    """A song group's kept songs: where each goes in the archive and where its tags come from,
+    for a card waiting for the layout to catch up with your latest choices."""
+    if not conn.execute("SELECT 1 FROM dgroup WHERE id=? AND kind='music'", (gid,)).fetchone():
+        return None
+    refs = [f"{t}:{i}" for t, i in conn.execute("SELECT ref_type, ref_id FROM dgroup_member WHERE group_id=?", (gid,))]
+    return {"current": music_layout.is_current(conn), "tags": _member_tags(conn, refs)}
 
 
 def _rule_text(key: str | None) -> str | None:

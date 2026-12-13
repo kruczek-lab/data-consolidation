@@ -523,7 +523,10 @@ the playlists on drives you've already scanned; the Music screen fills in when i
   **Review** each kept song has **Name and tags from**: automatic (what it lacks, from
   the best match), its own tags only, or a version you pick, whose tags then come first,
   over the song's own. This decides the archive's folders and names; the song's file is
-  copied as it is, unless you switch on the next setting.
+  copied as it is, unless you switch on the next setting. Where songs go is worked out
+  again in the background after your choices (a few seconds with a large library), so
+  Review never waits for it: until then a song's card says *updating after your latest
+  choices* and shows where it was going, then corrects itself.
 - **Writing the tags into the copies** (off unless you switch it on: **Settings → Music
   → Write missing tags into the archived songs**): a song filed by tags it lacked (from
   a version left out for it, an old iTunes library or iTunes' folder names) gets them
