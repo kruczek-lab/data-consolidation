@@ -154,8 +154,8 @@ def generate_music(root: str | Path, *, seed: int = 1, clean: bool = True) -> Da
            expect=f"{a}/{alb} ({y})/1-03 - Stone Bridge.wav", tags_from="itunes",
            note="no tags: only the iTunes library knows it")
     b.song(d, f"{ITM}/Nora Quill/Paper Boats/02 Lantern Song.wav", "pb2", "wav",
-           expect="Nora Quill/Paper Boats (2012)/02 - Lantern Song.wav", tags_from="itunes_folder",
-           note="no tags and not in the library: its iTunes folders name it")
+           expect="Nora Quill/Paper Boats (2012)/02 - Lantern Song.wav", tags_from="version",
+           note="no tags and not in the library: the Mac's AAC of it has the tags")
     for i, (who, title) in enumerate(SUMMER, 1):
         b.song(d, f"{ITM}/Compilations/Summer Mix 2008/{i:02d} {title}.mp3", f"sm{i}", "mp3",
                _t(artist=who, album_artist="Various Artists", album="Summer Mix 2008", title=title, track=i,
@@ -281,6 +281,25 @@ def generate_music(root: str | Path, *, seed: int = 1, clean: bool = True) -> Da
            _t(artist=artist, album_artist=artist, album=album, title="Last Stop", track=5, date=year), via="mp3",
            expect=f"{artist}/{album} ({year})/05 - Last Stop.flac", note="a FLAC made from the PC's MP3")
     T["suggestions"].append({"drive": d, "path": f"Music/{artist}/{album}/05 Last Stop.flac"})
+    # CD rips with no tags and names that say nothing, and MP3s of them on the PC. They share no
+    # name, so they're only probably the same until you say so; once you keep the rips, they
+    # take the MP3s' tags (or failing that, a file name that says what the song is).
+    rips = "Music/Rips/CD 3"
+    b.song(d, f"{rips}/Track01.flac", "dusk1", "flac", expect=f"_Unsorted/laptop/{rips}/Track01.flac", tags_from="",
+           note="a CD rip with no tags")
+    b.song("annpc", f"{MM}/Lia Fenn/Dusk Songs/01 Quiet Harbour.mp3", "dusk1", "mp3",
+           _t(artist="Lia Fenn", album="Dusk Songs", title="Quiet Harbour", track=1, date=2015, genre="Folk"),
+           expect="Lia Fenn/Dusk Songs (2015)/01 - Quiet Harbour.mp3")
+    b.song(d, f"{rips}/Track02.flac", "dusk2", "flac", expect=f"_Unsorted/laptop/{rips}/Track02.flac", tags_from="",
+           note="a CD rip with no tags, and none in its MP3 either")
+    b.song("annpc", f"{MM}/Downloads/Lia Fenn - Low Lamps.mp3", "dusk2", "mp3",
+           expect=f"_Unsorted/annpc/{MM}/Downloads/Lia Fenn - Low Lamps.mp3", tags_from="")
+    T["choose"] = [
+        {"keep": [d, f"{rips}/Track01.flac"], "leave_out": ["annpc", f"{MM}/Lia Fenn/Dusk Songs/01 Quiet Harbour.mp3"],
+         "archive": "Lia Fenn/Dusk Songs (2015)/01 - Quiet Harbour.flac", "tags_from": "version"},
+        {"keep": [d, f"{rips}/Track02.flac"], "leave_out": ["annpc", f"{MM}/Downloads/Lia Fenn - Low Lamps.mp3"],
+         "archive": f"_Unsorted/laptop/{rips}/Lia Fenn - Low Lamps.flac", "tags_from": ""},
+    ]
     hla, hlb, hlt = HL
     for i, title in enumerate(hlt, 1):
         b.song(d, f"Music/{hla}/{hlb}/{i:02d} {title}.mp3", f"hl{i}", "mp3",
@@ -356,8 +375,9 @@ def generate_music(root: str | Path, *, seed: int = 1, clean: bool = True) -> Da
                                "Nora Quill/Paper Boats (2012)/01 - Folded.m4a",
                                "Nora Quill/Paper Boats (2012)/02 - Lantern Song.wav",
                                "Marta Reyes/Night Trains (2009)/03 - Arrivals.flac", "quarantine"]})
-    T["summary"] = {"songs": len(T["songs"]), "unsorted": 2, "compilations": 2, "albums": 7,
-                    "tags_from_itunes": 1, "tags_from_folders": 1, "numbered": 0, "covers": 2, "cues": 1}
+    T["summary"] = {"songs": len(T["songs"]), "unsorted": 5, "compilations": 2, "albums": 8,
+                    "tags_from_itunes": 1, "tags_from_folders": 0, "tags_from_versions": 1,
+                    "names_from_versions": 0, "numbered": 0, "covers": 2, "cues": 1}
     ds.music = T
 
     ds.devices = [

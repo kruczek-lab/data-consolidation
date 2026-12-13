@@ -11,7 +11,7 @@ from archivist.analysis.structure import KIND_LABELS
 from archivist.catalog import NOT_CONTENT
 from archivist.resolve import choices, engine, rules as R, spotcheck
 from archivist.util import human_bytes
-from archivist.web import duplicates as dup
+from archivist.web import duplicates as dup, music as music_views
 from archivist.web.health import _cached
 
 NC = int(NOT_CONTENT)
@@ -125,6 +125,11 @@ def group_card(conn, gid: int) -> dict | None:
                     "label": a.get("label"), "volume_id": a.get("volume_id"), "path": a.get("path"),
                     "dir_id": a.get("root_dir_id"), "files": a.get("n_files"), "bytes": a.get("n_bytes")}
         members.append({**card, **base})
+    if g["kind"] == "music":
+        facts = music_views.tag_facts(conn, [int(m["ref"].split(":")[1]) for m in members
+                                             if m["ref"].startswith("content:")])
+        for m in members:
+            m["tags"] = facts.get(int(m["ref"].split(":")[1])) if m["ref"].startswith("content:") else None
     choice = db.fetch_one(conn, "SELECT id, ts, actor, summary, bulk_id FROM choice WHERE group_kind=? AND group_key=? "
                                 "AND undone_at IS NULL ORDER BY id DESC LIMIT 1", (g["kind"], g["key"]))
     details = json.loads(g["details"] or "{}")

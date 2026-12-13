@@ -340,3 +340,12 @@ def test_folder_compare_rolls_up_whole_folders(app, cfg, worker, dataset):
     folder = next(r for r in rows if r.get("folder"))
     assert folder["folder"] == "Italy" and folder["files"] == 30 and folder["size"] == 300 and folder["in"] == ["Italy", None]
     assert [r.get("file_id") for r in rows if not r.get("folder")] == [99, 100, 101]
+
+
+def test_tag_source_endpoint_checks_the_song_and_version(app, cfg):
+    c = logged_in(app, cfg)
+    r = c.post("/api/music/tag-source", json={"content_id": "x"}, headers=H)
+    assert r.status_code == 400
+    r = c.post("/api/music/tag-source", json={"content_id": 12345, "donor": 0}, headers=H)
+    assert r.status_code == 409 and "no other versions" in r.json()["error"]
+    assert c.post("/api/music/tag-source", json={"content_id": 1, "donor": None}).status_code == 403  # no CSRF header

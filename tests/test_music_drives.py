@@ -245,7 +245,7 @@ def test_covers_cue_sheets_and_player_files(filed):
 def test_the_music_screen(filed):
     conn, _, _ = filed
     s = web_music.summary(conn)
-    assert s["analyzed"] and s["summary"]["songs"] == 32
+    assert s["analyzed"] and s["summary"]["songs"] == 36
     top = web_music.browse(conn, "")
     names = [f["name"] for f in top["folders"]]
     assert names[:2] == ["Compilations", "_Unsorted"] or {"Compilations", "_Unsorted"} <= set(names)
@@ -277,3 +277,32 @@ def test_the_playlist_and_history_screens(filed):
     assert by_name["Night Ferry"]["stars"] is None
     assert by_name["Blue Platform"]["stars"] == 4 and by_name["Blue Platform"]["found"]
     assert web_music.summary(conn)["history"]["songs"] == hist["songs"]
+
+
+# Last: it changes what's decided.
+def test_keeping_a_rip_over_its_mp3_keeps_the_mp3s_tags(filed):
+    """Your situation: the better file has no tags and a name that says nothing. Once you keep
+    it in Review, it's filed and named by the tags (or the file name) of the one left out."""
+    from archivist.resolve import choices
+    from archivist.web import review
+    conn, ds, idx = filed
+    for c in ds.music["choose"]:
+        keep, out = _cid(idx, *c["keep"]), _cid(idx, *c["leave_out"])
+        gid = conn.execute("SELECT m.group_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id WHERE "
+                           "g.kind='music' AND m.ref_type='content' AND m.ref_id=?", (keep,)).fetchone()[0]
+        assert conn.execute("SELECT confidence FROM relation WHERE ? IN (a, b) AND ? IN (a, b)",
+                            (keep, out)).fetchone()[0] == "medium"        # no name in common
+        choices.choose(conn, gid, "keep", [f"content:{keep}"])
+        layout.ensure(conn)
+        assert _place(conn, keep) == c["archive"], c
+        assert (conn.execute("SELECT tags_from FROM music_place WHERE content_id=?", (keep,)).fetchone()[0]
+                or "") == c["tags_from"]
+        assert _place(conn, out) is None
+        card = review.group_card(conn, gid)
+        t = next(m for m in card["members"] if m["ref"] == f"content:{keep}")["tags"]
+        assert t["donor"] == out and t["archive_path"] == f"Music/{c['archive']}"
+    rip = next(x for x in web_music.search(conn, "Quiet Harbour")["songs"] if x["name"].endswith(".flac"))
+    assert rip["from_version"].startswith("title, artist, album, year, genre, track number from another version: ")
+    assert rip["from_version"].endswith("01 Quiet Harbour.mp3") and rip["before"]["path"] == "Music/Rips/CD 3/Track01.flac"
+    named = next(x for x in web_music.search(conn, "Low Lamps")["songs"] if x["name"].endswith(".flac"))
+    assert named["from_version"].startswith("its file name from another version: MP3")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import plistlib
 from datetime import datetime
 
@@ -285,6 +286,160 @@ def test_tags_from_an_old_itunes_library_and_from_itunes_folders(cat):
     assert (s["tags_from_itunes"], s["tags_from_folders"]) == (1, 1)
     row = cat.conn.execute("SELECT content_id, play_count, rating FROM library_track").fetchone()
     assert tuple(row) == (wav, 40, 100)
+
+
+def _versions(cat, kept: int, other: int, kind: str = "transcode", confidence: str = "high", drop: bool = True):
+    """``other`` is another version of ``kept``'s recording (left out for it, unless ``drop`` is False)."""
+    a, b = sorted((kept, other))
+    cat.conn.execute("INSERT INTO relation (a, b, kind, better, confidence) VALUES (?,?,?,?,?)",
+                     (a, b, kind, kept, confidence))
+    if drop:
+        cat.conn.execute("INSERT INTO outcome (content_id, action, better_id, rule) VALUES (?, 'drop', ?, 'x')",
+                         (other, kept))
+
+
+NT_TAGS = {"artist": "Marta Reyes", "album": "Night Trains", "date": "2009", "genre": "Jazz"}
+
+
+def test_a_kept_song_takes_the_tags_it_lacks_from_another_version(cat):
+    """A FLAC rip with no tags is kept over a well-tagged MP3 of it: it's filed and named by
+    the MP3's tags."""
+    flac = cat.file("Laptop", "Rips/CD1/Track03.flac", tags={}, lossless=1)[1]
+    mp3 = cat.file("Old PC", "Music/Marta Reyes/Night Trains/03 Signal Box.mp3",
+                   tags={**NT_TAGS, "title": "Signal Box", "track": "3/4"})[1]
+    _versions(cat, flac, mp3)
+    s = cat.build()
+    p = cat.place(flac)
+    assert cat.path(flac) == "Marta Reyes/Night Trains (2009)/03 - Signal Box.flac"
+    assert (p["tags_from"], p["tags_donor"]) == ("version", mp3)
+    assert json.loads(p["borrowed"]) == {"title": ["version", "Signal Box"], "artist": ["version", "Marta Reyes"],
+                                         "album": ["version", "Night Trains"], "date": ["version", "2009"],
+                                         "genre": ["version", "Jazz"], "track": ["version", "3/4"]}
+    assert cat.place(mp3) is None
+    assert s["tags_from_versions"] == 1
+
+
+def test_only_missing_tags_are_taken_and_all_from_one_version(cat):
+    own = {"artist": "Marta Reyes", "title": "Arrivals"}
+    flac = cat.file("Laptop", "Rips/arrivals.flac", tags=own, lossless=1)[1]
+    sparse = cat.file("A", "m/arrivals.mp3", tags={"artist": "Marta Reyes", "title": "Arrivals", "date": "2010"})[1]
+    full = cat.file("B", "m/03 Arrivals.mp3", tags={**NT_TAGS, "title": "ARRIVALS", "track": "3"})[1]
+    _versions(cat, flac, sparse, kind="same_audio")
+    _versions(cat, flac, full)
+    cat.build()
+    p = cat.place(flac)
+    # The most complete version gives everything missing (its year, not the other's 2010); the
+    # song's own title and artist stay as they are.
+    assert cat.path(flac) == "Marta Reyes/Night Trains (2009)/03 - Arrivals.flac"
+    assert (p["tags_from"], p["tags_donor"]) == ("file", full)
+    assert set(json.loads(p["borrowed"])) == {"album", "date", "genre", "track"}
+
+
+def test_tags_are_not_taken_from_a_version_that_disagrees_or_is_not_certain(cat):
+    flac = cat.file("Laptop", "Rips/a.flac", tags={"artist": "Marta Reyes", "title": "Blue Platform"}, lossless=1)[1]
+    other = cat.file("A", "m/b.mp3", tags={**NT_TAGS, "title": "Night Ferry", "track": "2"})[1]
+    _versions(cat, flac, other)
+    bare = cat.file("Laptop", "Rips/Track09.flac", tags={}, lossless=1)[1]
+    maybe = cat.file("A", "m/09 Salt Air.mp3", tags={"artist": "The Lanterns", "album": "Harbour Lights",
+                                                     "title": "Salt Air"})[1]
+    _versions(cat, bare, maybe, confidence="medium", drop=False)
+    remaster = cat.file("Laptop", "Rips/Track10.flac", data=b"remaster", tags={}, lossless=1)[1]
+    original = cat.file("A", "m/10 Paper Moon.mp3", tags={"artist": "The Lanterns", "title": "Paper Moon"})[1]
+    _versions(cat, remaster, original, kind="remaster", drop=False)
+    cat.build()
+    assert cat.path(flac) == "Marta Reyes/Unknown Album/Blue Platform.flac"
+    assert cat.place(flac)["borrowed"] is None and "disagree" in cat.place(flac)["note"]
+    assert cat.path(bare) == "_Unsorted/Laptop/Rips/Track09.flac" and cat.place(bare)["tags_donor"] is None
+    assert cat.path(remaster) == "_Unsorted/Laptop/Rips/Track10.flac"
+
+
+def test_an_untagged_song_is_named_after_a_version_whose_file_name_says_what_it_is(cat):
+    flac = cat.file("Laptop", "Rips/CD2/Track05.flac", tags={}, lossless=1)[1]
+    mp3 = cat.file("A", "Downloads/Marta Reyes - Last Stop.mp3", tags={})[1]
+    _versions(cat, flac, mp3)
+    s = cat.build()
+    p = cat.place(flac)
+    assert cat.path(flac) == "_Unsorted/Laptop/Rips/CD2/Marta Reyes - Last Stop.flac"
+    assert p["tags_donor"] == mp3 and json.loads(p["borrowed"]) == {"name": ["version", "Marta Reyes - Last Stop.mp3"]}
+    assert s["names_from_versions"] == 1
+
+
+def test_your_choice_of_version_for_the_tags_wins(cat):
+    flac = cat.file("Laptop", "Rips/Track01.flac", tags={"title": "Blue Platfrom"}, lossless=1)[1]
+    a = cat.file("A", "m/01.mp3", tags={**NT_TAGS, "title": "Blue Platform", "track": "1"})[1]
+    b = cat.file("B", "m/01 Blue Platform.mp3", tags={"artist": "M. Reyes", "title": "Blue Platform"})[1]
+    _versions(cat, flac, a)
+    _versions(cat, flac, b)
+    cat.build()
+    assert cat.place(flac)["borrowed"] is None          # the misspelt title disagrees with both
+    cat.conn.execute("INSERT INTO tag_source (content_id, donor_id, ts) VALUES (?, ?, 'now')", (flac, a))
+    cat.build()
+    assert cat.path(flac) == "Marta Reyes/Night Trains (2009)/01 - Blue Platform.flac"
+    assert cat.place(flac)["tags_donor"] == a
+    cat.conn.execute("UPDATE tag_source SET donor_id=0")
+    cat.build()
+    assert cat.path(flac) == "_Unsorted/Laptop/Rips/Track01.flac" and cat.place(flac)["tags_donor"] is None
+
+
+def test_a_version_that_is_kept_too_gives_nothing(cat):
+    mp3 = cat.file("A", "Music/x/05 Last Stop.mp3", tags={**NT_TAGS, "title": "Last Stop", "track": "5"})[1]
+    flac = cat.file("B", "Music/y/05 Last Stop.flac", tags={**NT_TAGS, "title": "Last Stop", "track": "5",
+                                                            "album_artist": "Marta Reyes"}, lossless=1)[1]
+    _versions(cat, flac, mp3, drop=False)          # both archived: each keeps its own tags
+    cat.build()
+    assert cat.place(mp3)["borrowed"] is None and cat.place(flac)["borrowed"] is None
+
+
+def test_a_version_only_probably_the_same_gives_its_tags_once_you_leave_it_out(cat):
+    """'Track03.flac' and '03 Signal Box.mp3' share no name, so they're only probably the same
+    recording. Leaving the MP3 out for the rip in Review settles it."""
+    flac = cat.file("Laptop", "Music/Rips/Track03.flac", tags={}, lossless=1)[1]
+    mp3 = cat.file("Old PC", "Music/Marta Reyes/Night Trains/03 Signal Box.mp3",
+                   tags={**NT_TAGS, "title": "Signal Box", "track": "3"})[1]
+    _versions(cat, flac, mp3, confidence="medium", drop=False)
+    cat.build()
+    assert cat.path(flac) == "_Unsorted/Laptop/Music/Rips/Track03.flac"
+    cat.conn.execute("INSERT INTO outcome (content_id, action, better_id, rule) VALUES (?, 'drop', ?, 'x')", (mp3, flac))
+    cat.build()
+    assert cat.path(flac) == "_Unsorted/Laptop/Music/Rips/Track03.flac"      # the rules' guess isn't enough
+    cat.conn.execute("UPDATE outcome SET rule='user'")
+    cat.build()
+    assert cat.path(flac) == "Marta Reyes/Night Trains (2009)/03 - Signal Box.flac"
+
+
+def test_choosing_the_version_for_the_tags_in_review(cat):
+    from archivist.web import music as web_music, review
+    flac = cat.file("Laptop", "Rips/CD1/Track03.flac", tags={}, lossless=1)[1]
+    mp3 = cat.file("Old PC", "Music/Marta Reyes/Night Trains/03 Signal Box.mp3",
+                   tags={**NT_TAGS, "title": "Signal Box", "track": "3"})[1]
+    stray = cat.file("Old PC", "Music/other.mp3", tags={"title": "Other"})[1]
+    _versions(cat, flac, mp3)
+    gid = cat.conn.execute("INSERT INTO dgroup (kind, key, n_members) VALUES ('music', 'k', 2)").lastrowid
+    for cid, role in ((flac, "best"), (mp3, "lower_quality")):
+        cat.conn.execute("INSERT INTO dgroup_member (group_id, ref_type, ref_id, role) VALUES (?, 'content', ?, ?)",
+                         (gid, cid, role))
+    card = review.group_card(cat.conn, gid)
+    t = next(m for m in card["members"] if m["ref"] == f"content:{flac}")["tags"]
+    assert t["archive_path"] == "Music/Marta Reyes/Night Trains (2009)/03 - Signal Box.flac"
+    assert t["donor"] == mp3 and t["pick"] is None and "artist" in t["taken"]
+    assert t["from_version"].startswith("title, artist, album, year, genre, track number from another version: ")
+    assert t["from_version"].endswith("on Old PC · Music/Marta Reyes/Night Trains/03 Signal Box.mp3")
+    assert next(m for m in card["members"] if m["ref"] == f"content:{mp3}")["tags"] is None   # left out
+    song = web_music.search(cat.conn, "Signal")["songs"][0]
+    assert song["from_version"] == t["from_version"] and song["tags_from"] is None
+
+    web_music.set_tag_source(cat.conn, flac, 0)                   # its own tags only
+    card = review.group_card(cat.conn, gid)
+    t = next(m for m in card["members"] if m["ref"] == f"content:{flac}")["tags"]
+    assert t["pick"] == 0 and t["donor"] is None and t["archive_path"] == "Music/_Unsorted/Laptop/Rips/CD1/Track03.flac"
+    web_music.set_tag_source(cat.conn, flac, None)                # automatic again
+    assert cat.conn.execute("SELECT count(*) FROM tag_source").fetchone()[0] == 0
+    layout.ensure(cat.conn)
+    assert cat.path(flac) == "Marta Reyes/Night Trains (2009)/03 - Signal Box.flac"
+    with pytest.raises(web_music.TagSourceError):
+        web_music.set_tag_source(cat.conn, flac, stray)            # not a version of this song
+    with pytest.raises(web_music.TagSourceError):
+        web_music.set_tag_source(cat.conn, stray, flac)            # has no versions
 
 
 def test_a_layout_saved_by_older_rules_is_worked_out_again(cat, monkeypatch):

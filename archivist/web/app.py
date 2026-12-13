@@ -384,6 +384,23 @@ def create_app(cfg: Config) -> FastAPI:
     def music_player_files():
         return music.player_files(conn())
 
+    @app.post("/api/music/tag-source")
+    def music_tag_source(body: dict = Body(...)):
+        """Which version a kept song's name and tags come from: automatic (null), its own only (0), or one."""
+        c = conn()
+        try:
+            cid = int(body.get("content_id"))
+            donor = body.get("donor")
+            donor = None if donor is None else int(donor)
+        except (TypeError, ValueError):
+            error(400, "Say which song, and which version its tags should come from.")
+        try:
+            music.set_tag_source(c, cid, donor)
+        except music.TagSourceError as e:
+            error(409, str(e))
+        gid = music._group_of(c, cid)
+        return {"group": review.group_card(c, gid) if gid else None}
+
     @app.post("/api/music/template-preview")
     def music_template_preview(body: dict = Body(...)):
         return music.template_preview(body if isinstance(body, dict) else {})

@@ -781,8 +781,15 @@ templates change (the Music screen checks first), so it always follows the revie
   artists making up at least half the songs and no album artist.
 - *Missing tags*: placeholders ("Unknown Artist", "Unknown Album (date)", "Track 1")
   count as missing. A file with no artist, album artist or album takes its tags from an
-  iTunes library that lists it (matched by path), else from iTunes' own
-  `iTunes Music/Artist/Album/1-02 Title` folders. No artist, or neither title nor album:
+  iTunes library that lists it (matched by path). Then the tags it still lacks come from
+  another version of the same recording (`relation` same_audio, transcode or
+  damaged_audio, high confidence or left out by your own choice for it): one version
+  only, the one with the most tags, skipping any whose title, artist, album artist,
+  album, track or disc disagree with the song's (a placeholder title counts as empty).
+  `tag_source` holds your choice per song (a version, or 0 for none), and a song with
+  no tags anywhere whose name says nothing (`Track01`, `05`) takes that version's file
+  name. What was taken is kept in `music_place.borrowed` / `tags_donor`. Failing all
+  that, iTunes' own `iTunes Music/Artist/Album/1-02 Title` folders. No artist, or neither title nor album:
   `_Unsorted/<drive>/<original folder>/<own name>`. Artist and title without album:
   `Artist/Unknown Album/`.
 - *Names*: `<>:"/\|?*` become `_`, control characters go, no trailing dot or space, no

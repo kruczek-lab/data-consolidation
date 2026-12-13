@@ -6,6 +6,7 @@ first whenever the decisions or the folder templates have changed. Nothing is co
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 
 from archivist import db, settings
@@ -16,7 +17,10 @@ from archivist.music import layout, output
 NC = int(NOT_CONTENT)
 STATUS_WORDS = {"album": "Album", "compilation": "Compilation", "loose": "No album", "unsorted": "Unsorted"}
 TAGS_FROM_WORDS = {"file": None, "itunes": "tags from an old iTunes library",
-                   "itunes_folder": "tags from iTunes' own folder names"}
+                   "itunes_folder": "tags from iTunes' own folder names", "version": "tags from another version"}
+FIELD_WORDS = {"title": "title", "artist": "artist", "album_artist": "album artist", "album": "album",
+               "date": "year", "genre": "genre", "track": "track number", "disc": "disc number",
+               "compilation": "compilation", "name": "file name"}
 HOW_WORDS = {"path": "found where the playlist says", "suffix": "found by its folder and file name",
              "tags": "found by its artist and title"}
 
@@ -137,21 +141,64 @@ def _songs(conn, where: str, args: tuple, limit: int = 2000) -> list[dict]:
     copies = dict(conn.execute(
         f"SELECT content_id, count(*) FROM file WHERE content_id IN ({','.join('?' * len(rows))}) "
         f"AND (flags & ?)=0 GROUP BY content_id", (*[r["content_id"] for r in rows], NC)).fetchall()) if rows else {}
+    donors = donor_facts(conn, {r["tags_donor"] for r in rows if r.get("tags_donor")})
     out = []
     for r in rows:
         t = tracks.get(r["content_id"])
         quality = t.quality_words() if t else _plain_quality(r)
+        taken = borrowed_words(r.get("borrowed"))
+        from_version = _from_version(taken, donors.get(r.get("tags_donor")))
+        note = r["note"]
+        if from_version and note:      # said below, with where that version is
+            note = "; ".join(n for n in note.split("; ") if not n.startswith("named after another version")) or None
         out.append({
             "content_id": r["content_id"], "hex": r["blake3"].hex(), "folder": r["folder"], "name": r["name"],
             "title": r["title"], "artist": r["artist"], "album_artist": r["album_artist"], "album": r["album"],
             "year": r["year"], "disc": r["disc"], "track": r["track"], "status": r["status"],
-            "tags_from": TAGS_FROM_WORDS.get(r["tags_from"]), "note": r["note"], "size": r["size"],
+            "tags_from": None if from_version else TAGS_FROM_WORDS.get(r["tags_from"]), "note": note,
+            "from_version": from_version, "size": r["size"],
             "duration_s": r["duration_s"], "quality": quality, "health": r["health"], "clip": bool(r["has_clip"]),
             "before": _before(r["label"], r["dpath"], r["src_name"]),
             "copies": copies.get(r["content_id"], 1),
             "group_id": _group_of(conn, r["content_id"]),
         })
     return out
+
+
+def borrowed_words(raw: str | None) -> dict[str, list[str]]:
+    """{where from: [field names in words]} for what the layout took from elsewhere."""
+    out: dict[str, list[str]] = defaultdict(list)
+    for f, (where, _value) in (json.loads(raw) if raw else {}).items():
+        out[where].append(FIELD_WORDS.get(f, f))
+    return dict(out)
+
+
+def donor_facts(conn, cids: set) -> dict[int, dict]:
+    """Where each version that gave its tags or file name is, and how it sounds."""
+    ids = sorted(c for c in cids if c)
+    if not ids:
+        return {}
+    tracks = AM.load_tracks(conn, ids, with_fp=False)
+    out: dict[int, dict] = {}
+    for r in db.fetch_all(conn,
+            f"SELECT f.content_id, v.label, d.path AS dpath, f.name, am.codec, am.bitrate, am.lossless "
+            f"FROM file f JOIN dir d ON d.id=f.dir_id JOIN volume v ON v.id=f.volume_id "
+            f"LEFT JOIN audio_meta am ON am.content_id=f.content_id "
+            f"WHERE f.content_id IN ({','.join('?' * len(ids))}) AND (f.flags & ?)=0 ORDER BY f.id", (*ids, NC)):
+        if r["content_id"] in out:
+            continue
+        t = tracks.get(r["content_id"])
+        out[r["content_id"]] = {"content_id": r["content_id"], **_before(r["label"], r["dpath"], r["name"]),
+                                "quality": t.quality_words() if t else _plain_quality(r)}
+    return out
+
+
+def _from_version(taken: dict, donor: dict | None) -> str | None:
+    fields = taken.get("version")
+    if not fields or not donor:
+        return None
+    what = "its file name" if fields == ["file name"] else ", ".join(fields)
+    return f"{what} from another version: {donor['quality'] or 'a copy'} on {donor['drive']} · {donor['path']}"
 
 
 def _plain_quality(r: dict) -> str | None:
@@ -324,3 +371,48 @@ def template_preview(templates: dict) -> dict:
             out.append({"kind": kind, "path": "Music/" + "/".join(parts) + "." + ext,
                         "song": f"{values['artist']} – {values['title']}"})
     return {"ok": not errors, "errors": errors, "examples": out}
+
+
+# ── which version a kept song's name and tags come from (Review) ───────────────
+class TagSourceError(ValueError):
+    pass
+
+
+def set_tag_source(conn, cid: int, donor: int | None) -> None:
+    """None: worked out automatically. 0: the song's own tags only. A version: its tags fill the gaps."""
+    gid = _group_of(conn, cid)
+    if gid is None:
+        raise TagSourceError("That song has no other versions any more: duplicates were looked for again. "
+                             "Reload the page.")
+    if donor and (donor == cid or _group_of(conn, donor) != gid):
+        raise TagSourceError("Tags can only come from another version of the same song.")
+    with db.tx(conn):
+        if donor is None:
+            conn.execute("DELETE FROM tag_source WHERE content_id=?", (cid,))
+        else:
+            conn.execute("INSERT INTO tag_source (content_id, donor_id, ts) VALUES (?, ?, datetime('now')) "
+                         "ON CONFLICT(content_id) DO UPDATE SET donor_id=excluded.donor_id, ts=excluded.ts",
+                         (cid, donor))
+        conn.execute("INSERT INTO meta (key, value) VALUES ('tags_rev', '1') "
+                     "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER) + 1")
+
+
+def tag_facts(conn, cids: list[int]) -> dict[int, dict]:
+    """For each kept song: where it will be filed, what was taken from another version, and your choice."""
+    if not cids:
+        return {}
+    layout.ensure(conn)
+    q = ",".join("?" * len(cids))
+    places = {r["content_id"]: r for r in db.fetch_all(
+        conn, f"SELECT content_id, folder, name, tags_donor, borrowed, status FROM music_place "
+              f"WHERE content_id IN ({q})", tuple(cids))}
+    picks = dict(conn.execute(f"SELECT content_id, donor_id FROM tag_source WHERE content_id IN ({q})",
+                              tuple(cids)).fetchall())
+    donors = donor_facts(conn, {p["tags_donor"] for p in places.values() if p["tags_donor"]})
+    out = {}
+    for cid, p in places.items():
+        taken = borrowed_words(p["borrowed"])
+        out[cid] = {"archive_path": f"Music/{p['folder']}/{p['name']}", "unsorted": p["status"] == "unsorted",
+                    "donor": p["tags_donor"], "from_version": _from_version(taken, donors.get(p["tags_donor"])),
+                    "taken": taken.get("version", []), "pick": picks.get(cid)}
+    return out

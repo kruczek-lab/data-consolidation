@@ -2,6 +2,7 @@
   // One group of copies or versions with what was decided (or suggested), why, and buttons to change it.
   // Every member has a Keep / Leave out switch; the buttons below save the choice.
   import { bytes, plural, previewUrl, seconds } from '../format.js';
+  import { api, toast } from '../state.svelte.js';
   import GradeBadge from './GradeBadge.svelte';
   import Thumb from './Thumb.svelte';
 
@@ -30,6 +31,28 @@
     return [m.duration_s ? seconds(m.duration_s) : '', bytes(m.size), m.audio && !m.audio.art ? 'no cover art' : '',
       m.audio?.channels === 1 ? 'mono' : '', m.copies > 1 ? plural(m.copies, 'identical copy', 'identical copies') : '']
       .filter(Boolean).join(' · ');
+  }
+
+  // Songs: which version a kept song's name and tags in the archive come from.
+  let tagNow = $state({});
+  let tagBusy = $state(false);
+  $effect(() => {
+    tagNow = Object.fromEntries(group.members.map((m) => [m.ref, m.tags]));
+  });
+  const cidOf = (m) => Number(m.ref.split(':')[1]);
+  async function setTagSource(m, value) {
+    tagBusy = true;
+    try {
+      const donor = value === 'auto' ? null : Number(value);
+      const r = await api.post('/api/music/tag-source', { content_id: cidOf(m), donor });
+      if (r.group) tagNow = Object.fromEntries(r.group.members.map((x) => [x.ref, x.tags]));
+      toast(donor === null ? 'Worked out automatically again.' : donor === 0 ? 'Only its own tags will be used.'
+        : 'Its missing tags will come from that version.', 'neutral', 4000);
+    } catch (e) {
+      toast(e.message, 'bad');
+    } finally {
+      tagBusy = false;
+    }
   }
 
   // What each switch starts at: the suggestion if there is one, else the decision.
@@ -164,6 +187,24 @@
             <a class="tiny wrap" href="/browse?volume={m.archived.volume_id}&dir={m.archived.dir_id}"><strong>{m.archived.label}</strong> · {m.archived.path}</a>
           {/if}
           {#if m.reason}<span class="tiny reason">{m.reason}</span>{/if}
+          {#if tagNow[m.ref] && p === 'keep'}
+            {@const t = tagNow[m.ref]}
+            <div class="tagsrc stack">
+              <span class="tiny wrap">In the archive: {t.archive_path}</span>
+              {#if t.from_version}<span class="tiny wrap">{t.from_version[0].toUpperCase() + t.from_version.slice(1)}</span>{/if}
+              <label class="tiny row" style="gap:6px">
+                <span>Missing name and tags from</span>
+                <select value={t.pick === null || t.pick === undefined ? 'auto' : String(t.pick)} disabled={busy || tagBusy}
+                  onchange={(e) => setTagSource(m, e.currentTarget.value)}>
+                  <option value="auto">the best matching version (automatic)</option>
+                  <option value="0">nowhere: its own tags only</option>
+                  {#each group.members.filter((o) => o.ref !== m.ref && o.ref.startsWith('content:')) as o (o.ref)}
+                    <option value={String(cidOf(o))}>version {o.number}: {o.audio?.quality || bytes(o.size)}</option>
+                  {/each}
+                </select>
+              </label>
+            </div>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -245,6 +286,17 @@
 <style>
   .rc {
     gap: 14px;
+  }
+  .tagsrc {
+    gap: 4px;
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+  }
+  .tagsrc select {
+    max-width: 100%;
+    font-size: inherit;
   }
   .title {
     font-size: 20px;

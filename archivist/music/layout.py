@@ -39,7 +39,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
 
-from archivist import settings
+from archivist import db, settings
 from archivist.analysis.music import _FEAT, Track, norm
 from archivist.catalog import NOT_CONTENT
 
@@ -233,6 +233,9 @@ class Song:
     out: str = ""
     keep_name: bool = False
     notes: list[str] = field(default_factory=list)
+    borrowed: dict = field(default_factory=dict)   # field -> (where from, value as it was there)
+    donor: int | None = None                        # the version whose tags or file name were taken
+    differ: set = field(default_factory=set)        # versions whose tags disagree with the song's own
 
     @property
     def stem(self) -> str:
@@ -314,6 +317,23 @@ def _from_itunes(s: Song, t: tuple) -> None:
     s.album, s.year, s.genre = clean_album(album), year_of(year), genre or s.genre
     s.disc, s.discs, s.track, s.compilation = disc or None, discs or None, track or None, bool(comp)
     s.tags_from = "itunes"
+    _note_borrowed(s, "itunes", _itunes_raw(t))
+
+
+def _itunes_raw(t: tuple) -> dict:
+    """An iTunes library's tags for a song, as the fields a file's tags have."""
+    name, artist, aa, album, year, genre, disc, discs, track, comp = t
+    raw = {"title": name, "artist": artist, "album_artist": aa, "album": album, "date": year, "genre": genre,
+           "track": track, "disc": f"{disc}/{discs}" if disc and discs else disc, "compilation": "1" if comp else None}
+    return {k: str(v).strip() for k, v in raw.items() if v not in (None, "", 0)}
+
+
+def _note_borrowed(s: Song, where: str, raw: dict) -> None:
+    """Record the fields the song now has from ``where``, for the Music page and for writing
+    them into the archived copy."""
+    for f, v in raw.items():
+        if f in BORROW_FIELDS and _value(s, f):
+            s.borrowed[f] = (where, v)
 
 
 def _from_itunes_folder(s: Song) -> bool:
@@ -341,7 +361,184 @@ def _from_itunes_folder(s: Song) -> bool:
         s.disc = int(m.group(1)) if m.group(1) else None
         s.track = int(m.group(2)) or None
     s.tags_from = "itunes_folder"
+    _note_borrowed(s, "itunes_folder", {"title": title, "artist": artist, "album": album,
+                                        "compilation": "1" if comp else None,
+                                        "disc": str(s.disc) if s.disc else None,
+                                        "track": str(s.track) if s.track else None})
     return True
+
+
+# ── tags from another version of the same recording ───────────────────────────
+# A song is often kept in its best-sounding file (a FLAC rip) while a worse one (an MP3)
+# had the tags. The kept file takes the tags it lacks from one other version, so it's filed
+# and named properly. Only versions certainly of the same recording count: identical sound,
+# a lower-quality copy, or a damaged one, found with high confidence (never a remaster,
+# live version or remix). Only empty fields are filled, all from one version (the one with
+# the most tags), so an album and a track number never come from two different releases;
+# a version whose tags disagree with the song's own gives nothing. Your choice of version in
+# Review (tag_source) overrides this, and its tags then replace the song's own.
+BORROW_FIELDS = ("title", "artist", "album_artist", "album", "date", "genre", "track", "disc", "compilation")
+SAME_RECORDING = ("same_audio", "transcode", "damaged_audio")
+_MEANINGLESS_TITLE = re.compile(r"^(\d+|(track|audio track|piste|titel|pista|untitled|unknown|new recording|"
+                                r"recording|audio)( \d+)?)$")
+
+
+def _value(s: Song, f: str):
+    """The song's value for a tag field, as the layout uses it (empty if missing or a placeholder)."""
+    if f == "title":
+        return "" if _MEANINGLESS_TITLE.match(norm(s.title)) else s.title
+    if f == "date":
+        return s.year
+    if f == "compilation":
+        return s.compilation or None
+    return getattr(s, f)
+
+
+def _set(s: Song, f: str, v: str) -> bool:
+    """Give the song a field's value from a version's tags; False if it doesn't make one."""
+    if f == "title":
+        s.title = clean_title(v)
+    elif f in ("artist", "album_artist"):
+        setattr(s, f, clean_artist(v))
+    elif f == "album":
+        s.album = clean_album(v)
+    elif f == "date":
+        s.year = year_of(v)
+    elif f == "genre":
+        s.genre = v.strip()
+    elif f == "track":
+        s.track = num_of(v)[0]
+    elif f == "disc":
+        s.disc, discs = num_of(v)
+        s.discs = discs or s.discs
+    elif f == "compilation":
+        s.compilation = str(v).strip().lower() in _TRUE
+    return bool(_value(s, f))
+
+
+def _same(f: str, a, b) -> bool:
+    if f == "title":
+        return norm(_FEAT.sub("", str(a))) == norm(_FEAT.sub("", str(b)))
+    if f in ("artist", "album_artist"):
+        return norm(main_artist(str(a))) == norm(main_artist(str(b)))
+    if f in ("track", "disc"):
+        return num_of(a)[0] == num_of(b)[0]
+    return norm(str(a)) == norm(str(b))
+
+
+def _version_tags(conn, cids: set[int], itunes: dict[int, tuple]) -> dict[int, dict]:
+    """The tags of each version, as found in its file (or else in an old iTunes library)."""
+    out: dict[int, dict] = {}
+    ids = sorted(cids)
+    for i in range(0, len(ids), 900):
+        chunk = ids[i:i + 900]
+        for r in db.fetch_all(conn, "SELECT am.content_id, am.title, am.artist, am.album_artist, am.album, am.date, am.genre, "
+                               "am.track, am.disc, am.compilation, aa.tags_json FROM audio_meta am LEFT JOIN "
+                               "audio_analysis aa ON aa.content_id=am.content_id WHERE am.content_id IN "
+                               f"({','.join('?' * len(chunk))})", chunk):
+            raw = {k: str(r[k]).strip() for k in BORROW_FIELDS if r.get(k) not in (None, "")}
+            extra = _extra_tags(r["tags_json"])
+            aa = extra.get("albumartist") or extra.get("album artist")
+            if aa and "album_artist" not in raw:
+                raw["album_artist"] = str(aa).strip()
+            comp = extra.get("itunescompilation") or extra.get("tcmp")
+            if comp and "compilation" not in raw:
+                raw["compilation"] = str(comp).strip()
+            if raw.get("disc") and "/" not in raw["disc"]:
+                total = extra.get("totaldiscs") or extra.get("disctotal")
+                if total:
+                    raw["disc"] = f"{raw['disc']}/{total}"
+            out[r["content_id"]] = {k: v for k, v in raw.items() if v}
+    for cid in ids:
+        if not any(out.get(cid, {}).get(k) for k in ("title", "artist", "album")) and cid in itunes:
+            out[cid] = _itunes_raw(itunes[cid])
+    return out
+
+
+def _versions(conn, kept: set[int]) -> tuple[dict[int, list[int]], dict[int, int]]:
+    """For each kept song, the versions left out that it may take tags from automatically, and
+    your choices of version (0: none). A version counts when it's certainly the same recording, or
+    when you left it out for this song yourself (a rip called 'Track01.flac' and a tagged MP3
+    of it share no name, so they're only probably the same until you say so)."""
+    yours = {(c, b) for c, b in conn.execute("SELECT content_id, better_id FROM outcome WHERE action='drop' "
+                                             "AND rule='user'")}
+    auto: dict[int, set[int]] = defaultdict(set)
+    for a, b, conf in conn.execute(f"SELECT a, b, confidence FROM relation WHERE kind IN "
+                                   f"({','.join('?' * len(SAME_RECORDING))})", SAME_RECORDING):
+        for mine, other in ((a, b), (b, a)):
+            if mine in kept and other not in kept and (conf == "high" or (other, mine) in yours):
+                auto[mine].add(other)
+    picks = {cid: donor for cid, donor in conn.execute("SELECT content_id, donor_id FROM tag_source") if cid in kept}
+    return {cid: sorted(v) for cid, v in auto.items()}, picks
+
+
+def _borrow(s: Song, cands: list[int], pick: int | None, tags: dict[int, dict]) -> None:
+    """Fill the song's missing tags from one version (see above)."""
+    had = bool(s.artist or s.album_artist or s.album)
+    _borrow_from(s, cands, pick, tags)
+    if s.donor is not None and (not had or pick) and any(f in s.borrowed and s.borrowed[f][0] == "version"
+                                                         for f in ("artist", "album_artist", "album")):
+        s.tags_from = "version"
+
+
+def _borrow_from(s: Song, cands: list[int], pick: int | None, tags: dict[int, dict]) -> None:
+    if pick == 0:
+        return
+    if pick is not None:
+        raw = tags.get(pick, {})
+        took = {f: v for f, v in raw.items() if f in BORROW_FIELDS and _set(s, f, v)}
+        if took:
+            s.donor = pick
+            for f, v in took.items():
+                s.borrowed[f] = ("version", v)
+        return
+    best = None
+    disagree = False
+    for cid in cands:
+        raw = tags.get(cid, {})
+        if any(raw.get(f) and _value(s, f) and not _same(f, raw[f], _value(s, f))
+               for f in ("title", "artist", "album_artist", "album", "track", "disc")):
+            s.differ.add(cid)
+            disagree = True
+            continue
+        fills = [f for f in BORROW_FIELDS if raw.get(f) and not _value(s, f)]
+        if not fills:
+            continue
+        rank = (sum(1 for f in BORROW_FIELDS if raw.get(f)), len(fills), -cid)
+        if best is None or rank > best[0]:
+            best = (rank, cid, raw, fills)
+    if best is None:
+        if disagree:
+            s.notes.append("its other versions' tags disagree with its own, so none were taken")
+        return
+    _, cid, raw, fills = best
+    took = {f: raw[f] for f in fills if _set(s, f, raw[f])}
+    if took:
+        s.donor = cid
+        for f, v in took.items():
+            s.borrowed[f] = ("version", v)
+
+
+def _version_names(conn, cids: set[int]) -> dict[int, list[str]]:
+    """The file names each version has, for songs with no tags in any version."""
+    out: dict[int, list[str]] = defaultdict(list)
+    ids = sorted(cids)
+    for i in range(0, len(ids), 900):
+        chunk = ids[i:i + 900]
+        for cid, name in conn.execute(f"SELECT content_id, name FROM file WHERE content_id IN "
+                                      f"({','.join('?' * len(chunk))}) AND (flags & ?)=0 ORDER BY id", (*chunk, NC)):
+            if name not in out[cid]:
+                out[cid].append(name)
+    return out
+
+
+def _says_nothing(name: str) -> bool:
+    """'Track01.flac', '05.wav', 'Audio Track 3.mp3': a name that doesn't say what the song is."""
+    stem = name.rsplit(".", 1)[0] if "." in name[1:] else name
+    words = norm(re.sub(r"(?<=[^\W\d_])(?=\d)", " ", stem.replace("_", " ")))
+    m = _TRACK_PREFIX.match(words + " ")
+    rest = words[m.end():].strip() if m else words
+    return not rest or bool(_MEANINGLESS_TITLE.match(rest)) or bool(_MEANINGLESS_TITLE.match(words))
 
 
 def _compilation_folders(conn) -> set[tuple]:
@@ -390,14 +587,17 @@ def build(conn, *, meta_key: str | None = None) -> dict:
     tpl = templates(conn)
     songs = _load_songs(conn)
     itunes = _itunes_tags(conn)
+    auto, picks = _versions(conn, {s.cid for s in songs})
+    tags = _version_tags(conn, {d for ds in auto.values() for d in ds} | {d for d in picks.values() if d}, itunes)
     for s in songs:
-        # A file with no artist or album of its own: an old iTunes library may know it, or
-        # iTunes' own folders say it.
+        # A file with no artist or album of its own: an old iTunes library may know it.
+        # Then the tags it still lacks may come from another version of the same recording,
+        # and failing all that, iTunes' own folders may say what it is.
+        if not (s.artist or s.album_artist or s.album) and s.cid in itunes:
+            _from_itunes(s, itunes[s.cid])
+        _borrow(s, auto.get(s.cid, []), picks.get(s.cid), tags)
         if not (s.artist or s.album_artist or s.album):
-            if s.cid in itunes:
-                _from_itunes(s, itunes[s.cid])
-            else:
-                _from_itunes_folder(s)
+            _from_itunes_folder(s)
     comp_dirs = _compilation_folders(conn)
 
     # The artist an album is filed under, when its songs have no album artist.
@@ -462,10 +662,27 @@ def build(conn, *, meta_key: str | None = None) -> dict:
             s.folder, s.out = "/".join(parts[:-1]), parts[-1] + (f".{s.ext}" if s.ext else "")
             s.year = year
             s.album = album_name if s.status != "loose" else ""
-    for s in placed:
-        if s.status == "unsorted":
-            s.folder = "/".join([UNSORTED, clean_name(s.label)] + [clean_name(p) for p in s.dpath.split("/") if p])
-            s.out = clean_name(s.name, MAX_NAME + 20)
+    unsorted = [s for s in placed if s.status == "unsorted"]
+    blank = [s for s in unsorted if _says_nothing(s.name) and picks.get(s.cid) != 0]
+    names = _version_names(conn, {d for s in blank for d in ([picks[s.cid]] if picks.get(s.cid) else
+                                                             auto.get(s.cid, []))})
+    for s in unsorted:
+        s.folder = "/".join([UNSORTED, clean_name(s.label)] + [clean_name(p) for p in s.dpath.split("/") if p])
+        s.out = clean_name(s.name, MAX_NAME + 20)
+    for s in blank:
+        # No tags in any version, and a file name that says nothing ('Track01.flac'): another
+        # version's file name may say what it is.
+        for d in ([picks[s.cid]] if picks.get(s.cid) else auto.get(s.cid, [])):
+            if d in s.differ:
+                continue
+            better = next((n for n in names.get(d, []) if not _says_nothing(n)), None)
+            if better:
+                stem = better.rsplit(".", 1)[0] if "." in better[1:] else better
+                s.out = clean_name(stem + (f".{s.ext}" if s.ext else ""), MAX_NAME + 20)
+                s.donor = d
+                s.borrowed["name"] = ("version", better)
+                s.notes.append(f"named after another version: {better}")
+                break
 
     # Cue sheets travel with the file they describe, which keeps its own name.
     extras: list[tuple] = []
@@ -485,10 +702,13 @@ def build(conn, *, meta_key: str | None = None) -> dict:
                     break
             if target is None:
                 continue
-            if target.status != "unsorted":
+            if target.status != "unsorted" or "name" in target.borrowed:
                 target.out = clean_name(target.name, MAX_NAME + 20)
                 target.keep_name = True
+                target.notes = [n for n in target.notes if not n.startswith("named after another version")]
                 target.notes.append("keeps its name: its cue sheet refers to it")
+                if target.borrowed.pop("name", None) and not target.borrowed:
+                    target.donor = None
             extras.append((cue_cid, cue_fid, "cue", target.folder, clean_name(cue_name, MAX_NAME + 20),
                            f"describes {target.name}"))
 
@@ -510,6 +730,9 @@ def build(conn, *, meta_key: str | None = None) -> dict:
         "unsorted_folders": len({s.folder for s in placed if s.status == "unsorted"}),
         "tags_from_itunes": sum(1 for s in placed if s.tags_from == "itunes"),
         "tags_from_folders": sum(1 for s in placed if s.tags_from == "itunes_folder"),
+        "tags_from_versions": sum(1 for s in placed if any(w == "version" and f != "name"
+                                                           for f, (w, _v) in s.borrowed.items())),
+        "names_from_versions": sum(1 for s in placed if "name" in s.borrowed),
         "numbered": numbered,
         "covers": sum(1 for e in extras if e[2] == "cover"),
         "cues": sum(1 for e in extras if e[2] == "cue"),
@@ -520,9 +743,11 @@ def build(conn, *, meta_key: str | None = None) -> dict:
         conn.execute("DELETE FROM music_place")
         conn.executemany(
             "INSERT INTO music_place (content_id, file_id, folder, name, album_key, status, tags_from, artist, "
-            "album_artist, album, year, disc, discs, track, title, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "album_artist, album, year, disc, discs, track, title, note, borrowed, tags_donor) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(s.cid, s.fid, s.folder, s.out, s.key, s.status, s.tags_from, s.artist or None, s.folder_artist or None,
-              s.album or None, s.year, s.disc, s.discs, s.track, s.title or None, "; ".join(s.notes) or None)
+              s.album or None, s.year, s.disc, s.discs, s.track, s.title or None, "; ".join(s.notes) or None,
+              json.dumps({f: list(v) for f, v in s.borrowed.items()}) if s.borrowed else None, s.donor)
              for s in placed])
         conn.execute("DELETE FROM music_extra")
         conn.executemany("INSERT OR IGNORE INTO music_extra (content_id, file_id, role, folder, name, note) "
@@ -721,13 +946,14 @@ def _playlist_names(conn) -> tuple[list[tuple], dict]:
 
 # ── keeping it current ─────────────────────────────────────────────────────────
 # Raise this when the naming rules change, so a layout saved by older code is worked out again.
-RULES = 2
+RULES = 3
 
 
 def state_key(conn) -> str:
     """Changes whenever something the layout depends on does, including these rules."""
-    meta = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('decisions_rev', 'analyzed_rev')").fetchall())
-    return (f"r{RULES}|{meta.get('decisions_rev', '')}|{meta.get('analyzed_rev', '')}|"
+    meta = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('decisions_rev', 'analyzed_rev', 'tags_rev')"
+                             ).fetchall())
+    return (f"r{RULES}|{meta.get('decisions_rev', '')}|{meta.get('analyzed_rev', '')}|{meta.get('tags_rev', '')}|"
             + json.dumps(templates(conn), sort_keys=True))
 
 

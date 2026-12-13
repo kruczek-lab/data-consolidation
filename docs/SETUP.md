@@ -508,6 +508,20 @@ the playlists on drives you've already scanned; the Music screen fills in when i
   `Music/_Unsorted/<drive>/<original folder>/`. WAV files from an old iTunes folder get
   their tags from the iTunes library, and files in iTunes' own `iTunes Music/Artist/
   Album/` folders from those folder names.
+- **Tags from another version**: when the kept song is the better-sounding one but has
+  fewer tags (a FLAC rip called `Track03.flac` kept over a well-tagged MP3 of it), the
+  tags it lacks are taken from the version left out, so it's filed and named as the MP3
+  would have been. Its own tags are never changed: only empty ones are filled, all from
+  one version, and only from a version that's certainly the same recording (identical
+  sound, a lower-quality copy or a damaged copy; never a remaster, live take or remix).
+  A version whose tags disagree with the song's gives nothing. A song with no tags
+  anywhere and a name that says nothing takes the other version's file name if that
+  one says what it is. Two files that share no name (`Track03.flac`, `03 Signal
+  Box.mp3`) are only *probably* the same until you keep one of them in **Review**; then
+  the same applies. Each song on the Music screen says what it took and from where
+  (*title, artist, album from another version: MP3, 192 kbit/s on “Old PC” · …*), and in
+  **Review** each kept song has **Missing name and tags from**: automatic, nowhere (its
+  own tags only), or a version you pick.
 - **Playlists**: `.m3u`, `.pls`, `.wpl`, `.xspf` files and iTunes playlists, rebuilt to
   point at the kept songs (an MP3 left out for its FLAC plays the FLAC). Old Windows
   paths like `C:\Users\Ann\Music\...` are found on whichever drive has the song. Each

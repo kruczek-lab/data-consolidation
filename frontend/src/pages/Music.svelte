@@ -429,6 +429,7 @@
     </div>
     {#if showFolder}<span class="tiny wrap">Music/{song.folder}/</span>{/if}
     <span class="tiny muted wrap">From {song.before.drive} · {song.before.path}</span>
+    {#if song.from_version}<span class="tiny wrap">{song.from_version[0].toUpperCase() + song.from_version.slice(1)}</span>{/if}
     {#if song.tags_from || song.note || song.group_id}
       <span class="tiny wrap">
         {[song.tags_from, song.note].filter(Boolean).join('; ')}{#if song.group_id}{song.tags_from || song.note ? ' · ' : ''}<a href="/review?group={song.group_id}">other files of this song</a>{/if}
