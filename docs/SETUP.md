@@ -578,7 +578,8 @@ the playlists on drives you've already scanned; the Music screen fills in when i
   iTunes libraries, which are saved as `Music/_Playlists/library-history.csv`.
 - **Not archived**: old iTunes, Windows Media Player and Winamp databases and artwork
   caches. They're read, then left behind, unless you tick **Keep old player files** in
-  **Settings → Music**.
+  **Settings → Music**. A player's copy of an album's art never gets a real picture left
+  out as "a copy of it": an album's `Folder.jpg` is kept, and goes with the album.
 
 The folder names can be changed in **Settings → Music**: two templates (albums and
 compilations) with examples that update as you type.

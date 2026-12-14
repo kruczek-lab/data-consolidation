@@ -814,7 +814,11 @@ duplicates, deciding or making a plan, which work it out themselves.
   that file keeps its own name. Old player files (`.itl`, `.itc`, `.itdb`, `.wmdb`,
   iTunes library XML, WMP `AlbumArt_*` and `AlbumArtSmall.jpg`, Winamp `Plugins/ml`
   databases) are listed in `music_extra`; the plan leaves them out unless
-  `music_keep_player_files` is on.
+  `music_keep_player_files` is on. So a picture whose every copy is such a WMP art file
+  takes no part in deciding similar pictures (`player_art_only`): the others are decided
+  without it, and it's kept as it is (reason `player_art`). Before this, an album's
+  `Folder.jpg` (the same bytes as its WMP art) could be left out as a re-save of WMP art
+  of the same name on another drive, which the plan left out too.
 - *Playlists*: M3U/M3U8 (code page 1252 when not UTF-8), PLS, WPL/ZPL, ASX (with a
   fallback for not-quite-XML), XSPF, iTunes XML (via `plistlib`; the library, built-in
   and folder lists skipped, smart lists kept as saved) and Winamp's `playlists.xml` for
@@ -939,6 +943,12 @@ Archive/
   better copy of the same picture or song is in it, or be an old player's file. If
   anything else is missing, the plan carries an error and can't be approved: that
   would be a bug, and the screen says so.
+- **The safety net before it.** A loose copy left out for a better one is set aside
+  while the plan is built. Afterwards, any whose chain of better copies reaches nothing
+  in the plan is archived after all, nearest the better end first (so of a chain only
+  one copy comes back), and the pre-flight lists them (*left-out copies archived after
+  all*). The decisions shouldn't allow it; this makes sure a mistake there costs space,
+  not files.
 - **Pre-flight**, in order of importance: how many archive disks the plan needs, and how
   many more to register (each keeps a margin of 5% of the disk + 10 GB free, in
   Settings; see *Several archive disks* below); files bigger than a whole disk; files
@@ -1602,6 +1612,8 @@ CREATE TABLE spot_check (id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, rule
 -- (one JSON rule set per version); identical files' keepers are in `keeper`, and drop /
 -- quarantine / keep_flagged per content in `outcome`. Migration 0014 adds dgroup.doubt
 -- (why a suggestion asks, for the Review filters) and an index on dgroup(kind, key).
+-- Migration 0015 changes no table: it marks the decisions as not made yet, so the worker
+-- makes them again with the rule for old players' album art (§4.6, Companions).
 
 -- ───────────── Music ─────────────
 CREATE TABLE album (id INTEGER PRIMARY KEY, album_artist TEXT, title TEXT, year INTEGER,

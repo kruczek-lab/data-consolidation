@@ -703,6 +703,8 @@ class Resolver:
         info = self._pics(ids)
         never = {r[0] for r in self.conn.execute(
             "SELECT m.ref_id FROM dgroup_member m JOIN dgroup g ON g.id=m.group_id WHERE g.kind IN ('burst','edit')")}
+        from archivist.music.layout import player_art_only
+        caches = player_art_only(self.conn, ids)
         for g in groups:
             pics = [info.get(c) or Pic(c) for c in members[g["id"]]]
             if len(pics) < 2:
@@ -720,10 +722,45 @@ class Resolver:
                      for r in json.loads(g["details"] or "{}").get("relations", [])]
             refs = [("content", p.id) for p in pics]
             choice, partial = self.choice_for(g["kind"], g["key"], refs)
-            dec = decide_versions(g["kind"], pics, edges, self.rules, never_drop=never, choice=choice,
-                                  partial=partial, gid=g["id"], key=g["key"])
+            cached = [p for p in pics if p.id in caches]
+            if cached:
+                dec = self._with_player_art(g, [p for p in pics if p.id not in caches], cached, edges, never,
+                                            choice, partial)
+            else:
+                dec = decide_versions(g["kind"], pics, edges, self.rules, never_drop=never, choice=choice,
+                                      partial=partial, gid=g["id"], key=g["key"])
             self.groups[g["id"]] = dec
             self._drop_outcomes(dec, g["id"])
+
+    def _with_player_art(self, g: dict, pics: list[Pic], cached: list[Pic], edges: list[Edge], never, choice,
+                         partial) -> Decision:
+        """A group with old media players' copies of album art in it. Those caches are left out of
+        the archive (unless you keep old players' files), so another version is never left out
+        for one of them: the versions are decided without them, and they're kept as they are."""
+        ids = {p.id for p in pics}
+        if len(pics) >= 2:
+            mine = {r: v for r, v in (choice or {}).items() if _ref(r)[1] in ids} or None
+            dec = decide_versions(g["kind"], pics, [e for e in edges if e.a in ids and e.b in ids], self.rules,
+                                  never_drop=never, choice=mine, partial=partial, gid=g["id"], key=g["key"])
+        else:
+            dec = Decision(gid=g["id"], kind=g["kind"], key=g["key"], decided_by="player_art")
+            for i, p in enumerate(pics):
+                dec.members[("content", p.id)] = Member(("content", p.id), decision=_health_decision("keep", p.health),
+                                                        rank=i, reason_code="best", reason="Kept")
+            dec.text = ("Kept. The other versions are only old media players' copies of the album art, archived only "
+                        "if you keep old players' files (Settings → Music)." if pics else
+                        "These are only old media players' copies of album art, archived only if you keep old "
+                        "players' files (Settings → Music).")
+        for i, p in enumerate(cached, len(pics)):
+            dec.members[("content", p.id)] = Member(
+                ("content", p.id), decision=_health_decision("keep", p.health), rank=i, reason_code="player_art",
+                reason="An old media player's copy of the album art: archived only if you keep old players' files")
+        if not pics:
+            dec.members[("content", cached[0].id)].reason_code = "best"
+        elif len(pics) >= 2:
+            dec.text += (" The old media players' copies of the album art are archived only if you keep old players' "
+                         "files (Settings → Music).")
+        return dec
 
     def _pics(self, ids: set[int]) -> dict[int, Pic]:
         out = {}

@@ -176,7 +176,8 @@ def _rule_text(key: str | None) -> str | None:
         return R.RULES[key]["label"]
     if key in R.DROP_KINDS:
         return R.DROP_KINDS[key]["label"] + " left out"
-    return {"keep_all": "Not certain: everything kept", "never_drop": "Bursts and edits are always kept"}.get(key, key)
+    return {"keep_all": "Not certain: everything kept", "never_drop": "Bursts and edits are always kept",
+            "player_art": "Old players' album art isn't compared"}.get(key, key)
 
 
 # ── the queue, its filters, and accepting everything shown ───────────────────────

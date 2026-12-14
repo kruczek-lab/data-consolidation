@@ -34,7 +34,7 @@ from archivist.plan.names import Namer, safe_name, stem_key, units
 from archivist.util import now_iso
 
 NC = int(NOT_CONTENT)
-RULES = 1                      # raise when the plan's rules change, so older plans count as stale
+RULES = 2                      # raise when the plan's rules change, so older plans count as stale
 TOP = {"music": "Music", "photos": "Photos", "files": "Files", "quarantine": "_Quarantine"}
 ORDER = {"music": 0, "photos": 1, "files": 2, "quarantine": 3}
 RESERVED = ["README.txt", "_Archivist/manifest.csv.gz", "_Quarantine/QUARANTINE.html"]
@@ -318,12 +318,17 @@ class Builder:
         photo_units = {r[0] for r in conn.execute(
             "SELECT DISTINCT f.unit_id FROM file f JOIN volume v ON v.id=f.volume_id WHERE v.role='source' "
             "AND f.unit_id IS NOT NULL AND f.category IN ('photo', 'camera_video')")}
+        def put(row, single):
+            self._put_loose(row, single, outcome, oldest, photo_units, dates, photo_entries)
+
         n = 0
-        for fid, vol, did, name, size, mtime, cid, cat, unit in conn.execute(
+        left: dict[int, list[tuple]] = defaultdict(list)     # left out as a copy of a better one: kept aside
+        for row in conn.execute(
                 "SELECT f.id, f.volume_id, f.dir_id, f.name, f.size, f.mtime_ns, f.content_id, f.category, f.unit_id "
                 "FROM file f JOIN volume v ON v.id=f.volume_id WHERE v.role='source' AND f.atomic_item_id IS NULL "
                 "AND (f.flags & ?)=0 AND (f.content_id IS NOT NULL OR f.hash_state IN ('partial', 'pending_reconnect')) "
                 "ORDER BY f.volume_id, f.dir_id, f.id", (NC,)):
+            fid, vol, did, name, size, mtime, cid, cat, unit = row
             n += 1
             if n % 20000 == 0:
                 self.check()
@@ -343,41 +348,69 @@ class Builder:
                     single = False                   # empty files: each keeps its place
                 action = outcome.get(cid)
                 if action == "drop":
-                    if single:
-                        self.skipped["duplicate"] += 1
-                        self.skipped_bytes["duplicate"] += size
+                    left[cid].append((row, single))
                     continue
                 if action == "quarantine":
                     parts, fname, why = self._parts("_Quarantine", vol, self._dpath.get(did, ""), name)
                     self.cands.append(Cand(fid, cid, size, oldest.get(cid, mtime), "quarantine", vol, did, parts,
                                            fname, self._original(vol, did, name), single=single, renamed=why))
                     continue
-            flagged = cid is not None and outcome.get(cid) == "keep_flagged"
-            when = oldest.get(cid, mtime) if cid else mtime
-            pv, pp = self.place(did)
-            is_photo = cat in ("photo", "camera_video") or (unit is not None and unit in photo_units)
-            if is_photo and self.settings["photo_layout"] != "origin":
-                c = Cand(fid, cid, size, when, "photos", vol, did, [], safe_name(name)[0],
-                         self._original(vol, did, name), single=single, flagged=flagged, unit=unit)
-                c.renamed = safe_name(name)[1]
-                key = len(self.cands)
-                self.cands.append(c)
-                low = [s.casefold() for s in pp.split("/") if s]
-                photo_entries.append(P.Entry(
-                    key, pv, self.labels.get(pv, str(pv)), [s for s in pp.split("/") if s],
-                    dates.get(cid) or P.file_date(name), P.mtime_date(when),
-                    camera=any(s in CAMERA_DIRS or P._DCF.match(s) for s in low), unit=unit, cid=cid))
-                continue
-            section = "photos" if is_photo else "files"
-            parts, fname, why = self._parts(TOP[section], pv, pp, name)
-            self.cands.append(Cand(fid, cid, size, when, section, vol, did, parts, fname,
-                                   self._original(vol, did, name), single=single, flagged=flagged, renamed=why))
+            put(row, single)
+        # A copy left out for a better one is archived after all if that better one isn't in the plan
+        # (a safety net: the decisions shouldn't allow it). The copies nearest the better end go first.
+        self.rescued: list[str] = []
+        if left:
+            better = dict(conn.execute("SELECT content_id, better_id FROM outcome WHERE action='drop'").fetchall())
+            placed = {c.content_id for c in self.cands if c.content_id is not None}
+            while True:
+                chains = {cid: _chain(cid, better) for cid in left}
+                lost = {cid for cid, ch in chains.items() if not placed.intersection(ch)}
+                if not lost:
+                    break
+                first = [cid for cid in lost if not lost.intersection(chains[cid])] or sorted(lost)[:1]
+                for cid in first:
+                    rows = left.pop(cid)
+                    for row, single in rows:
+                        put(row, single)
+                    placed.add(cid)
+                    r = rows[0][0]
+                    self.rescued.append(self._original(r[1], r[2], r[3]))
+            for rows in left.values():
+                for (row, single) in rows:
+                    if single:
+                        self.skipped["duplicate"] += 1
+                        self.skipped_bytes["duplicate"] += row[4]
         self.check()
         _unit_dates(photo_entries, self._still_dated)
         self._count_left_out()
         self._name(photo_entries)
         self._disks()
         return self
+
+    def _put_loose(self, row: tuple, single: bool, outcome: dict, oldest: dict, photo_units: set,
+                   dates: dict, photo_entries: list) -> None:
+        """A loose file that's archived: into Photos (sorted by date, unless you chose otherwise) or Files."""
+        fid, vol, did, name, size, mtime, cid, cat, unit = row
+        flagged = cid is not None and outcome.get(cid) == "keep_flagged"
+        when = oldest.get(cid, mtime) if cid else mtime
+        pv, pp = self.place(did)
+        is_photo = cat in ("photo", "camera_video") or (unit is not None and unit in photo_units)
+        if is_photo and self.settings["photo_layout"] != "origin":
+            c = Cand(fid, cid, size, when, "photos", vol, did, [], safe_name(name)[0],
+                     self._original(vol, did, name), single=single, flagged=flagged, unit=unit)
+            c.renamed = safe_name(name)[1]
+            key = len(self.cands)
+            self.cands.append(c)
+            low = [s.casefold() for s in pp.split("/") if s]
+            photo_entries.append(P.Entry(
+                key, pv, self.labels.get(pv, str(pv)), [s for s in pp.split("/") if s],
+                dates.get(cid) or P.file_date(name), P.mtime_date(when),
+                camera=any(s in CAMERA_DIRS or P._DCF.match(s) for s in low), unit=unit, cid=cid))
+            return
+        section = "photos" if is_photo else "files"
+        parts, fname, why = self._parts(TOP[section], pv, pp, name)
+        self.cands.append(Cand(fid, cid, size, when, section, vol, did, parts, fname,
+                               self._original(vol, did, name), single=single, flagged=flagged, renamed=why))
 
     # ── which archive disk ─────────────────────────────────────────────────────
     def _disks(self) -> None:
@@ -576,6 +609,12 @@ def build_plan(conn: sqlite3.Connection, check=None) -> int:
                                "report it, with these examples.",
                        "count": len(lost), "examples": lost[:EXAMPLES]})
         summary["unaccounted"] = len(lost)
+    if b.rescued:
+        pre.append({"key": "rescued", "level": "info", "title": f"{len(b.rescued):,} left-out copies archived after all",
+                    "text": "These were decided to be copies of a better version, but that version isn't in the "
+                            "plan (an old media player's file you chose not to keep, for example). So they're "
+                            "archived, to lose nothing.",
+                    "count": len(b.rescued), "examples": b.rescued[:EXAMPLES]})
     approved = conn.execute("SELECT id FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
     with db.tx(conn):
         old = [r[0] for r in conn.execute("SELECT id FROM plan WHERE state='ready'")]
@@ -599,6 +638,15 @@ def build_plan(conn: sqlite3.Connection, check=None) -> int:
     return pid
 
 
+def _chain(cid: int, better: dict[int, int]) -> list[int]:
+    """The copies a left-out content was left out for: its better one, that one's better one, and so on."""
+    out, x = [], better.get(cid)
+    while x is not None and x not in out and len(out) < 50:
+        out.append(x)
+        x = better.get(x)
+    return out
+
+
 def unaccounted(conn: sqlite3.Connection, b: Builder) -> list[str]:
     """The no-loss check: every content found on a source drive is in the plan (maybe
     flagged or quarantined), or left out only because a better copy of it is in the plan,
@@ -613,10 +661,7 @@ def unaccounted(conn: sqlite3.Connection, b: Builder) -> list[str]:
             "GROUP BY f.content_id", (NC,)):
         if cid in placed or cid in b.player_only:
             continue
-        x, steps = better.get(cid), 0
-        while x is not None and x not in placed and steps < 50:
-            x, steps = better.get(x), steps + 1
-        if x is None or x not in placed:
+        if not placed.intersection(_chain(cid, better)):
             out.append(b._original(vol, did, name))
     for fid, vol, did, name in conn.execute(
             "SELECT f.id, f.volume_id, f.dir_id, f.name FROM file f JOIN volume v ON v.id=f.volume_id "

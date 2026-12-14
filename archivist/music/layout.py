@@ -875,6 +875,23 @@ def _covers(conn, songs: list[Song], buckets: dict[str, list[Song]]) -> list[tup
     return rows
 
 
+# Windows Media Player's copies of an album's art, next to the songs (a file ``f``).
+PLAYER_ART_SQL = "(lower(f.name) = 'albumartsmall.jpg' OR lower(f.name) GLOB 'albumart_{*}_*.jpg')"
+
+
+def player_art_only(conn, ids) -> set[int]:
+    """Of these contents, those found only as an old player's album-art cache: every copy on a
+    source drive is one (loose, not inside something kept whole). Unless you keep old players'
+    files they're left out of the archive, so they never decide what happens to another file."""
+    ids = sorted(set(ids))
+    if not ids:
+        return set()
+    return {r[0] for r in conn.execute(
+        f"SELECT f.content_id FROM file f JOIN volume v ON v.id=f.volume_id WHERE v.role='source' "
+        f"AND (f.flags & ?)=0 AND f.content_id IN (SELECT value FROM json_each(?)) GROUP BY f.content_id "
+        f"HAVING sum(f.atomic_item_id IS NULL AND {PLAYER_ART_SQL}) = count(*)", (NC, json.dumps(ids)))}
+
+
 def _player_files(conn) -> list[tuple]:
     """iTunes, Windows Media Player and Winamp databases and artwork caches."""
     rows = []
@@ -882,8 +899,8 @@ def _player_files(conn) -> list[tuple]:
             "SELECT f.content_id, f.id, f.name, f.ext, d.path FROM file f JOIN dir d ON d.id=f.dir_id "
             "WHERE (f.flags & ?)=0 AND f.atomic_item_id IS NULL AND f.content_id IS NOT NULL AND ("
             "f.ext IN ('itl','itc','itc2','itdb','wmdb') OR lower(f.name) IN ('itunes library.xml', "
-            "'itunes music library.xml', 'albumartsmall.jpg', 'itunes library', 'itunes music library') "
-            "OR lower(f.name) GLOB 'albumart_{*}_*.jpg' OR (f.ext IN ('dat','idx') AND lower(d.path) GLOB '*plugins/ml'))",
+            f"'itunes music library.xml', 'itunes library', 'itunes music library') OR {PLAYER_ART_SQL} "
+            "OR (f.ext IN ('dat','idx') AND lower(d.path) GLOB '*plugins/ml'))",
             (NC,)):
         low = name.lower()
         if low in ("itunes library", "itunes music library") and not dpath.lower().endswith("itunes"):

@@ -70,6 +70,14 @@ def test_suggestions_decided_before_the_update_get_their_reason(tmp_path):
                    6: "your_rule", 7: "always_ask", 8: None}
 
 
+def test_the_update_decides_again(tmp_path):
+    """0015: decisions made by older rules are made again (the worker sees analysis not yet decided)."""
+    conn = _apply_upto(tmp_path / "c.db", 14)
+    conn.execute("INSERT INTO meta (key, value) VALUES ('analyzed_rev', '7'), ('resolved_rev', '7')")
+    db.migrate(conn)
+    assert conn.execute("SELECT value FROM meta WHERE key='resolved_rev'").fetchone()[0] != "7"
+
+
 def test_two_upgrades_at_once_do_not_trip_over_each_other(tmp_path):
     """Setup upgrading while a service starts: the second waits, then skips what's done."""
     path = tmp_path / "c.db"

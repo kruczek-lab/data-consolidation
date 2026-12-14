@@ -551,6 +551,82 @@ def test_cue_sheets_and_covers_travel_with_the_album(cat):
     assert roles == ["Windows Media Player album art", "iTunes library"]
 
 
+WMP_ART = "AlbumArt_{E0B5F6EB-9E7A-4290-A301-FD4994D78C20}_Large.jpg"
+
+
+def _similar(cat, *pairs: tuple[int, int]) -> int:
+    """A similar-pictures group, as the analysis finds them: (better, re-save of it) pairs."""
+    rels = [{"a": min(b, o), "b": max(b, o), "kind": "resave", "better": b, "confidence": "high",
+             "score": 0.97, "signals": ["the same name", "the same folder name"]} for b, o in pairs]
+    ids = sorted({c for p in pairs for c in p})
+    gid = cat.conn.execute(
+        "INSERT INTO dgroup (kind, key, label, n_members, confidence, details, updated_at) "
+        "VALUES ('near_photo', ?, 'resave', ?, 'high', ?, 'now')",
+        ("|".join(map(str, ids)), len(ids), json.dumps({"relations": rels}))).lastrowid
+    cat.conn.executemany("INSERT INTO dgroup_member (group_id, ref_type, ref_id, role) VALUES (?, 'content', ?, ?)",
+                         [(gid, c, "member") for c in ids])
+    return gid
+
+
+def test_old_players_album_art_never_leaves_out_an_albums_cover(cat):
+    """Windows Media Player saves an album's cover twice next to the songs (Folder.jpg and
+    AlbumArt_{…}_Large.jpg, the same bytes). Its art on another drive, a different file of the
+    same name, must not get that cover left out: the plan leaves the player's art out too."""
+    from archivist.plan import build
+    from archivist.resolve import engine
+    alb = "Lenovo Laptop/Music/iTunes/iTunes Music/Daft Punk/Discovery"
+    song = cat.file("Seagate", f"{alb}/01 One More Time.mp3", tags={"artist": "Daft Punk", "album": "Discovery",
+                                                                    "title": "One More Time", "track": "1"})[1]
+    art = dict(data=b"art-x" * 100, kind="image", category="photo", width=200, height=200)
+    cover = cat.file("Seagate", f"{alb}/{WMP_ART}", **art)[1]
+    cat.file("Seagate", f"{alb}/Folder.jpg", **art)
+    cache = cat.file("Old PC", f"My Music/Daft Punk/Discovery/{WMP_ART}", data=b"art-y" * 150, kind="image",
+                     category="photo", width=200, height=200)[1]
+    # A real re-save of the cover elsewhere is still decided as before.
+    resave = cat.file("Old PC", "Pictures/discovery.jpg", data=b"art-z" * 40, kind="image", category="photo",
+                      width=100, height=100)[1]
+    cat.conn.execute("UPDATE volume SET role='source'")
+    gid = _similar(cat, (cache, cover), (cache, resave), (cover, resave))
+    engine.resolve_all(cat.conn)
+    outcome = dict(cat.conn.execute("SELECT content_id, action FROM outcome").fetchall())
+    assert cover not in outcome and cache not in outcome
+    assert outcome.get(resave) == "drop"
+    members = {r[0]: r[1:] for r in cat.conn.execute(
+        "SELECT ref_id, decision, reason_code FROM dgroup_member WHERE group_id=?", (gid,))}
+    assert members[cache] == ("keep", "player_art") and members[cover][0] == "keep"
+    assert cat.conn.execute("SELECT status FROM dgroup WHERE id=?", (gid,)).fetchone()[0] == "auto"
+    cat.build()
+    b = build.Builder(cat.conn).run()
+    dests = {c.dest: c.content_id for c in b.cands}
+    assert dests == {"Music/Daft Punk/Discovery/01 - One More Time.mp3": song,
+                     "Music/Daft Punk/Discovery/folder.jpg": cover}
+    assert cache in b.player_only and b.rescued == []
+    assert build.unaccounted(cat.conn, b) == []
+
+
+def test_a_copy_left_out_for_one_the_plan_leaves_out_is_archived_after_all(cat):
+    """The plan's own safety net: whatever the decisions say, a copy is left out only for a
+    better one that is in the plan."""
+    from archivist.plan import build
+    alb = "Music/Daft Punk/Discovery"
+    cat.file("Seagate", f"{alb}/01 One More Time.mp3", tags={"artist": "Daft Punk", "album": "Discovery",
+                                                             "title": "One More Time", "track": "1"})
+    cache = cat.file("Old PC", f"{alb}/{WMP_ART}", data=b"cache", kind="image", category="photo")[1]
+    first = cat.file("Old PC", "Pictures/Discovery.jpg", data=b"first", kind="image", category="photo")[1]
+    second = cat.file("Old PC", "Pictures/Discovery copy.jpg", data=b"second", kind="image", category="photo")[1]
+    cat.conn.execute("UPDATE volume SET role='source'")
+    cat.build()
+    # Decisions that shouldn't happen: `first` left out for the player's art, `second` for `first`.
+    cat.conn.executemany("INSERT INTO outcome (content_id, action, better_id, rule) VALUES (?, 'drop', ?, 'test')",
+                         [(first, cache), (second, first)])
+    b = build.Builder(cat.conn).run()
+    archived = {c.content_id: c.dest for c in b.cands}
+    assert cache in b.player_only and cache not in archived
+    assert archived[first].endswith("Discovery.jpg") and second not in archived
+    assert b.rescued == ["Old PC: Pictures/Discovery.jpg"] and b.skipped["duplicate"] == 1
+    assert build.unaccounted(cat.conn, b) == []
+
+
 def test_rebuilt_playlists_point_at_the_kept_song(cat):
     mp3 = cat.file("A", "Music/A/B/01 C.mp3", tags={"artist": "A", "album": "B", "title": "C", "track": "1"})[1]
     flac = cat.file("B", "Music/A/B/01 C.flac", tags={"artist": "A", "album": "B", "title": "C", "track": "1"},
