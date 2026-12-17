@@ -367,10 +367,18 @@ def _fp(names, count=None):
     ("SanDiskSecureAccessV3_win.exe", False, True), ("User Manual.pdf", False, True), ("Warranty.pdf", False, True),
     ("Register Your Drive.url", False, True), ("autorun.inf", False, True), ("._.DS_Store", False, True),
     ("System Volume Information", True, True),
+    # What a WD Elements drive came with in 2026, and other makers' current installers.
+    ("Install Western Digital Software for Mac.dmg", False, True),
+    ("Install Western Digital Software for Windows.exe", False, True), ("WD Apps for Windows", True, True),
+    ("SeagateToolkit.exe", False, True), ("Seagate Backup Plus Software.dmg", False, True),
+    ("Paragon NTFS for Mac.dmg", False, True), ("Toshiba Storage Utilities", True, True),
     # Names a person might give their own things are never a maker's.
     ("Samsung Galaxy S9 photos", True, False), ("SanDiskSecureAccess Vault", True, False), ("Seagate", True, False),
     ("WD backup of laptop", True, False), ("Toolkit", True, False), ("Photos", True, False), ("Install", True, False),
     ("manual.docx", False, False), ("Readme for Grandma.txt", False, False),
+    # Backup software keeps your files in a folder named for it.
+    ("WD Backup", True, False), ("Seagate Backup Plus Software", True, False), ("Samsung Photos", True, False),
+    ("Western Digital", True, False), ("Lexar card photos", True, False),
 ])
 def test_names_a_maker_puts_on_a_new_drive(name, is_dir, makers):
     from archivist.devices import erase
@@ -404,3 +412,26 @@ def test_only_a_drive_with_nothing_of_yours_may_be_erased():
     efi = {"kname": "sdb1", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "size": 200 * 2 ** 20}
     assert erase.check(_fp(makers), 0, [efi])["ok"]
     assert not erase.check(_fp(makers), 0, [{**efi, "size": 50 * 2 ** 30}])["ok"]
+
+
+def test_a_wd_elements_drive_as_it_comes_may_be_erased():
+    """The listing of a new 4 TB WD Elements drive, as a user's card showed it."""
+    from archivist.devices import erase
+    names = ["Install Western Digital Software for Mac.dmg:41943040",
+             "Install Western Digital Software for Windows.exe:52428800", "System Volume Information/",
+             "System Volume Information/IndexerVolumeGuid:76", "System Volume Information/WPSettings.dat:12"]
+    verdict = erase.check(_fp(names), 300_000_000)
+    assert verdict["ok"], verdict
+    assert verdict["found"] == ["Install Western Digital Software for Mac.dmg",
+                                "Install Western Digital Software for Windows.exe"]
+
+
+def test_a_photo_or_document_in_the_makers_folder_is_yours():
+    from archivist.devices import erase
+    base = ["WD Discovery/", "WD Discovery/WD Discovery for Windows.exe:9000"]
+    assert erase.check(_fp(base), 0)["ok"]
+    for extra in ("WD Discovery/IMG_0042.JPG:3500000", "WD Discovery/old/taxes 2019.xlsx:20000"):
+        verdict = erase.check(_fp(base + [extra]), 0)
+        assert not verdict["ok"] and verdict["theirs"] == [extra.rpartition(":")[0]], verdict
+    # A photo in a folder that's already yours is named once, by its folder.
+    assert erase.check(_fp(base + ["Photos/", "Photos/a.jpg:10"]), 0)["theirs"] == ["Photos/"]

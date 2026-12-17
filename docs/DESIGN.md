@@ -2001,8 +2001,11 @@ for read errors and stalls instead.
   from the shop has its maker's software on it, or is FAT32. Its card offers *Erase
   and use for the archive* only when nothing of yours can be on it: the listing
   (three levels, `identity.root_listing`) was read whole; every top-level name is one
-  a maker or formatting puts there (`MAKER` patterns, exact forms only: a folder
-  called *Samsung Galaxy photos* or *SanDiskSecureAccess Vault* never counts); trash
+  a maker or formatting puts there (`MAKER` patterns: a known product name, or a
+  maker's name with a software word, as in *Install Western Digital Software for
+  Mac.dmg*; a folder called *Samsung Galaxy photos* or *SanDiskSecureAccess Vault*
+  never counts, nor does a folder with *backup* in its name, where backup software
+  keeps your files); no photo, song, video or office document is inside those; trash
   folders hold only empty folders and `desktop.ini`, `lost+found` is empty; under
   2 GiB is used (`statvfs` on the read-only mount); the disk's other partitions are
   only EFI or Microsoft reserved ones under 1 GiB; the device is `new` (not ambiguous)

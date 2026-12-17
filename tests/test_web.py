@@ -226,7 +226,7 @@ def test_a_new_drive_with_only_its_makers_software_is_erased_for_the_archive(app
     assert d["erase"]["found"] == ["WD Discovery/", "Autorun.inf", "Install WD Discovery for Mac.dmg",
                                    "Install WD Discovery for Windows.exe", "Warranty.pdf"]
     # Old photos, or more than a maker's software takes: never offered, and the card says why.
-    assert devs[full]["erase"] is None and devs[full]["own_files"] and "files of its own" in devs[full]["why_not"]
+    assert devs[full]["erase"] is None and devs[full]["own_files"] and "files of its own (Photos/" in devs[full]["why_not"]
     assert devs[big]["erase"] is None and "more than a maker's software takes" in devs[big]["why_not"]
     assert devs[stick]["erase"] is None and devs[stick]["own_files"] and not devs[shop]["own_files"]
 

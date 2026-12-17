@@ -199,8 +199,8 @@ ones (any sizes; the Plan page says how many it needs once it's made). Format ea
 read and write it, and the archive can't be changed by accident from a Mac.
 
 - **Easiest: let Archivist do it.** A new drive straight from the shop usually has
-  only its maker's software on it (WD Discovery, Seagate's Start_Here, LaCie Setup
-  Assistant and the like), or it's formatted in a way an archive disk can't be (FAT32).
+  only its maker's software on it (Western Digital's software installers, Seagate's
+  Start_Here, LaCie Setup Assistant and the like), or it's formatted in a way an archive disk can't be (FAT32).
   Plug it in: its card on the Drives page says *Only its maker's software is on it*
   and offers **Erase and use for the archive…** (or **…for the second copy**). The
   form lists exactly what's on the drive; type its new name twice and it's erased,

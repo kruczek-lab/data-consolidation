@@ -309,9 +309,9 @@ def archive_options(conn, state: str, info: dict, siblings: list[dict]) -> dict:
                           f"{verdict['why']} {advice}")
     elif verdict.get("theirs"):
         out["own_files"] = True          # the usual case for a source: said in a line, not a box
-        out["why_not"] = ("Not offered for the archive: it has files of its own, and Archivist only writes to a "
-                          "drive with nothing of yours on it. If nothing on it matters, format it first (setup "
-                          "guide, section 8).")
+        out["why_not"] = (f"Not offered for the archive: it has files of its own ({erase.name_list(verdict['theirs'])}"
+                          "), and Archivist only writes to a drive with nothing of yours on it. If nothing on it "
+                          "matters, format it first (setup guide, section 8).")
     else:
         shown = verdict["found"] or [n for n in contents if n != "…"]
         out["why_not"] = (f"It isn't blank ({erase.name_list(shown) or 'it has files on it'}), and it can't be erased "

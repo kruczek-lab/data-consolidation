@@ -4,9 +4,10 @@ New drives often come with the maker's software on them (WD Discovery, Seagate's
 Start_Here, LaCie Setup Assistant, ...), or formatted in a way an archive disk can't be.
 Such a drive can be erased from the Drives page and formatted as NTFS. Only when
 everything on it is known: the whole listing was read, every top-level name is one a
-maker puts there (or what formatting leaves), trash folders and lost+found are empty,
-little space is used, and the disk has no other part holding anything. Anything else
-is never offered: the card says what's on it instead.
+maker puts there (or what formatting leaves), nothing inside those is a photo, song,
+video or document, trash folders and lost+found are empty, little space is used, and
+the disk has no other part holding anything. A folder named for backups never counts
+as the maker's. Anything else is never offered: the card says what's on it instead.
 
 The same check runs three times: for the card, in the worker just before asking, and in
 the root helper, on a listing it makes itself, before it erases anything.
@@ -27,8 +28,22 @@ TRASH_LITTER = {"desktop.ini", ".ds_store"}
 EXTENSIONS = {"exe", "msi", "app", "dmg", "pkg", "mpkg", "zip", "pdf", "txt", "htm", "html", "rtf", "url", "inf",
               "ico", "icns", "png", "bmp", "ini", "xml", "plist"}
 
+INSTALLERS = {"exe", "msi", "app", "dmg", "pkg", "mpkg", "zip"}
+# What people keep: never part of a maker's software, wherever it is on the drive.
+PERSONAL = {"jpg", "jpeg", "heic", "heif", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "dng", "mp3", "flac",
+            "m4a", "aac", "ogg", "wav", "wma", "aif", "aiff", "mov", "mp4", "m4v", "avi", "mkv", "wmv", "mts", "3gp",
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "pages", "numbers", "key", "pst", "psd"}
+
 _P = r"( (for )?(win|windows|pc|mac|macos|macintosh|osx|android))?( v?\d[\d.]*)?"
+# A maker's name with a word that says it's their software: "Install Western Digital Software
+# for Mac", "SeagateToolkit", "Toshiba Storage Utilities". A name alone ("Seagate") isn't enough.
+_BRAND = (r"(wd|western digital|seagate|lacie|toshiba|samsung|sandisk|crucial|lexar|kingston|maxtor|hgst|"
+          r"g ?technology|g ?drive|buffalo|transcend|adata|pny|verbatim|intenso|freecom)")
+_SOFT = (r"(software|apps?|tools?|toolkit|utilit(y|ies)|discovery|dashboard|assistant|manager|setup|installer|"
+         r"drivers?)")
 MAKER = [re.compile(f"^(?:{p})$") for p in (
+    r"((install|setup|get) )?" + _BRAND + r"( [a-z0-9]+){0,2} ?" + _SOFT + r"( (setup|installer))?" + _P,
+    r"(install )?paragon ntfs( (driver|for mac(os)?))?( (setup|installer))?( v?\d[\d.]*)?",
     r"autorun",
     r"start here" + _P,
     r"(install )?wd discovery" + _P + r"( (setup|installer))?",
@@ -70,7 +85,14 @@ def is_makers(name: str, is_dir: bool = False) -> bool:
     if not is_dir and name.lower().endswith(".url"):
         return True                                # a link to the maker's site
     n = _norm(name)
+    if "backup" in n and _ext(name) not in INSTALLERS:
+        return False                               # "WD Backup" is where backup software keeps your files
     return any(p.match(n) for p in MAKER)
+
+
+def _ext(name: str) -> str:
+    base, dot, ext = name.rpartition(".")
+    return ext.lower() if dot and base else ""
 
 
 def _entries(names: list[str]) -> list[tuple[list[str], str]]:
@@ -129,6 +151,11 @@ def check(fp: dict, used: int | None, siblings: list[dict] = ()) -> dict:
             found.append(top)
         if kind != "unreadable" and not _is_trash(name) and not is_makers(name, kind == "dir") and top not in theirs:
             theirs.append(top)
+    for parts, kind in entries:                    # a photo or a document inside the maker's folder is yours
+        if (len(parts) > 1 and kind == "file" and not _is_trash(parts[0])
+                and parts[0].lower() not in NOT_YOURS and parts[0] + "/" not in theirs
+                and _ext(parts[-1]) in PERSONAL):
+            theirs.append("/".join(parts))
     for name, kind in tops:
         if kind == "unreadable":
             return {"ok": False, "found": found, "why": f"Part of it couldn't be read ({name})."}
