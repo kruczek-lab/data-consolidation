@@ -2014,24 +2014,31 @@ for read errors and stalls instead.
   The worker (`DeviceManager._erase`) lists the drive again and checks it all; then the
   root helper (`erase_disk`) checks once more on its own listing, refuses the system
   disk, an allowlisted disk, a size or filesystem ID that differs, and any mount but
-  its own read-only one under the source root. Only then: unmount, pause udev's queue
-  (its rule would make the new partition read-only mid-format; resumed in `finally`),
-  `wipefs` each partition and the disk, `parted` a GPT with one partition, `mkfs.ntfs
-  --quick` with the disk's name as label. The new filesystem's ID is kept in
+  its own read-only one under the source root. Only then: unmount; mark the disk
+  (`/run/archivist/erasing/<disk>`, in the helper's root-only runtime directory, holding
+  the disk's size) so the udev rule leaves it as it is; `wipefs` each partition and the
+  disk, `parted mklabel gpt`, `parted mkpart` one partition, `mkfs.ntfs --quick` with
+  the disk's name as label, each step after `udevadm settle` and `blockdev --setrw`;
+  then (in `finally`) unmark it and set it read-only again. udev is never paused:
+  `parted` waits for udev's queue to empty after each change, so with the queue stopped
+  it hangs. That's what stopped the first real erase (a 4 TB WD Elements drive, killed
+  at the old 3-minute limit with an empty GPT written); the format itself took 3
+  seconds. Two `parted` calls, each after a fresh `setrw`, mean it also works with an
+  older copy of the rule that doesn't know the mark. The new filesystem's ID is kept in
   `meta erased:<uuid>` with the name and role asked for; when the new partition is
   seen (blank NTFS, read-only like any new disk), it's registered as that archive or
   second-copy disk without asking again. Nothing about it bypasses dry run's purpose:
   no file is copied, and the drive held nothing of yours.
-- **When erasing doesn't finish.** Formatting writes a few hundred MB across the disk;
-  on a slow USB drive (a 4 TB SMR WD Elements took longer than the helper's general
-  3-minute limit for a command) that takes minutes. So each erase step has its own
+- **When erasing doesn't finish.** A drive can be unplugged mid-erase, and on a big,
+  slow or failing USB drive a step can take longer than the helper's general 3-minute
+  limit for a command. So each erase step has its own
   limit (`STEP_TIMEOUT`: an hour for `mkfs.ntfs`, ten minutes for `wipefs` and
   `parted`), the helper logs each step's time, the client waits up to two hours, and the
   worker runs the erase in a thread (`_start_erase`), leaving that disk alone meanwhile
   (state `erasing`) so the worker loop isn't held up. Before touching a disk the helper
   writes a record to `etc/unfinished-erases.json` (root's: size, serial, and the
   partition table's ID once written), removed when the format is done. If a step fails
-  or is stopped, what `mkfs` left is wiped, udev resumes, and the record stays. The
+  or is stopped, what `mkfs` left is wiped, the disk is unmarked and read-only again, and the record stays. The
   worker keeps its own note (`meta erase_attempt:<serial>:<size>`) with the name, role
   and error; a drive with no filesystem that matches it is shown as `erase_failed`
   ("Erase didn't finish", the error, **Finish erasing**), not as "Not readable".

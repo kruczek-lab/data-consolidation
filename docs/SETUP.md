@@ -221,17 +221,22 @@ read and write it, and the archive can't be changed by accident from a Mac.
 - **On a Windows PC** (for a drive Archivist won't erase). Open Disk Management, initialize the disk as
   GPT, create a new simple volume, and choose NTFS.
 - **On the Archivist PC.** This **erases the disk**. Check the name, size and model three
-  times. New disks are made read-only when plugged in, so you pause that briefly. Don't
-  plug in anything else while you do this:
+  times. Archivist makes a disk it doesn't know read-only when it's plugged in, and again
+  each time it changes. So each step below first waits for that to happen
+  (`udevadm settle`), then makes the disk writable:
 
   ```sh
   lsblk -o NAME,SIZE,MODEL,SERIAL            # find the NEW, EMPTY disk, e.g. sdk
-  sudo udevadm control --stop-exec-queue
-  sudo blockdev --setrw /dev/sdk
-  sudo parted /dev/sdk --script mklabel gpt mkpart Archive ntfs 1MiB 100%
-  sudo mkfs.ntfs --quick --label Archive /dev/sdk1
-  sudo udevadm control --start-exec-queue
+  d=/dev/sdk
+  sudo blockdev --setrw $d && sudo parted $d --script mklabel gpt
+  sudo udevadm settle
+  sudo blockdev --setrw $d && sudo parted $d --script mkpart Archive ntfs 1MiB 100%
+  sudo udevadm settle
+  sudo blockdev --setrw $d ${d}1 && sudo mkfs.ntfs --quick --label Archive ${d}1
   ```
+
+  Don't pause udev (`udevadm control --stop-exec-queue`) to get round this: `parted`
+  waits for udev after every change, and with udev paused it hangs.
 
 Then unplug it and plug it back in. In the UI it appears as a new drive: choose **Use for
 the archive instead…** and type its name to confirm (a blank exFAT disk is accepted

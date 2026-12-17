@@ -16,6 +16,7 @@ SYSFS=${ARCHIVIST_SYSFS:-/sys}
 PROC=${ARCHIVIST_PROC:-/proc}
 DEVDIR=${ARCHIVIST_DEVDIR:-/dev}
 ALLOW=${ARCHIVIST_ALLOWLIST:-/etc/archivist/writable-disks}
+RUNDIR=${ARCHIVIST_RUNDIR:-/run/archivist}
 
 say() {
     if command -v logger >/dev/null 2>&1; then logger -t archivist-ro "$*"; fi
@@ -40,9 +41,20 @@ fi
 disknode="$SYSFS/class/block/$disk"
 diskdir=$(readlink -f "$disknode")
 
+size=$(cat "$disknode/size" 2>/dev/null)
+
+# Being erased by Archivist's helper right now (only root can write these marks)? Leave it
+# as it is: erasing changes the disk several times, and the helper makes it read-only again
+# when it's done. The mark names the disk's size, so another disk given the same name
+# meanwhile isn't left alone.
+mark="$RUNDIR/erasing/$disk"
+if [ -f "$mark" ] && [ "$(cat "$mark" 2>/dev/null)" = "size=$size" ]; then
+    say "left /dev/$k as it is: Archivist is erasing it"
+    exit 0
+fi
+
 # Allowlisted (system disk or registered destination)? Then leave it writable.
 ptuuid=$(blkid -p -o value -s PTUUID "$DEVDIR/$disk" 2>/dev/null | tr 'A-Z' 'a-z')
-size=$(cat "$disknode/size" 2>/dev/null)
 if [ -n "$ptuuid" ] && [ -r "$ALLOW" ]; then
     if sed 's/#.*//' "$ALLOW" | tr 'A-Z' 'a-z' | grep -Eq "^[[:space:]]*ptuuid=$ptuuid[[:space:]]+size=$size([[:space:]]|$)"; then
         exit 0

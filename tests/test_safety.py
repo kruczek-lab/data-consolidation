@@ -42,7 +42,8 @@ def fake_sys(tmp: Path, disks: dict) -> Path:
     return sysfs
 
 
-def run_udev(tmp: Path, kname: str, *, ptuuids: dict, allow: str = "", mounts: str = "", swaps: str = "") -> list[str]:
+def run_udev(tmp: Path, kname: str, *, ptuuids: dict, allow: str = "", mounts: str = "", swaps: str = "",
+             erasing: dict | None = None) -> list[str]:
     bindir = tmp / "bin"
     bindir.mkdir(exist_ok=True)
     log = tmp / "calls.log"
@@ -58,8 +59,13 @@ def run_udev(tmp: Path, kname: str, *, ptuuids: dict, allow: str = "", mounts: s
     (proc / "swaps").write_text(swaps)
     allowf = tmp / "allow"
     allowf.write_text(allow)
+    marks = tmp / "run/erasing"
+    marks.mkdir(parents=True, exist_ok=True)
+    for disk, text in (erasing or {}).items():
+        (marks / disk).write_text(text)
     env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", ARCHIVIST_SYSFS=str(tmp / "sys"),
-               ARCHIVIST_PROC=str(proc), ARCHIVIST_DEVDIR="/dev", ARCHIVIST_ALLOWLIST=str(allowf))
+               ARCHIVIST_PROC=str(proc), ARCHIVIST_DEVDIR="/dev", ARCHIVIST_ALLOWLIST=str(allowf),
+               ARCHIVIST_RUNDIR=str(tmp / "run"))
     log.write_text("")
     subprocess.run(["sh", str(UDEV_SCRIPT), kname], env=env, check=True)
     return [ln for ln in log.read_text().splitlines() if ln]
@@ -98,6 +104,18 @@ def test_udev_read_only_source_mount_is_not_in_use(tmp_path):
     calls = run_udev(tmp_path, "sdb1", ptuuids={"sdb": "ff"},
                      mounts="/dev/sdb1 /srv/archivist/src/sdb1 fuseblk ro,nosuid,nodev 0 0\n")
     assert "blockdev --setro /dev/sdb1" in calls
+
+
+def test_udev_leaves_a_disk_the_helper_is_erasing_as_it_is(tmp_path):
+    """Erasing changes a disk several times, and parted waits for udev after each change, so
+    udev keeps running; the helper marks the disk instead, and sets it read-only when done."""
+    fake_sys(tmp_path, {"sdb": {"size": "1000", "parts": ["sdb1"]}})
+    for kname in ("sdb", "sdb1"):
+        assert run_udev(tmp_path, kname, ptuuids={"sdb": "aa"}, erasing={"sdb": "size=1000\n"}) == []
+    # A different disk that has come to be called sdb meanwhile is made read-only as usual.
+    assert run_udev(tmp_path, "sdb1", ptuuids={"sdb": "aa"}, erasing={"sdb": "size=2000\n"}) == \
+        ["blockdev --setro /dev/sdb1", "blockdev --setro /dev/sdb"]
+    assert run_udev(tmp_path, "sdb1", ptuuids={"sdb": "aa"}, erasing={"sdc": "size=1000\n"}) != []
 
 
 def test_udev_ignores_virtual_devices(tmp_path):
@@ -150,7 +168,8 @@ class FakeRunner:
 
 
 def helper(tmp_path, runner=None) -> HelperService:
-    cfg = Config(etc_dir=tmp_path / "etc", source_root=tmp_path / "src", dest_root=tmp_path / "dest")
+    cfg = Config(etc_dir=tmp_path / "etc", source_root=tmp_path / "src", dest_root=tmp_path / "dest",
+                 helper_socket=tmp_path / "run/helper.sock")
     sysfs = fake_sys(tmp_path, {"sdb": {"size": "1000", "parts": ["sdb1"]}})
     (tmp_path / "proc/self").mkdir(parents=True)
     (tmp_path / "proc/self/mountinfo").write_text("")
@@ -308,6 +327,7 @@ class EraseRig:
         self.hang = None                 # a tool that doesn't finish in time
         self.fs = "exfat"                # what's on sdb1
         self.ptuuid = "old-pt"           # the disk's partition table
+        self.unmarked = []               # writes made while the disk wasn't marked as being erased
         self.h.run = self.run
         self.h._head = lambda dev: b"\0" * 65536
 
@@ -316,6 +336,9 @@ class EraseRig:
     def run(self, cmd, timeout=None):
         self.calls.append(cmd)
         self.timeouts[cmd[0]] = timeout
+        mark = self.h.erase_marks / "sdb"
+        if cmd[0] in ("wipefs", "parted", "mkfs.ntfs") and not (mark.exists() and mark.read_text() == "size=1000\n"):
+            self.unmarked.append(cmd)
         if self.hang and cmd[0] == self.hang:
             raise subprocess.TimeoutExpired(cmd, timeout)
         out, rc = "", 1 if self.fail and cmd[0] == self.fail else 0
@@ -343,8 +366,9 @@ class EraseRig:
                 self.ptuuid = ""
         elif cmd[0] == "mkfs.ntfs":
             self.fs = "ntfs"
-        elif cmd[0] == "parted":                 # the new table has one partition: sdb1
+        elif cmd[0] == "parted" and "mklabel" in cmd:
             self.ptuuid = "new-pt"
+        elif cmd[0] == "parted":                 # the new table has one partition: sdb1
             for part in self.sides:
                 link = self.sysfs / "class/block" / part
                 (link.resolve() / "partition").unlink()
@@ -369,30 +393,40 @@ def test_helper_erases_a_new_disk_and_formats_it_as_ntfs(tmp_path, monkeypatch):
     got = rig.erase()
     assert got == {"partition": "/dev/sdb1", "fs_uuid": "0011223344556677", "ptuuid": "new-pt"}
     steps = [c for c in rig.calls if c[0] not in ("blkid", "lsblk")]
+    settle, rw, ro = ["udevadm", "settle", "--timeout=60"], ["blockdev", "--setrw"], ["blockdev", "--setro"]
+    # udev is never paused (parted waits for it after every change, and stalls if it is); the
+    # disk is marked for the udev rule to leave alone, and made writable again before each step.
     assert steps == [
         ["umount", str(rig.mount)],
-        ["udevadm", "control", "--stop-exec-queue"],
-        ["blockdev", "--setrw", "/dev/sdb"], ["blockdev", "--setrw", "/dev/sdb1"],
-        ["wipefs", "--all", "/dev/sdb1"], ["wipefs", "--all", "/dev/sdb"],
-        ["parted", "--script", "/dev/sdb", "mklabel", "gpt", "mkpart", "Archive", "ntfs", "1MiB", "100%"],
-        ["partprobe", "/dev/sdb"],
-        ["blockdev", "--setrw", "/dev/sdb1"],
+        rw + ["/dev/sdb"], rw + ["/dev/sdb1"],
+        ["wipefs", "--all", "/dev/sdb1"],
+        settle, rw + ["/dev/sdb"], ["wipefs", "--all", "/dev/sdb"],
+        settle, rw + ["/dev/sdb"], ["parted", "--script", "/dev/sdb", "mklabel", "gpt"],
+        settle, rw + ["/dev/sdb"], ["parted", "--script", "/dev/sdb", "mkpart", "Archive", "ntfs", "1MiB", "100%"],
+        ["partprobe", "/dev/sdb"], settle,
+        rw + ["/dev/sdb"], rw + ["/dev/sdb1"],
         ["mkfs.ntfs", "--quick", "--label", "Archive 1", "/dev/sdb1"],
-        ["udevadm", "control", "--start-exec-queue"],
-        ["udevadm", "settle", "--timeout=30"],
+        settle, ro + ["/dev/sdb"], ro + ["/dev/sdb1"],
     ]
+    assert not any("exec-queue" in " ".join(c) for c in rig.calls)
+    assert rig.unmarked == [] and not (rig.h.erase_marks / "sdb").exists()
     # Formatting a big, slow drive can take minutes: it may take an hour before it's taken to be stuck.
     assert rig.timeouts["mkfs.ntfs"] == 3600 and rig.timeouts["parted"] == 600
     assert rig.records() == []                    # done: nothing left unfinished
 
 
-def test_helper_restarts_udev_when_formatting_fails(tmp_path, monkeypatch):
+def test_helper_leaves_the_disk_read_only_when_formatting_fails(tmp_path, monkeypatch):
     rig = EraseRig(tmp_path, monkeypatch)
     rig.fail = "mkfs.ntfs"
     with pytest.raises(HelperError, match="formatting it as NTFS failed"):
         rig.erase()
-    # What formatting left is wiped, so nothing half-made can pass for a filesystem; udev runs again.
-    assert rig.calls[-2:] == [["wipefs", "--all", "/dev/sdb1"], ["udevadm", "control", "--start-exec-queue"]]
+    # What formatting left is wiped, so nothing half-made can pass for a filesystem; the udev rule
+    # looks after the disk again, and it's read-only.
+    tail = [c for c in rig.calls if c[0] not in ("blkid", "lsblk")][-5:]
+    assert tail == [["blockdev", "--setrw", "/dev/sdb1"], ["wipefs", "--all", "/dev/sdb1"],
+                    ["udevadm", "settle", "--timeout=60"], ["blockdev", "--setro", "/dev/sdb"],
+                    ["blockdev", "--setro", "/dev/sdb1"]]
+    assert not (rig.h.erase_marks / "sdb").exists()
     [rec] = rig.records()
     assert rec["step"] == "formatting" and rec["ptuuid"] == "new-pt" and rec["serial"] == "WD-TEST1"
     assert rec["disk_size"] == 512_000 and rec["label"] == "Archive 1" and "boom" in rec["error"]
@@ -407,9 +441,19 @@ def test_helper_stops_a_format_that_takes_too_long_and_remembers_the_disk(tmp_pa
         dev="/dev/sdb", part="/dev/sdb1", fs_uuid="ABCD-1234", disk_size=512_000, listing_hash=rig.hash,
         label="Archive 1")})
     assert resp["ok"] is False and "formatting it as NTFS didn't finish in 60 minutes" in resp["error"]
-    assert rig.calls[-1] == ["udevadm", "control", "--start-exec-queue"]
+    assert [c for c in rig.calls if c[0] not in ("blkid", "lsblk")][-2:] == [
+        ["blockdev", "--setro", "/dev/sdb"], ["blockdev", "--setro", "/dev/sdb1"]]
+    assert not (rig.h.erase_marks / "sdb").exists()
     [rec] = rig.records()
     assert rec["step"] == "formatting" and "didn't finish" in rec["error"]
+
+
+def test_a_disk_left_marked_by_a_helper_that_stopped_is_looked_after_again_when_it_starts(tmp_path, monkeypatch):
+    rig = EraseRig(tmp_path, monkeypatch)
+    rig.h._mark_erasing("sdb")
+    assert (rig.h.erase_marks / "sdb").read_text() == "size=1000\n"
+    rig.h.clear_erase_marks()                    # what the helper does when it starts
+    assert list(rig.h.erase_marks.iterdir()) == []
 
 
 def _left_half_erased(tmp_path, monkeypatch):

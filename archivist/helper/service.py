@@ -87,6 +87,9 @@ class HelperService:
             self.uid, self.gid = os.getuid(), os.getgid()
         self._erasing: set[str] = set()          # disks being erased right now (one request at a time each)
         self._erasing_lock = threading.Lock()
+        # Disks being erased, one file each, for archivist-ro (the udev rule) to leave alone. In the
+        # helper's own runtime directory, which only root can write to.
+        self.erase_marks = Path(config.helper_socket).parent / "erasing"
 
     # ── request dispatch ────────────────────────────────────────────────────────
     COMMANDS = ("status", "setro", "read_signature", "mount_source", "unmount", "smart",
@@ -441,6 +444,30 @@ class HelperService:
         except subprocess.TimeoutExpired:
             log.warning("erase: %s didn't finish in %ds", " ".join(cmd), timeout)
 
+    def _settle(self) -> None:
+        """Wait for udev to finish handling the last change to a disk being erased."""
+        self._try(["udevadm", "settle", "--timeout=60"], timeout=120)
+
+    def _writable(self, *names: str) -> None:
+        for name in names:
+            self._must(["blockdev", "--setrw", f"/dev/{name}"], f"making /dev/{name} writable")
+
+    def _mark_erasing(self, disk: str) -> None:
+        """Tell archivist-ro to leave this disk as it is while it's erased. The mark names the
+        disk's size too, so a different disk that comes to take its name isn't left alone."""
+        self.erase_marks.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with open(self.erase_marks / disk, "w") as fh:
+            fh.write(f"size={self._sectors(disk)}\n")
+
+    def _unmark_erasing(self, disk: str) -> None:
+        (self.erase_marks / disk).unlink(missing_ok=True)
+
+    def clear_erase_marks(self) -> None:
+        """At start-up no disk is being erased, so none is left out of the udev rule."""
+        if self.erase_marks.is_dir():
+            for mark in self.erase_marks.iterdir():
+                mark.unlink(missing_ok=True)
+
     @contextlib.contextmanager
     def _erase_slot(self, disk: str):
         with self._erasing_lock:
@@ -631,19 +658,28 @@ class HelperService:
         new: list[str] = []
         log.info("erase: erasing /dev/%s (%d bytes, partitions %s)", disk, size, old)
         try:
-            # Hold udev back meanwhile, as setup.sh's own instructions do: its rule makes every new
-            # partition read-only the moment it appears, which formatting would trip over.
-            self._must(["udevadm", "control", "--stop-exec-queue"], "pausing udev")
+            # udev keeps running throughout: parted waits for it to finish handling each change, and
+            # stalls if it's paused. Its rule (archivist-ro) makes every disk read-only the moment
+            # it changes, except one marked as being erased; and in case an older copy of the rule
+            # is installed, the disk is made writable again before every step.
+            self._mark_erasing(disk)
             try:
-                for name in [disk, *old]:
-                    self._must(["blockdev", "--setrw", f"/dev/{name}"], f"making /dev/{name} writable")
+                self._writable(disk, *old)
                 for name in old:
                     self._must(["wipefs", "--all", f"/dev/{name}"], f"clearing /dev/{name}")
+                self._settle()
+                self._writable(disk)
                 self._must(["wipefs", "--all", f"/dev/{disk}"], f"clearing /dev/{disk}")
                 note(step="partitioning")
-                self._must(["parted", "--script", f"/dev/{disk}", "mklabel", "gpt", "mkpart", "Archive", "ntfs",
-                            "1MiB", "100%"], "writing the partition table")
+                self._settle()
+                self._writable(disk)
+                self._must(["parted", "--script", f"/dev/{disk}", "mklabel", "gpt"], "writing a new partition table")
+                self._settle()
+                self._writable(disk)
+                self._must(["parted", "--script", f"/dev/{disk}", "mkpart", "Archive", "ntfs", "1MiB", "100%"],
+                           "adding the partition")
                 self._try(["partprobe", f"/dev/{disk}"], timeout=STEP_TIMEOUT["partprobe"])
+                self._settle()
                 for _ in range(50):
                     new = self.partitions_of(disk)
                     if len(new) == 1:
@@ -653,17 +689,22 @@ class HelperService:
                     raise HelperError(f"the new partition didn't appear (found {len(new)}); unplug the disk and plug "
                                       "it back in, then try again")
                 note(step="formatting", ptuuid=self._blkid(f"/dev/{disk}").get("PTUUID", ""))
-                self._must(["blockdev", "--setrw", f"/dev/{new[0]}"], f"making /dev/{new[0]} writable")
+                self._writable(disk, new[0])
                 try:
                     self._must(["mkfs.ntfs", "--quick", "--label", erase.fs_label(label), f"/dev/{new[0]}"],
                                "formatting it as NTFS")
                 except HelperError:
                     # Leave no half-made filesystem that could pass for a finished one.
+                    self._try(["blockdev", "--setrw", f"/dev/{new[0]}"], timeout=60)
                     self._try(["wipefs", "--all", f"/dev/{new[0]}"], timeout=120)
                     raise
             finally:
-                self.run(["udevadm", "control", "--start-exec-queue"])
-            self.run(["udevadm", "settle", "--timeout=30"])
+                # Read-only again, like any disk Archivist hasn't been told it may write to. Making
+                # it an archive disk adds it to the allowlist, which makes it writable.
+                self._unmark_erasing(disk)
+                self._settle()
+                for name in [disk, *self.partitions_of(disk)]:
+                    self._try(["blockdev", "--setro", f"/dev/{name}"], timeout=60)
             made = self._blkid(f"/dev/{new[0]}")
             if made.get("TYPE") != "ntfs" or not made.get("UUID"):
                 raise HelperError("formatting didn't leave an NTFS filesystem; unplug the disk and plug it back in, "

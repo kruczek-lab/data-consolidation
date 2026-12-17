@@ -74,6 +74,7 @@ def serve(cfg: Config, owner: str = "archivist") -> None:
         log.warning("user %r not found; only root may use the helper", owner)
     server = _Server(path, _Handler)
     server.service = HelperService(cfg, owner=owner)  # type: ignore[attr-defined]
+    server.service.clear_erase_marks()  # type: ignore[attr-defined]
     server.allowed_uids = allowed  # type: ignore[attr-defined]
     os.chmod(path, 0o660)
     if gid is not None:
