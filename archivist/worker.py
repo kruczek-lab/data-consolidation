@@ -126,7 +126,9 @@ class Worker:
                 self.notify("drive_errors", f"{r['label'] or 'Archivist'}: {what} paused", text)
                 continue
             self.conn.execute("UPDATE job SET state='queued', pause_reason='restart', requested=NULL WHERE id=?", (r["id"],))
-            log_event(self.conn, "info", "job_recovered", "Picking up a scan that was interrupted by a restart.",
+            what = JOB_NOUNS.get(r["kind"], "job")
+            of = f" of “{r['label']}”" if r["label"] and r["kind"] in ("inventory", "hash") else ""
+            log_event(self.conn, "info", "job_recovered", f"Going on with the {what}{of} where a restart interrupted it.",
                       job_id=r["id"], volume_id=r["volume_id"])
         return len(rows)
 

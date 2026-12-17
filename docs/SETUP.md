@@ -693,6 +693,12 @@ only way dry run goes off.
   it's time to swap. A drive that's no longer needed (everything on it came from the
   others) drops off the list. Drives that are identical clones (two copies of the same
   memory card) ask which is which when plugged in again, on the Drives page.
+- **How long it takes.** The drive being copied has its own progress bar, the time left
+  on it and the clock time to swap drives. Each drive still needed shows how long it
+  should take, and the card shows the copying left in all, not counting the time you take
+  to swap drives. The estimates come from the copying itself (how long each file and
+  each GB takes to write and check on your archive disk) and from how fast each drive
+  read when it was scanned, so they settle down after the first few minutes.
 - **Every file is checked.** It's hashed while it's read from the old drive and must
   match its scan; it's written under a temporary name (`.archivist-partial-…`), read back
   from the archive disk once the cache is emptied, and only then given its name and

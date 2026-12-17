@@ -25,11 +25,29 @@ export function duration(s) {
   if (s === null || s === undefined) return '';
   s = Math.max(0, Math.round(s));
   if (s < 90) return 'about a minute';
-  const m = Math.round(s / 60);
-  if (m < 90) return `about ${m} min`;
+  let m = Math.round(s / 60);
+  // A number keeps its unit on the same line (no-break spaces).
+  if (m < 90) return `about ${m}\u00a0min`;
+  // The longer it is, the less exactly it can be known.
+  const step = m < 180 ? 5 : m < 600 ? 10 : 30;
+  m = Math.round(m / step) * step;
   const h = Math.floor(m / 60);
   const mm = m % 60;
-  return mm ? `about ${h} h ${mm} min` : `about ${h} h`;
+  return mm ? `about ${h}\u00a0h ${mm}\u00a0min` : `about ${h}\u00a0h`;
+}
+
+// The clock time this many seconds from now, to the nearest 5 minutes: "11:40 PM",
+// "9:05 AM tomorrow", "Fri 2:30 PM".
+export function around(s) {
+  const step = 5 * 60 * 1000;
+  const t = new Date(Math.round((Date.now() + Math.max(0, s) * 1000) / step) * step);
+  const now = new Date();
+  const time = t.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  if (t.toDateString() === now.toDateString()) return time;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  if (t.toDateString() === tomorrow.toDateString()) return `${time} tomorrow`;
+  return `${t.toLocaleDateString('en-US', { weekday: 'short' })} ${time}`;
 }
 
 export function date(iso) {

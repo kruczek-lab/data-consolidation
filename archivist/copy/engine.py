@@ -38,7 +38,7 @@ from blake3 import blake3
 
 from archivist import db, settings
 from archivist.catalog import log_event
-from archivist.copy import cover
+from archivist.copy import cover, eta
 from archivist.helper.service import HelperError
 from archivist.integrity import av
 from archivist.jobs.context import RECHECK_DELAY, JobContext, JobStopped
@@ -278,6 +278,7 @@ class Copier:
         self.vol = ctx.volume()
         self.vid = self.vol["id"]
         m = ctx.mount()
+        self.connection_id = m.get("connection_id")
         self.mount_b = os.fsencode(m["mount_path"])
         self.reader = SourceReader([m["mount_path"]])
         self.names: dict[str, dict[str, str]] = {}       # folder -> casefold name -> name, on the destination
@@ -289,6 +290,9 @@ class Copier:
                       "tagged": 0, "untagged": 0}
         self.read_seconds = 0.0
         self.read_bytes = 0
+        self.src_seconds = 0.0          # of read_seconds, the time spent waiting on the old drive alone
+        self.pace = eta.pace(self.conn)
+        self.src_bps = eta.read_speed(self.conn, self.vid)
         self._labels: dict[int, str] | None = None
 
     # names on the destination -------------------------------------------------
@@ -394,12 +398,15 @@ class Copier:
             t0 = time.monotonic()
             chunks = self.reader.read_chunks(self._source_path(w), CHUNK)
             while True:
+                t1 = time.monotonic()
                 try:
                     chunk = next(chunks)
                 except StopIteration:
+                    self.src_seconds += time.monotonic() - t1
                     break
                 except OSError as e:
                     raise SourceError(e) from None
+                self.src_seconds += time.monotonic() - t1
                 h.update(chunk)
                 total += len(chunk)
                 if w.expect is None:
@@ -731,11 +738,24 @@ class Copier:
             text += f" {s['failed']:,} couldn't be copied: see the Plan page."
         return text
 
+    def _left(self, files: int, nbytes: int) -> int:
+        """Seconds of copying left on this drive, at the pace learnt so far."""
+        bps = self.read_bytes / self.src_seconds if self.src_seconds > 2 else self.src_bps
+        return round(self.pace.seconds(files, nbytes, bps))
+
+    def _measured(self, files: int, nbytes: int, seconds: float, src_seconds: float, src_bytes: int) -> None:
+        """A batch written and checked: learn the pace from it, and note how fast this drive reads."""
+        self.pace = eta.record(self.conn, files, nbytes, seconds, src_seconds, src_bytes)
+        if self.connection_id and self.src_seconds > 2 and self.read_bytes:
+            self.conn.execute("UPDATE connection SET measured_read_mbps=? WHERE id=?",
+                              (round(self.read_bytes / self.src_seconds / 1e6, 1), self.connection_id))
+
     def _loop(self, work: list[Work]) -> None:
         total_bytes = sum(w.size for w in work)
         done_bytes = 0
         self.ctx.report(force=True, phase="Copying", files_total=len(work), bytes_total=total_bytes, files_done=0,
-                        bytes_done=0, failed=0, destination=self.dest["label"])
+                        bytes_done=0, failed=0, destination=self.dest["label"],
+                        eta_seconds=self._left(len(work), total_bytes))
         queue = list(work)
         i = 0
         while i < len(queue):
@@ -743,6 +763,7 @@ class Copier:
                 raise JobStopped("dry_run", "Dry run was switched on.")
             self.pending = []
             size = 0
+            started, src0, read0, n, nbytes = time.monotonic(), self.src_seconds, self.read_bytes, 0, 0
             while i < len(queue) and len(self.pending) < BATCH_FILES and (
                     not self.pending or size + queue[i].size <= BATCH_BYTES):
                 w = queue[i]
@@ -755,13 +776,21 @@ class Copier:
                 if self.copy_with_retry(w):
                     self.pending.append(w)
                     size += w.size
+                n += 1
+                nbytes += w.size
                 done_bytes += w.size
-                self.ctx.report(files_done=min(i, len(work)), bytes_done=min(done_bytes, total_bytes),
+                files_done, bytes_done = min(i, len(work)), min(done_bytes, total_bytes)
+                self.ctx.report(files_done=files_done, bytes_done=bytes_done,
                                 failed=self.stats["failed"], copied=self.stats["files"],
-                                mbps=round(self.read_bytes / self.read_seconds / 1e6, 1) if self.read_seconds else None)
+                                mbps=round(self.read_bytes / self.read_seconds / 1e6, 1) if self.read_seconds else None,
+                                eta_seconds=self._left(len(work) - files_done, total_bytes - bytes_done))
             queue += self.verify(self.pending)
             self.pending = []
-            self.ctx.report(force=True, copied=self.stats["files"], failed=self.stats["failed"])
+            if n:
+                self._measured(n, nbytes, time.monotonic() - started, self.src_seconds - src0, self.read_bytes - read0)
+            self.ctx.report(force=True, copied=self.stats["files"], failed=self.stats["failed"],
+                            eta_seconds=self._left(len(work) - min(i, len(work)),
+                                                   total_bytes - min(done_bytes, total_bytes)))
 
 
 def run_copy(ctx: JobContext) -> str:

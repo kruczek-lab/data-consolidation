@@ -1,7 +1,7 @@
 <script>
   import { untrack } from 'svelte';
   import { api, query, setQuery, route, live, toast } from '../lib/state.svelte.js';
-  import { bytes, count, plural, datetime } from '../lib/format.js';
+  import { bytes, count, plural, datetime, duration, around } from '../lib/format.js';
   import Thumb from '../lib/components/Thumb.svelte';
 
   const TABS = [
@@ -60,6 +60,21 @@
   // The running copy job's progress comes live; the rest is reloaded when a job starts or ends.
   const running = $derived(live.jobs.find((j) => (j.kind === 'copy' || j.kind === 'finish') && j.state === 'running'));
   const doneFiles = $derived(c ? c.done_files : 0);
+  // How long copying will take: the drive being copied counts live, the rest as of the last reload.
+  const copyingFrom = $derived(running?.kind === 'copy' ? running : null);
+  const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+  function driveSeconds(d) {
+    const live = copyingFrom && d.volume_id === copyingFrom.volume_id ? copyingFrom.progress?.eta_seconds : null;
+    return live ?? d.seconds;
+  }
+  const secondsLeft = $derived.by(() => {
+    if (!c?.started || c.finished || c.seconds_left === null || c.seconds_left === undefined) return null;
+    let t = c.later_seconds || 0;
+    for (const d of c.drives) t += driveSeconds(d) || 0;
+    const live = copyingFrom?.progress?.eta_seconds;
+    if (live != null && !c.drives.some((d) => d.volume_id === copyingFrom.volume_id)) t += live;
+    return t;
+  });
 
   async function load() {
     try {
@@ -551,6 +566,11 @@
           {count(doneFiles)} of {count(c.files)} files · {bytes(c.done_bytes)} of {bytes(c.bytes)}
           {#if c.already}<span class="muted"> (including {count(c.already)} already in the archive)</span>{/if}
         </p>
+        {#if secondsLeft}
+          <p class="small">
+            <strong>{capital(duration(secondsLeft))}</strong> of copying left{(c.drives.length > 1 || c.later_seconds) ? ', plus the time it takes you to swap drives' : ''}.
+          </p>
+        {/if}
         {#if c.failed_files || c.quarantined_files}
           <p class="small">
             {#if c.quarantined_files}<span class="badge bad">{plural(c.quarantined_files, 'file')} to quarantine</span>{/if}
@@ -566,10 +586,23 @@
           {:else}
             {#if (c.disks_total || 1) > 1 && c.disk}Filling <strong>{diskName(c.disk.no, c.disk.label)}</strong>.{/if}
             From <strong>{running.label}</strong>: {count(prog.files_done || 0)} of {count(prog.files_total || 0)} files
+            {#if prog.bytes_total}<span class="num"> · {bytes(prog.bytes_done || 0)} of {bytes(prog.bytes_total)}</span>{/if}
             {#if prog.mbps}<span class="muted num"> · {prog.mbps} MB/s</span>{/if}
-            {#if prog.current}<span class="tiny muted wrap block">{prog.current}</span>{/if}
           {/if}
         </p>
+        {#if running.kind === 'copy' && prog.bytes_total}
+          {@const dpct = Math.min(100, (100 * (prog.bytes_done || 0)) / prog.bytes_total)}
+          <div class="bar thin" role="progressbar" aria-valuenow={Math.round(dpct)} aria-valuemin="0" aria-valuemax="100"
+            aria-label="Copied from {running.label}"><span style="width:{dpct}%"></span></div>
+          {#if prog.eta_seconds != null}
+            <p class="small">
+              {capital(duration(prog.eta_seconds))} left on this drive.
+              {c.drives.some((d) => d.volume_id !== running.volume_id) ? 'Time to swap drives' : 'Done'} around
+              <strong>{around(prog.eta_seconds)}</strong>.
+            </p>
+          {/if}
+        {/if}
+        {#if running.kind === 'copy' && prog.current}<p class="tiny muted wrap">{prog.current}</p>{/if}
       {/if}
 
       {#if c.waiting_for_destination && c.disk && !c.disk.registered}
@@ -598,10 +631,12 @@
             {#each c.drives as d, i (d.volume_id)}
               <li class:next={i === 0 && !d.connected && !c.running}>
                 <span class="grow wrap"><strong>{d.label}</strong>
-                  <span class="tiny muted num">{plural(d.files, 'file')} · {bytes(d.bytes)}</span>
+                  <span class="tiny muted num">{plural(d.files, 'file')} · {bytes(d.bytes)}{driveSeconds(d)
+                    ? ` · ${duration(driveSeconds(d))}${copyingFrom?.volume_id === d.volume_id ? ' left' : ''}` : ''}</span>
                   {#if d.health === 'at_risk' || d.health === 'caution'}<span class="tiny muted">· left for last: its health is doubtful</span>{/if}
                 </span>
-                {#if d.connected}<span class="badge good">Connected</span>
+                {#if copyingFrom?.volume_id === d.volume_id}<span class="badge info">Copying</span>
+                {:else if d.connected}<span class="badge good">Connected</span>
                 {:else if i === 0 && !c.running}<span class="badge warn">Connect it now</span>
                 {:else}<span class="badge neutral">Not connected</span>{/if}
               </li>
@@ -802,6 +837,9 @@
     height: 100%;
     background: var(--accent);
     transition: width 0.4s;
+  }
+  .copy .bar.thin {
+    height: 6px;
   }
   .between {
     justify-content: space-between;

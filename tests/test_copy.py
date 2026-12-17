@@ -260,6 +260,26 @@ def _files_of(conn, cid, vols):
     return [r[0] for r in conn.execute(f"SELECT id FROM file WHERE content_id=? AND volume_id IN ({marks})", (cid, *vols))]
 
 
+def test_copying_says_how_long_each_drive_will_take(fresh):
+    from archivist.copy import eta
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    conn.execute("DELETE FROM meta WHERE key=?", (eta.KEY,))
+    control.start(conn)
+    st = control.status(conn)
+    assert st["started"] and st["drives"] and all(d["seconds"] >= 0 for d in st["drives"]), st["drives"]
+    assert max(d["seconds"] for d in st["drives"]) > 0          # the test drives are small: a second or so
+    assert st["seconds_left"] == sum(d["seconds"] for d in st["drives"]) + st["later_seconds"]
+    _wait_idle(w)
+    # Each copy job said how long it had left as it went (none, at the end), and copying learnt
+    # its pace from the batches it wrote and checked, for the next estimate.
+    progs = [json.loads(r[0]) for r in conn.execute("SELECT progress FROM job WHERE kind='copy' AND state='done'")]
+    assert progs and all(p.get("eta_seconds") == 0 for p in progs if p.get("files_total")), progs
+    assert conn.execute("SELECT 1 FROM meta WHERE key=?", (eta.KEY,)).fetchone()
+    st = control.status(conn)
+    assert st["finished"] and st["seconds_left"] == 0
+
+
 def test_rotten_or_unreadable_files_come_from_another_drive_or_go_to_quarantine(fresh, monkeypatch):
     """A file that reads differently from its scan, or not at all, is taken from the next
     drive that has it; with no other drive, what was read goes to quarantine."""

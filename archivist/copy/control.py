@@ -21,7 +21,7 @@ import sqlite3
 from archivist import db, settings
 from archivist.archive import pack
 from archivist.catalog import log_event
-from archivist.copy import cover
+from archivist.copy import cover, eta
 from archivist.jobs.queue import queue_job, request
 from archivist.plan import build
 from archivist.util import human_bytes, now_iso
@@ -307,6 +307,17 @@ def status(conn: sqlite3.Connection) -> dict:
                     (pid,)).fetchone()[0]})
     out["drives"] = cover.needed(conn, pid) if started else []
     no = cover.current_disk(conn, pid) if started else None
+    out["seconds_left"] = None
+    if started:
+        # How long each drive will take to copy, at the pace copying has gone so far, and the files
+        # for archive disks not reached yet (their drives are worked out when copying gets there).
+        pace = eta.pace(conn)
+        for d in out["drives"]:
+            d["seconds"] = eta.drive_seconds(conn, pace, d["volume_id"], d["files"], d["bytes"])
+        later = conn.execute(f"SELECT count(*), coalesce(sum(p.size), 0) FROM plan_item p WHERE {cover.TODO} "
+                             "AND p.source_volume_id IS NULL AND p.disk_no>?", (pid, no or 0)).fetchone()
+        out["later_seconds"] = round(pace.seconds(later[0], later[1])) if later[0] else 0
+        out["seconds_left"] = sum(d["seconds"] for d in out["drives"]) + out["later_seconds"]
     out["disk"] = None
     if no is not None:
         v = disk_volume(conn, no)

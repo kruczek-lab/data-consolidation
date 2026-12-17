@@ -1215,6 +1215,20 @@ sizes, and the second copy is a set of its own.
   (`Copier.move_on`; event `disk_full`), and carries on: nothing pauses. When copying
   moves past a disk, a `finish` job for that disk is queued (job volume = the disk), so
   its own files are written while the next disk fills.
+- **How long it takes (`copy/eta.py`).** Each batch written and read back (up to 400
+  files or 2 GB) is a measurement: its wall time, less the time spent waiting on the old
+  drive (`Copier.src_seconds`, timed around the reads alone), is fitted by least squares
+  as `per_file × files + per_mb × MB` (two cost terms, so a drive of small photos and one
+  of videos both come out right). The sums fade by half every 30 minutes of copying, so
+  the fit follows the archive disk as it is now, and a starting guess (10 ms a file,
+  70 MB/s, weighing one batch of 400 files and one of 2 GB, never fading) gives a
+  sensible first estimate. The sums are kept in `meta copy_pace`, so each copy job starts
+  from what the last one learnt. Reading the old drive is added at that drive's own
+  speed: as measured while copying from it (written to `connection.measured_read_mbps`,
+  as scanning does), or while scanning it, or the average seen while copying. The copy
+  job reports `eta_seconds` with its progress (live on the Plan page and the job card);
+  the copy status gives `seconds` for each drive still needed, `later_seconds` for files
+  on archive disks not reached yet, and `seconds_left`. Drive swaps aren't counted.
 - **Each disk's own files.** `README.txt` (archive disk *N* of *M*; what's on this disk
   and on the others, by top folder and range; how to merge them), the manifest of the
   whole archive with an `archive_disk` column, `every-file.csv.gz` with the disk of each
