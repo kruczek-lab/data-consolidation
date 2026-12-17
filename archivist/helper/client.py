@@ -20,6 +20,11 @@ class Helper(Protocol):
     def flush_destination(self, dev: str) -> None: ...
     def erase_disk(self, dev: str, part: str, fs_uuid: str, disk_size: int, listing_hash: str,
                    label: str = "") -> dict: ...
+    def finish_erase(self, dev: str, disk_size: int, label: str = "") -> dict: ...
+
+
+# Erasing a disk runs several steps, formatting alone allowed an hour (helper.service.STEP_TIMEOUT).
+ERASE_WAIT = 2 * 3600
 
 
 class HelperClient:
@@ -27,10 +32,10 @@ class HelperClient:
         self.path = str(socket_path)
         self.timeout = timeout
 
-    def call(self, cmd: str, **args) -> dict:
+    def call(self, cmd: str, _wait: float | None = None, **args) -> dict:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(self.timeout)
+                s.settimeout(_wait or self.timeout)
                 s.connect(self.path)
                 s.sendall(json.dumps({"cmd": cmd, "args": args}).encode() + b"\n")
                 buf = b""
@@ -81,5 +86,8 @@ class HelperClient:
         self.call("flush_destination", dev=dev)
 
     def erase_disk(self, dev, part, fs_uuid, disk_size, listing_hash, label="") -> dict:
-        return self.call("erase_disk", dev=dev, part=part, fs_uuid=fs_uuid, disk_size=int(disk_size),
-                         listing_hash=listing_hash, label=label)
+        return self.call("erase_disk", _wait=ERASE_WAIT, dev=dev, part=part, fs_uuid=fs_uuid,
+                         disk_size=int(disk_size), listing_hash=listing_hash, label=label)
+
+    def finish_erase(self, dev, disk_size, label="") -> dict:
+        return self.call("finish_erase", _wait=ERASE_WAIT, dev=dev, disk_size=int(disk_size), label=label)

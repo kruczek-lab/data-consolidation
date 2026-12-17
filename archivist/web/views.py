@@ -338,6 +338,9 @@ def devices(conn) -> list[dict]:
             "error": r["mount_error"], "candidates": json.loads(r["match_candidates"] or "[]"),
             "top_folders": _top_level(fp.get("listing_names") or []),
             "uuid": info.get("uuid"), "listing_hash": fp.get("listing_hash"),
+            # Erasing: what it's becoming; erasing that didn't finish, or didn't start.
+            "requested_label": info.get("requested_label"), "requested_role": info.get("requested_role"),
+            "erase_attempt": info.get("erase_attempt"), "erase_error": info.get("erase_error"),
             **archive_options(conn, r["match_state"], info, siblings),   # only a blank disk can become an archive disk
             "first_seen": r["first_seen"],
         })

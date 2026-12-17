@@ -346,6 +346,40 @@ def test_disk_images_the_system_uses_are_not_offered(tmp_path):
     assert _states(conn) == {"sdc1": "error"}
 
 
+def test_a_partition_first_seen_without_a_filesystem_is_looked_at_again_once_it_has_one(tmp_path):
+    """Seen while its format was still being written (no filesystem yet), it was set aside as not
+    readable, and stayed so for good. Once the probe reports a filesystem, it's looked at again."""
+    part = dict(kname="sdc1", dev_path="/dev/sdc1", disk_kname="sdc", size=4 * 10 ** 12, serial="WD-WXD2D36NFZZY",
+                tran="usb", link={"bus": "usb", "mbps": 5000})
+    helper = _StubHelper()
+    mgr, conn = _manager(tmp_path, [VolumeInfo(**part)], helper)
+    mgr.refresh()
+    assert _states(conn) == {"sdc1": "unsupported"}
+    mgr.refresh()                                  # nothing new known: left as it is
+    assert [c[0] for c in helper.calls] == ["read_signature"]
+    mgr.probe = _StubProbe([VolumeInfo(**part, fstype="ntfs", uuid="2A1B3C4D5E6F7081")])
+    mgr.refresh()
+    assert ("mount_source", "/dev/sdc1") in helper.calls          # looked at again
+    assert _states(conn) == {"sdc1": "error"}                      # (this stub helper can't mount)
+
+
+def test_a_half_made_format_that_cannot_be_opened_offers_to_finish_the_erase(tmp_path):
+    part = dict(kname="sdc1", dev_path="/dev/sdc1", disk_kname="sdc", size=4 * 10 ** 12, disk_size=4 * 10 ** 12,
+                serial="WD-WXD2D36NFZZY", fstype="ntfs", uuid="2A1B3C4D5E6F7081", tran="usb",
+                link={"bus": "usb", "mbps": 5000})
+    helper = _StubHelper()                         # its mount_source always fails
+    mgr, conn = _manager(tmp_path, [VolumeInfo(**part)], helper)
+    mgr.refresh()
+    assert _states(conn) == {"sdc1": "error"}      # any other drive that can't be opened
+    conn.execute("DELETE FROM attached_device")
+    mgr._meta_put(conn, mgr._attempt_key(VolumeInfo(**part)), {"label": "Archive 1", "role": "destination",
+                                                              "error": "", "at": "2026-12-16T21:17:04"})
+    mgr.refresh()
+    assert _states(conn) == {"sdc1": "erase_failed"}
+    info = json.loads(conn.execute("SELECT info FROM attached_device").fetchone()[0])
+    assert info["erase_attempt"]["label"] == "Archive 1" and "can't be opened" in info["erase_attempt"]["error"]
+
+
 def test_blkid_names_lose_their_escaping():
     """``blkid -o export`` writes ``LABEL=Backup\\ Plus``: the drive is called "Backup Plus"."""
     from archivist.helper.service import blkid_value

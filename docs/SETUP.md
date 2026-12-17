@@ -211,6 +211,13 @@ read and write it, and the archive can't be changed by accident from a Mac.
   the drive holds at that moment, and erase nothing if anything changed. A drive with
   anything else on it is never offered: its card says why.
 
+  Formatting a big or slow drive can take several minutes: leave it plugged in while
+  the card says *Erasing…*. If erasing doesn't finish (the drive was unplugged, or a
+  step took too long), the card says *Erase didn't finish* with the reason, and
+  **Finish erasing** does it again. That's offered only for a drive Archivist itself
+  started erasing, never for any other unreadable drive. If it fails twice, try another
+  USB port or cable, and look for USB resets in `sudo journalctl -k | grep -i usb`.
+
 - **On a Windows PC** (for a drive Archivist won't erase). Open Disk Management, initialize the disk as
   GPT, create a new simple volume, and choose NTFS.
 - **On the Archivist PC.** This **erases the disk**. Check the name, size and model three

@@ -2022,6 +2022,28 @@ for read errors and stalls instead.
   seen (blank NTFS, read-only like any new disk), it's registered as that archive or
   second-copy disk without asking again. Nothing about it bypasses dry run's purpose:
   no file is copied, and the drive held nothing of yours.
+- **When erasing doesn't finish.** Formatting writes a few hundred MB across the disk;
+  on a slow USB drive (a 4 TB SMR WD Elements took longer than the helper's general
+  3-minute limit for a command) that takes minutes. So each erase step has its own
+  limit (`STEP_TIMEOUT`: an hour for `mkfs.ntfs`, ten minutes for `wipefs` and
+  `parted`), the helper logs each step's time, the client waits up to two hours, and the
+  worker runs the erase in a thread (`_start_erase`), leaving that disk alone meanwhile
+  (state `erasing`) so the worker loop isn't held up. Before touching a disk the helper
+  writes a record to `etc/unfinished-erases.json` (root's: size, serial, and the
+  partition table's ID once written), removed when the format is done. If a step fails
+  or is stopped, what `mkfs` left is wiped, udev resumes, and the record stays. The
+  worker keeps its own note (`meta erase_attempt:<serial>:<size>`) with the name, role
+  and error; a drive with no filesystem that matches it is shown as `erase_failed`
+  ("Erase didn't finish", the error, **Finish erasing**), not as "Not readable".
+  Finishing (`finish_erase`) needs no listing, as there's nothing to list: the helper
+  allows it only for a disk on its own record (same size, and the partition table it
+  wrote or the same serial number), unmounted, not the system disk or an archive disk,
+  with no filesystem signature on any partition and nothing that looks encrypted. A
+  damaged drive Archivist never touched looks the same but is on no record, so it's
+  never offered or erased. A record is dropped as soon as the disk is mounted with a
+  readable filesystem (formatted and used elsewhere since), so it can't apply later.
+  Rows set aside as unreadable while the probe didn't yet know a filesystem are looked
+  at again once it does (`_learned_more`).
 
 ---
 

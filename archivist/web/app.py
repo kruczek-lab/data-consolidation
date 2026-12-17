@@ -314,6 +314,27 @@ def create_app(cfg: Config) -> FastAPI:
                   "AND match_state='new'", (json.dumps(info), now_iso(), kname))
         return {"ok": True}
 
+    @app.post("/api/devices/{kname}/finish-erase")
+    def finish_erase(kname: str):
+        """Finish erasing a drive whose erasing didn't finish (formatting timed out, the drive
+        was unplugged): there's nothing on it to look at, and the root helper allows it only for
+        a disk it started erasing itself."""
+        c = conn()
+        row = db.fetch_one(c, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+        if not row or row["match_state"] != "erase_failed":
+            error(409, "Only a drive whose erasing didn't finish can be finished here.")
+        info = json.loads(row["info"])
+        attempt = info.get("erase_attempt") or {}
+        label, role = attempt.get("label") or "", attempt.get("role") or "destination"
+        if not LABEL_RE.match(label):
+            error(409, "Archivist doesn't know what this drive was to become. Unplug it and plug it back in.")
+        if db.fetch_one(c, "SELECT id FROM volume WHERE label=?", (label,)):
+            error(409, f"Another drive is called “{label}” now. Unplug this one and plug it back in.")
+        info.update(requested_label=label, requested_role=role, finish=True)
+        c.execute("UPDATE attached_device SET match_state='erase_requested', info=?, updated_at=? WHERE kname=? "
+                  "AND match_state='erase_failed'", (json.dumps(info), now_iso(), kname))
+        return {"ok": True}
+
     @app.post("/api/devices/{kname}/retry")
     def retry(kname: str):
         conn().execute("DELETE FROM attached_device WHERE kname=? AND match_state IN ('error', 'unsupported', 'encrypted')", (kname,))

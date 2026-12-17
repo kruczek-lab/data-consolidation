@@ -274,6 +274,70 @@ def test_a_new_drive_with_only_its_makers_software_is_erased_for_the_archive(app
     assert not worker.conn.execute("SELECT 1 FROM meta WHERE key LIKE 'erased:%'").fetchone()
 
 
+def test_an_erase_that_did_not_finish_can_be_finished_from_the_card(app, cfg, worker, dataset):
+    """Formatting a 4 TB WD Elements drive ran past the helper's time limit and was stopped, which
+    left the drive with no filesystem. Its card says so (it isn't just "Not readable") and
+    finishing the erase makes it the archive disk asked for. The worker isn't held up meanwhile."""
+    hw = worker.probe.hw
+    for k in list(hw.devices):
+        hw.unplug(k)
+    shop = hw.add_makers_disk("sdv1", label="Elements")
+
+    def row(kname):
+        return db.fetch_one(worker.conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+
+    run_until(worker, lambda: row(shop) and row(shop)["match_state"] == "new", timeout=20)
+    c = logged_in(app, cfg)
+    d = next(d for d in c.get("/api/status").json()["devices"] if d["kname"] == shop)
+    hw.erase_fail = "formatting it as NTFS didn't finish in 60 minutes, so it was stopped."
+    r = c.post(f"/api/devices/{shop}/erase", json={"label": "Archive 1", "confirm": "Archive 1", "role": "destination",
+                                                   "expect": {"uuid": d["uuid"], "listing_hash": d["listing_hash"]}},
+               headers=H)
+    assert r.status_code == 200
+    run_until(worker, lambda: row(shop) and row(shop)["match_state"] == "erase_failed", timeout=20)
+    d = next(d for d in c.get("/api/status").json()["devices"] if d["kname"] == shop)
+    assert d["erase_attempt"]["label"] == "Archive 1" and d["erase_attempt"]["role"] == "destination"
+    assert "didn't finish in 60 minutes" in d["erase_attempt"]["error"] and not d["erase"]
+    assert "erase_failed" in [r[0] for r in worker.conn.execute("SELECT code FROM event")]
+    # Still the same after more looks: the card doesn't fall back to "Not readable".
+    for _ in range(3):
+        worker.tick()
+    assert row(shop)["match_state"] == "erase_failed"
+    assert c.post(f"/api/devices/{shop}/erase", json={}, headers=H).status_code == 409   # not a new drive now
+
+    hw.erase_fail = None
+    assert c.post(f"/api/devices/{shop}/finish-erase", headers=H).status_code == 200
+    run_until(worker, lambda: row(shop) and row(shop)["match_state"] == "destination", timeout=20)
+    vol = db.fetch_one(worker.conn, "SELECT * FROM volume WHERE role='destination'")
+    assert vol["label"] == "Archive 1" and vol["set_no"] == 1
+    assert [x[0] for x in worker.helper.calls if x[0] in ("erase_disk", "finish_erase", "register_destination")] == \
+        ["erase_disk", "finish_erase", "register_destination"]
+    assert not worker.conn.execute("SELECT 1 FROM meta WHERE key LIKE 'erase_attempt:%' OR key LIKE 'erased:%'").fetchone()
+    assert c.post(f"/api/devices/{shop}/finish-erase", headers=H).status_code == 409
+
+
+def test_finishing_an_erase_is_only_offered_for_a_disk_archivist_started_erasing(app, cfg, worker, dataset):
+    """A drive with no filesystem that Archivist never touched (a damaged one, say) is only
+    "Not readable": its card never offers to erase it, and the helper wouldn't."""
+    hw = worker.probe.hw
+    for k in list(hw.devices):
+        hw.unplug(k)
+    k = hw.add_makers_disk("sdw1", label="Mystery")
+    hw.wipe(k)
+
+    def row():
+        return db.fetch_one(worker.conn, "SELECT * FROM attached_device WHERE kname=?", (k,))
+
+    run_until(worker, lambda: row() and row()["match_state"] == "unsupported", timeout=20)
+    c = logged_in(app, cfg)
+    assert c.post(f"/api/devices/{k}/finish-erase", headers=H).status_code == 409
+    worker.conn.execute("UPDATE attached_device SET match_state='erase_requested', info=json_set(info, '$.finish', 1, "
+                        "'$.requested_label', 'Archive') WHERE kname=?", (k,))
+    run_until(worker, lambda: row()["match_state"] == "error", timeout=20)
+    assert "no record of starting to erase" in row()["mount_error"]
+    assert not any(x[0] == "finish_erase" for x in worker.helper.calls)
+
+
 def test_archive_and_second_copy_disks_are_registered(app, cfg, worker, dataset):
     hw = worker.probe.hw
     for k in list(hw.devices):

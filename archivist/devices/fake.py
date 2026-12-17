@@ -123,6 +123,16 @@ class FakeHardware:
         self._save_extra(d)
         return d
 
+    def wipe(self, kname: str) -> dict:
+        """What an erase that stopped partway leaves: a new partition table and no filesystem."""
+        d = dict(self.devices[kname])
+        shutil.rmtree(self.drive_dir(kname), ignore_errors=True)
+        n = d.get("erased", 0) + 1
+        d.update(drive=f"wiped-{kname}", fstype="", uuid="", label="", ptuuid=f"wiped-{kname}-pt{n}",
+                 partuuid=f"wiped-{kname}-part{n}", erased=n, description="An erase that didn't finish")
+        self._save_extra(d)
+        return d
+
     def resize_blank_disks(self, size: int) -> None:
         """Make every blank disk hold ``size`` bytes (dev mode's --disk-mb)."""
         extra = self.root / "extra_devices.json"
@@ -257,6 +267,7 @@ class FakeHelper:
         self.hw = hw
         self.calls: list[tuple] = []
         self.allowlist = Path(allowlist) if allowlist else None
+        self.unfinished: dict[str, dict] = {}    # serial -> an erase started and not finished, as the helper keeps
 
     def _kname(self, dev: str) -> str:
         k = os.path.basename(dev)
@@ -269,6 +280,7 @@ class FakeHelper:
         self.calls.append(("mount_source", k, fstype, codepage))
         if not self.hw.attached(k) or not self.hw.drive_dir(k).exists():
             raise HelperError(f"{dev} is not connected")
+        self.unfinished.pop(self.hw.devices[k]["serial"], None)     # readable: not left half-erased
         return str(self.hw.drive_dir(k))
 
     def unmount(self, path, lazy=False) -> None:
@@ -320,8 +332,36 @@ class FakeHelper:
         verdict = erase.check(fp, FakeProbe.used_bytes(str(self.hw.drive_dir(k))))
         if not verdict["ok"]:
             raise HelperError(f"it can't be erased: {verdict['why']} Nothing was erased.")
+        return self._wipe_and_format(k, label)
+
+    def _wipe_and_format(self, k: str, label: str) -> dict:
+        """``hw.erase_fail``: the error to stop with partway (a format that timed out, say)."""
+        from archivist.devices import erase
+        d = self.hw.devices[k]
+        self.unfinished[d["serial"]] = {"disk_size": d["size"] + 2 * 1048576, "label": erase.fs_label(label)}
+        if getattr(self.hw, "erase_fail", None):
+            self.hw.wipe(k)
+            raise HelperError(self.hw.erase_fail)
         new = self.hw.erase(k, erase.fs_label(label))
+        self.unfinished.pop(d["serial"], None)
         return {"partition": f"/dev/{k}", "fs_uuid": new["uuid"], "ptuuid": new["ptuuid"]}
+
+    def finish_erase(self, dev, disk_size, label="") -> dict:
+        """Like the real helper: only a disk whose erasing it started itself, with no filesystem."""
+        disk = os.path.basename(dev)
+        k = next((k for k, d in self.hw.devices.items() if d["disk_kname"] == disk and self.hw.attached(k)), None)
+        if k is None:
+            raise HelperError(f"{dev} is not connected")
+        self.calls.append(("finish_erase", dev, k))
+        d = self.hw.devices[k]
+        rec = self.unfinished.get(d["serial"])
+        if not rec or rec["disk_size"] != disk_size:
+            raise HelperError("Archivist has no record of starting to erase this disk, so it won't erase it now. "
+                              "Nothing was erased.")
+        if d["fstype"]:
+            raise HelperError(f"/dev/{k} has a filesystem ({d['fstype']}) on it now, so it isn't as Archivist left it. "
+                              "Nothing was erased.")
+        return self._wipe_and_format(k, label or rec["label"])
 
     def flush_destination(self, dev) -> None:
         self.calls.append(("flush_destination", dev))

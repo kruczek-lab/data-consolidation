@@ -10,11 +10,15 @@ are only possible for disks on the destination allowlist.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import logging
 import os
 import pwd
 import re
+import secrets
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,6 +36,12 @@ SMART_TYPES = {None, "sat", "usbjmicron", "usbcypress", "usbsunplus", "usbprolif
 SLOT_RE = re.compile(r"^[1-9][0-9]{0,3}$")      # archive disk numbers: 1 to 9999
 SYSTEM_MOUNTS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/etc"}
 ERASE_TOOLS = ("udevadm", "blockdev", "wipefs", "parted", "partprobe", "mkfs.ntfs")
+# How long each step of erasing a disk may take before the drive is taken to be stuck.
+# Formatting writes a few hundred MB at places across the disk: a slow USB drive (an SMR
+# drive, say) can take several minutes, so it gets an hour.
+STEP_TIMEOUT = {"wipefs": 600, "parted": 600, "partprobe": 600, "mkfs.ntfs": 3600}
+
+log = logging.getLogger("archivist.helper")
 
 
 class HelperError(Exception):
@@ -41,9 +51,9 @@ class HelperError(Exception):
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
-def default_runner(cmd: list[str]) -> subprocess.CompletedProcess:
+def default_runner(cmd: list[str], timeout: float = 180) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=f"{cmd[0]} isn't installed")
 
@@ -75,10 +85,13 @@ class HelperService:
             self.uid, self.gid = pw.pw_uid, pw.pw_gid
         except KeyError:
             self.uid, self.gid = os.getuid(), os.getgid()
+        self._erasing: set[str] = set()          # disks being erased right now (one request at a time each)
+        self._erasing_lock = threading.Lock()
 
     # ── request dispatch ────────────────────────────────────────────────────────
     COMMANDS = ("status", "setro", "read_signature", "mount_source", "unmount", "smart",
-                "register_destination", "mount_destination", "flush_destination", "allowlist", "erase_disk")
+                "register_destination", "mount_destination", "flush_destination", "allowlist", "erase_disk",
+                "finish_erase")
 
     def handle(self, request: dict) -> dict:
         cmd = request.get("cmd")
@@ -224,14 +237,19 @@ class HelperService:
         self._setro(kname)
         return {"read_only": True}
 
+    @staticmethod
+    def _head(dev: str) -> bytes:
+        """The first sectors of a device (read only)."""
+        fd = os.open(dev, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            return os.pread(fd, signatures.READ_BYTES, 0)
+        finally:
+            os.close(fd)
+
     def cmd_read_signature(self, dev: str) -> dict:
         dev = self.check_dev(dev)
         self._require_block(dev)
-        fd = os.open(dev, os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            data = os.pread(fd, signatures.READ_BYTES, 0)
-        finally:
-            os.close(fd)
+        data = self._head(dev)
         res = self.run(["blkid", "-p", "-o", "export", dev])
         blkid = {}
         for line in (res.stdout or "").splitlines():
@@ -264,6 +282,7 @@ class HelperService:
         if not mine or not mountopts.is_read_only_mount(mine[-1].options):
             self.run(["umount", target])
             raise HelperError("the mount did not come up read-only, so it was undone")
+        self._forget_erase(disk)        # it has a readable filesystem: not a disk left half-erased
         return {"mount_path": target, "already": False, "command": cmd}
 
     def cmd_unmount(self, path: str, lazy: bool = False) -> dict:
@@ -402,9 +421,86 @@ class HelperService:
         return shutil.which(tool) is not None
 
     def _must(self, cmd: list[str], what: str) -> None:
-        res = self.run(cmd)
+        """Run one step of erasing a disk; it must succeed, within its time limit."""
+        limit = STEP_TIMEOUT.get(cmd[0], 180)
+        started = time.monotonic()
+        try:
+            res = self.run(cmd, timeout=limit)
+        except subprocess.TimeoutExpired:
+            log.warning("erase: %s didn't finish in %ds and was stopped", what, limit)
+            raise HelperError(f"{what} didn't finish in {limit // 60} minutes, so it was stopped. The drive may be "
+                              "failing, or its USB connection dropping out.") from None
+        log.info("erase: %s took %.1fs (exit %s)", what, time.monotonic() - started, res.returncode)
         if res.returncode != 0:
             raise HelperError(f"{what} failed: {(res.stderr or res.stdout).strip()}")
+
+    def _try(self, cmd: list[str], timeout: float = 180) -> None:
+        """A step whose failure doesn't matter."""
+        try:
+            self.run(cmd, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log.warning("erase: %s didn't finish in %ds", " ".join(cmd), timeout)
+
+    @contextlib.contextmanager
+    def _erase_slot(self, disk: str):
+        with self._erasing_lock:
+            if disk in self._erasing:
+                raise HelperError("this disk is being erased right now. Nothing else was done.")
+            self._erasing.add(disk)
+        try:
+            yield
+        finally:
+            with self._erasing_lock:
+                self._erasing.discard(disk)
+
+    # Unfinished erases: written here, by root, before anything on a disk is touched, and
+    # removed once it's formatted. Only a disk on this list may be erased again without a
+    # listing of what's on it (finish_erase): one this helper itself started wiping.
+    @property
+    def _records_file(self) -> Path:
+        return self.cfg.etc_dir / "unfinished-erases.json"
+
+    def _erase_records(self) -> list[dict]:
+        try:
+            data = json.loads(self._records_file.read_text())
+        except (OSError, ValueError):
+            return []
+        return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+
+    def _save_erase_records(self, records: list[dict]) -> None:
+        path = self._records_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w") as fh:
+            json.dump(records, fh, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+
+    def _disk_serial(self, disk: str) -> str:
+        res = self.run(["lsblk", "-dno", "SERIAL", f"/dev/{disk}"])
+        return (res.stdout or "").strip() if res.returncode == 0 else ""
+
+    def _records_of(self, disk: str) -> tuple[list[dict], list[dict]]:
+        """(records of this disk, the others): the same size, and the partition table this helper
+        wrote or the same serial number."""
+        recs = self._erase_records()
+        if not recs:
+            return [], []
+        size = self._sectors(disk) * 512
+        ptuuid = self._blkid(f"/dev/{disk}").get("PTUUID", "")
+        serial = self._disk_serial(disk)
+        mine, others = [], []
+        for r in recs:
+            same = r.get("disk_size") == size and size > 0 and (
+                (r.get("ptuuid") and r["ptuuid"] == ptuuid) or (r.get("serial") and r["serial"] == serial))
+            (mine if same else others).append(r)
+        return mine, others
+
+    def _forget_erase(self, disk: str) -> None:
+        mine, others = self._records_of(disk)
+        if mine:
+            self._save_erase_records(others)
 
     def cmd_erase_disk(self, dev: str, part: str, fs_uuid: str, disk_size: int, listing_hash: str,
                        label: str = "") -> dict:
@@ -427,79 +523,159 @@ class HelperService:
             raise HelperError(f"{dev} is a partition, not a whole disk")
         if self.disk_of(pk) != disk:
             raise HelperError(f"{part} isn't on {dev}")
-        if self.allowlisted(disk) or self.is_system_disk(disk):
-            raise HelperError("this disk is the system disk or a registered archive disk; it's never erased")
-        if not isinstance(disk_size, int) or self._sectors(disk) * 512 != disk_size:
-            raise HelperError("this isn't the disk you confirmed (its size differs). Nothing was erased.")
-        if not fs_uuid or self._blkid(part).get("UUID") != fs_uuid:
-            raise HelperError("this isn't the drive you confirmed (its filesystem ID differs). Nothing was erased.")
-        src = os.path.realpath(self.cfg.source_root)
-        target = os.path.join(src, pk)
-        mine = None
-        for m in self._mounts_of_disk(disk):
-            if not m.target.startswith(src + os.sep) or not mountopts.is_read_only_mount(m.options):
-                raise HelperError(f"{m.source} is mounted at {m.target} by something else. Nothing was erased.")
-            if m.source == f"/dev/{pk}" and m.target == target:
-                mine = m
-        if mine is None:
-            raise HelperError("the drive isn't open read-only for Archivist to look at, so it can't be checked. "
-                              "Unplug it and plug it back in.")
-        listing = identity.root_listing(target)
-        if not listing.get("hash") or listing["hash"] != listing_hash:
-            raise HelperError("what's on the drive changed since you looked. Nothing was erased.")
-        sides = []
-        for p in self.partitions_of(disk):
-            if p != pk:
-                b = self._blkid(f"/dev/{p}")
-                sides.append({"kname": p, "parttype": b.get("PART_ENTRY_TYPE", ""), "label": b.get("LABEL", ""),
-                              "size": self._sectors(p) * 512})
-        fp = {"listing_hash": listing["hash"], "listing_names": listing["names"], "listing_count": listing["count"]}
-        verdict = erase.check(fp, erase.used_bytes(target), sides)
-        if not verdict["ok"]:
-            raise HelperError(f"it can't be erased: {verdict['why']} Nothing was erased.")
+        with self._erase_slot(disk):
+            if self.allowlisted(disk) or self.is_system_disk(disk):
+                raise HelperError("this disk is the system disk or a registered archive disk; it's never erased")
+            if not isinstance(disk_size, int) or self._sectors(disk) * 512 != disk_size:
+                raise HelperError("this isn't the disk you confirmed (its size differs). Nothing was erased.")
+            if not fs_uuid or self._blkid(part).get("UUID") != fs_uuid:
+                raise HelperError("this isn't the drive you confirmed (its filesystem ID differs). Nothing was erased.")
+            src = os.path.realpath(self.cfg.source_root)
+            target = os.path.join(src, pk)
+            mine = None
+            for m in self._mounts_of_disk(disk):
+                if not m.target.startswith(src + os.sep) or not mountopts.is_read_only_mount(m.options):
+                    raise HelperError(f"{m.source} is mounted at {m.target} by something else. Nothing was erased.")
+                if m.source == f"/dev/{pk}" and m.target == target:
+                    mine = m
+            if mine is None:
+                raise HelperError("the drive isn't open read-only for Archivist to look at, so it can't be checked. "
+                                  "Unplug it and plug it back in.")
+            listing = identity.root_listing(target)
+            if not listing.get("hash") or listing["hash"] != listing_hash:
+                raise HelperError("what's on the drive changed since you looked. Nothing was erased.")
+            sides = []
+            for p in self.partitions_of(disk):
+                if p != pk:
+                    b = self._blkid(f"/dev/{p}")
+                    sides.append({"kname": p, "parttype": b.get("PART_ENTRY_TYPE", ""), "label": b.get("LABEL", ""),
+                                  "size": self._sectors(p) * 512})
+            fp = {"listing_hash": listing["hash"], "listing_names": listing["names"], "listing_count": listing["count"]}
+            verdict = erase.check(fp, erase.used_bytes(target), sides)
+            if not verdict["ok"]:
+                raise HelperError(f"it can't be erased: {verdict['why']} Nothing was erased.")
+            self._require_erase_tools()
+            for m in self._mounts_of_disk(disk):
+                self._must(["umount", m.target], f"unmounting {m.target}")
+            if self._mounts_of_disk(disk):
+                raise HelperError("the drive is still mounted. Nothing was erased.")
+            return self._wipe_and_format(disk, label)
+
+    def cmd_finish_erase(self, dev: str, disk_size: int, label: str = "") -> dict:
+        """Erase and format again a disk whose erasing this helper started and didn't finish
+        (formatting timed out, the drive was unplugged, the PC lost power).
+
+        There's nothing to list on such a disk, so instead it must be on this helper's own
+        list of unfinished erases (its size, and the partition table written here or its
+        serial number), and hold no filesystem and nothing that looks encrypted: a disk you
+        formatted and used since then is never touched.
+        """
+        dev = self.check_dev(dev)
+        self._require_block(dev)
+        disk = self.kname(dev)
+        if self.disk_of(disk) != disk:
+            raise HelperError(f"{dev} is a partition, not a whole disk")
+        with self._erase_slot(disk):
+            if self.allowlisted(disk) or self.is_system_disk(disk):
+                raise HelperError("this disk is the system disk or a registered archive disk; it's never erased")
+            if not isinstance(disk_size, int) or self._sectors(disk) * 512 != disk_size:
+                raise HelperError("this isn't the disk you confirmed (its size differs). Nothing was erased.")
+            mine, _others = self._records_of(disk)
+            if not mine:
+                raise HelperError("Archivist has no record of starting to erase this disk, so it won't erase it now. "
+                                  "Nothing was erased.")
+            if self._mounts_of_disk(disk):
+                raise HelperError("the disk is mounted, so it isn't as Archivist left it. Nothing was erased.")
+            parts = self.partitions_of(disk)
+            # Formatting stopped partway can leave an NTFS that can't be opened. On the partition
+            # table written here, as its only partition, that one is this helper's own: it may go.
+            # (Any filesystem that can be opened drops the record when it's mounted.)
+            ptuuid = self._blkid(f"/dev/{disk}").get("PTUUID", "")
+            own_ntfs = len(parts) == 1 and any(
+                r.get("ptuuid") and r["ptuuid"] == ptuuid and r.get("step") == "formatting" for r in mine)
+            for name in [disk, *parts]:
+                b = self._blkid(f"/dev/{name}")
+                head = self._head(f"/dev/{name}")
+                found = b.get("TYPE") or (signatures.detect(head) if name != disk else None)
+                if found and not (own_ntfs and name != disk and found == "ntfs"):
+                    raise HelperError(f"/dev/{name} has a filesystem ({found}) on it now, so it isn't as Archivist "
+                                      "left it. Nothing was erased.")
+                if name != disk and signatures.entropy(head) > 7.9:
+                    raise HelperError(f"/dev/{name} looks encrypted now, so it isn't as Archivist left it. Nothing "
+                                      "was erased.")
+            self._require_erase_tools()
+            return self._wipe_and_format(disk, label or mine[-1].get("label") or "")
+
+    def _require_erase_tools(self) -> None:
         missing = [t for t in ERASE_TOOLS if not self._have(t)]
         if missing:
             raise HelperError(f"{', '.join(missing)} isn't installed: run the setup script again (sudo "
                               "./deploy/setup.sh). Nothing was erased.")
 
-        for m in self._mounts_of_disk(disk):
-            self._must(["umount", m.target], f"unmounting {m.target}")
-        if self._mounts_of_disk(disk):
-            raise HelperError("the drive is still mounted. Nothing was erased.")
+    def _wipe_and_format(self, disk: str, label: str) -> dict:
+        """Wipe a checked, unmounted disk and format it as one NTFS partition on GPT. A record
+        of it is kept until it's done, so an erase that doesn't finish can be finished later."""
+        from archivist.devices import erase
+        size = self._sectors(disk) * 512
+        rec = {"id": secrets.token_hex(8), "serial": self._disk_serial(disk), "disk_size": size, "ptuuid": "",
+               "label": erase.fs_label(label), "started": datetime.now().isoformat(timespec="seconds"),
+               "step": "wiping", "error": ""}
+        _mine, others = self._records_of(disk)
+        self._save_erase_records(others + [rec])
+
+        def note(**kw) -> None:
+            rec.update(kw)
+            self._save_erase_records([r for r in self._erase_records() if r.get("id") != rec["id"]] + [rec])
+
         old = self.partitions_of(disk)
         new: list[str] = []
-        # Hold udev back meanwhile, as setup.sh's own instructions do: its rule makes every new
-        # partition read-only the moment it appears, which formatting would trip over.
-        self._must(["udevadm", "control", "--stop-exec-queue"], "pausing udev")
+        log.info("erase: erasing /dev/%s (%d bytes, partitions %s)", disk, size, old)
         try:
-            for name in [disk, *old]:
-                self._must(["blockdev", "--setrw", f"/dev/{name}"], f"making /dev/{name} writable")
-            for name in old:
-                self._must(["wipefs", "--all", f"/dev/{name}"], f"clearing /dev/{name}")
-            self._must(["wipefs", "--all", f"/dev/{disk}"], f"clearing /dev/{disk}")
-            self._must(["parted", "--script", f"/dev/{disk}", "mklabel", "gpt", "mkpart", "Archive", "ntfs",
-                        "1MiB", "100%"], "writing the partition table")
-            self.run(["partprobe", f"/dev/{disk}"])
-            for _ in range(50):
-                new = self.partitions_of(disk)
-                if len(new) == 1:
-                    break
-                time.sleep(0.2)
-            if len(new) != 1:
-                raise HelperError(f"the new partition didn't appear (found {len(new)}); unplug the disk and plug "
-                                  "it back in, then try again")
-            self._must(["blockdev", "--setrw", f"/dev/{new[0]}"], f"making /dev/{new[0]} writable")
-            self._must(["mkfs.ntfs", "--quick", "--label", erase.fs_label(label), f"/dev/{new[0]}"],
-                       "formatting it as NTFS")
-        finally:
-            self.run(["udevadm", "control", "--start-exec-queue"])
-        self.run(["udevadm", "settle", "--timeout=30"])
-        made = self._blkid(f"/dev/{new[0]}")
-        if made.get("TYPE") != "ntfs" or not made.get("UUID"):
-            raise HelperError("formatting didn't leave an NTFS filesystem; unplug the disk and plug it back in, then "
-                              "try again")
-        return {"partition": f"/dev/{new[0]}", "fs_uuid": made["UUID"], "ptuuid": self._blkid(f"/dev/{disk}").get(
-            "PTUUID", "")}
+            # Hold udev back meanwhile, as setup.sh's own instructions do: its rule makes every new
+            # partition read-only the moment it appears, which formatting would trip over.
+            self._must(["udevadm", "control", "--stop-exec-queue"], "pausing udev")
+            try:
+                for name in [disk, *old]:
+                    self._must(["blockdev", "--setrw", f"/dev/{name}"], f"making /dev/{name} writable")
+                for name in old:
+                    self._must(["wipefs", "--all", f"/dev/{name}"], f"clearing /dev/{name}")
+                self._must(["wipefs", "--all", f"/dev/{disk}"], f"clearing /dev/{disk}")
+                note(step="partitioning")
+                self._must(["parted", "--script", f"/dev/{disk}", "mklabel", "gpt", "mkpart", "Archive", "ntfs",
+                            "1MiB", "100%"], "writing the partition table")
+                self._try(["partprobe", f"/dev/{disk}"], timeout=STEP_TIMEOUT["partprobe"])
+                for _ in range(50):
+                    new = self.partitions_of(disk)
+                    if len(new) == 1:
+                        break
+                    time.sleep(0.2)
+                if len(new) != 1:
+                    raise HelperError(f"the new partition didn't appear (found {len(new)}); unplug the disk and plug "
+                                      "it back in, then try again")
+                note(step="formatting", ptuuid=self._blkid(f"/dev/{disk}").get("PTUUID", ""))
+                self._must(["blockdev", "--setrw", f"/dev/{new[0]}"], f"making /dev/{new[0]} writable")
+                try:
+                    self._must(["mkfs.ntfs", "--quick", "--label", erase.fs_label(label), f"/dev/{new[0]}"],
+                               "formatting it as NTFS")
+                except HelperError:
+                    # Leave no half-made filesystem that could pass for a finished one.
+                    self._try(["wipefs", "--all", f"/dev/{new[0]}"], timeout=120)
+                    raise
+            finally:
+                self.run(["udevadm", "control", "--start-exec-queue"])
+            self.run(["udevadm", "settle", "--timeout=30"])
+            made = self._blkid(f"/dev/{new[0]}")
+            if made.get("TYPE") != "ntfs" or not made.get("UUID"):
+                raise HelperError("formatting didn't leave an NTFS filesystem; unplug the disk and plug it back in, "
+                                  "then try again")
+        except Exception as e:
+            note(error=str(e) or type(e).__name__)
+            log.warning("erase: /dev/%s not finished: %s", disk, e)
+            raise
+        self._save_erase_records([r for r in self._erase_records() if r.get("id") != rec["id"]])
+        log.info("erase: /dev/%s erased and formatted as NTFS", disk)
+        return {"partition": f"/dev/{new[0]}", "fs_uuid": made["UUID"],
+                "ptuuid": self._blkid(f"/dev/{disk}").get("PTUUID", "")}
 
     def cmd_allowlist(self) -> dict:
         return {"lines": [ln for ln in self._allowlist_lines() if ln.strip() and not ln.startswith("#")]}

@@ -1,6 +1,6 @@
 <script>
   import { api, toast } from '../state.svelte.js';
-  import { bytes, fsName } from '../format.js';
+  import { bytes, datetime, fsName } from '../format.js';
 
   // archive: how many archive disks and second-copy disks are registered already.
   let { device, archive = { destination: 0, mirror: 0 }, onchange = () => {} } = $props();
@@ -46,6 +46,10 @@
     }
   };
   const nextNo = $derived((mode === 'mirror' ? archive.mirror : archive.destination) + 1);
+  // Erasing it, or erasing that didn't finish: what it's to become.
+  const attempt = $derived(device.erase_attempt || {});
+  const becoming = (lbl, role) => `“${lbl}”, ${role === 'mirror' ? 'for the second copy' : 'for the archive'}`;
+  const finish = () => call(`/api/devices/${device.kname}/finish-erase`, {}, 'Erasing it again…');
   const found = $derived(device.erase?.found || []);
   const foundText = $derived(found.length > 4 ? `${found.slice(0, 4).join(', ')} and ${found.length - 4} more` : found.join(', '));
   function use(m, erase = false) {
@@ -59,10 +63,11 @@
 <article class="card stack" class:attention={device.state === 'new' || device.state === 'ambiguous'}>
   <div class="row between">
     <h3>{device.state === 'ambiguous' ? 'Which drive is this?' : device.state === 'new' ? 'New drive connected' : name}</h3>
-    <span class="badge {device.state === 'error' ? 'bad' : device.state === 'encrypted' ? 'warn' : 'info'}">
+    <span class="badge {device.state === 'error' || device.state === 'erase_failed' ? 'bad' : device.state === 'encrypted' ? 'warn' : 'info'}">
       {{ new: 'Needs a name', ambiguous: 'Please confirm', encrypted: 'Locked', error: "Couldn't open",
         unsupported: 'Not readable', ignored: 'Nothing to scan', matching: 'Identifying…', link_requested: 'Setting up…',
-        dest_requested: 'Setting up…', erase_requested: 'Erasing…', erased: 'Setting up…' }[device.state] ?? device.state}
+        dest_requested: 'Setting up…', erase_requested: 'Erasing…', erasing: 'Erasing…', erased: 'Setting up…',
+        erase_failed: "Erase didn't finish" }[device.state] ?? device.state}
     </span>
   </div>
   <p class="small muted">
@@ -122,6 +127,9 @@
             {/if}
           {/if}
         </div>
+        {#if device.erase_error}
+          <p class="note warn small">Erasing it didn't start: {device.erase_error} Nothing on it was changed.</p>
+        {/if}
         {#if device.erase}
           <p class="note neutral small">
             {#if found.length}
@@ -186,6 +194,27 @@
         </div>
       </form>
     {/if}
+  {:else if device.state === 'erasing' || device.state === 'erase_requested'}
+    <p class="note neutral small">
+      Erasing it and formatting it as NTFS{#if device.requested_label}, to become
+        {becoming(device.requested_label, device.requested_role)}{/if}. On a big or slow drive formatting can take
+      several minutes: leave it plugged in.
+    </p>
+  {:else if device.state === 'erase_failed'}
+    <div class="note bad stack" style="gap:6px">
+      <p>
+        Archivist started erasing this drive{#if attempt.at}{' '}on {datetime(attempt.at)}{/if}, but it didn't
+        finish{#if attempt.error}: {attempt.error}{:else}.{/if}
+      </p>
+      <p class="small">
+        Nothing of yours was on it: Archivist checked before it started. Finishing erases it again and formats it as
+        NTFS{#if attempt.label}, to become {becoming(attempt.label, attempt.role)}{/if}. If it fails again, try another
+        USB port or cable: the drive or its connection may be failing.
+      </p>
+    </div>
+    <div>
+      <button class="btn small primary" disabled={busy || !attempt.label} onclick={finish}>Finish erasing</button>
+    </div>
   {:else if device.state === 'encrypted' || device.state === 'unsupported' || device.state === 'ignored'}
     <p class="note {device.state === 'encrypted' ? 'warn' : 'neutral'}">{device.explanation}</p>
   {:else if device.state === 'error'}

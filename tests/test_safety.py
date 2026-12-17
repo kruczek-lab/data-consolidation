@@ -303,36 +303,56 @@ class EraseRig:
         monkeypatch.setattr(erase, "used_bytes", lambda path: 5_000_000)
         self.hash = identity.root_listing(str(self.mount))["hash"]
         self.calls: list[list[str]] = []
-        self.fail = None
-        self.formatted = False
+        self.timeouts: dict[str, float | None] = {}
+        self.fail = None                 # a tool that fails
+        self.hang = None                 # a tool that doesn't finish in time
+        self.fs = "exfat"                # what's on sdb1
+        self.ptuuid = "old-pt"           # the disk's partition table
         self.h.run = self.run
+        self.h._head = lambda dev: b"\0" * 65536
 
-    def run(self, cmd):
+    PART = "PART_ENTRY_TYPE=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\n"
+
+    def run(self, cmd, timeout=None):
         self.calls.append(cmd)
-        out, rc = "", 0
+        self.timeouts[cmd[0]] = timeout
+        if self.hang and cmd[0] == self.hang:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        out, rc = "", 1 if self.fail and cmd[0] == self.fail else 0
         if cmd[0] == "blkid":
             dev = cmd[-1]
             if "PTUUID" in cmd:
-                out = "new-pt\n" if self.formatted else ""
+                out = f"{self.ptuuid}\n" if self.ptuuid else ""
             elif dev == "/dev/sdb1":
-                out = "TYPE=ntfs\nUUID=0011223344556677\n" if self.formatted else \
-                    "TYPE=exfat\nUUID=ABCD-1234\nPART_ENTRY_TYPE=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\n"
+                out = {"exfat": "TYPE=exfat\nUUID=ABCD-1234\n", "ntfs": "TYPE=ntfs\nUUID=0011223344556677\n",
+                       "": ""}[self.fs] + self.PART
             elif dev[5:] in self.sides:
                 out = f"PART_ENTRY_TYPE={self.sides[dev[5:]]['type']}\n"
             elif dev == "/dev/sdb":
-                out = "PTUUID=new-pt\n" if self.formatted else ""
+                out = f"PTUUID={self.ptuuid}\n" if self.ptuuid else ""
+        elif cmd[0] == "lsblk":
+            out = "WD-TEST1\n"
+        elif rc:
+            pass
         elif cmd[0] == "umount":
             self.mountinfo.write_text("")
+        elif cmd[0] == "wipefs":
+            if cmd[-1] == "/dev/sdb1":
+                self.fs = ""
+            elif cmd[-1] == "/dev/sdb":
+                self.ptuuid = ""
         elif cmd[0] == "mkfs.ntfs":
-            self.formatted = True
+            self.fs = "ntfs"
         elif cmd[0] == "parted":                 # the new table has one partition: sdb1
+            self.ptuuid = "new-pt"
             for part in self.sides:
                 link = self.sysfs / "class/block" / part
                 (link.resolve() / "partition").unlink()
                 link.unlink()
-        if self.fail and cmd[0] == self.fail:
-            rc = 1
         return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="boom" if rc else "")
+
+    def records(self):
+        return self.h._erase_records()
 
     def erase(self, **kw):
         args = dict(dev="/dev/sdb", part="/dev/sdb1", fs_uuid="ABCD-1234", disk_size=512_000,
@@ -348,7 +368,7 @@ def test_helper_erases_a_new_disk_and_formats_it_as_ntfs(tmp_path, monkeypatch):
     rig = EraseRig(tmp_path, monkeypatch)
     got = rig.erase()
     assert got == {"partition": "/dev/sdb1", "fs_uuid": "0011223344556677", "ptuuid": "new-pt"}
-    steps = [c for c in rig.calls if c[0] != "blkid"]
+    steps = [c for c in rig.calls if c[0] not in ("blkid", "lsblk")]
     assert steps == [
         ["umount", str(rig.mount)],
         ["udevadm", "control", "--stop-exec-queue"],
@@ -361,6 +381,9 @@ def test_helper_erases_a_new_disk_and_formats_it_as_ntfs(tmp_path, monkeypatch):
         ["udevadm", "control", "--start-exec-queue"],
         ["udevadm", "settle", "--timeout=30"],
     ]
+    # Formatting a big, slow drive can take minutes: it may take an hour before it's taken to be stuck.
+    assert rig.timeouts["mkfs.ntfs"] == 3600 and rig.timeouts["parted"] == 600
+    assert rig.records() == []                    # done: nothing left unfinished
 
 
 def test_helper_restarts_udev_when_formatting_fails(tmp_path, monkeypatch):
@@ -368,7 +391,115 @@ def test_helper_restarts_udev_when_formatting_fails(tmp_path, monkeypatch):
     rig.fail = "mkfs.ntfs"
     with pytest.raises(HelperError, match="formatting it as NTFS failed"):
         rig.erase()
+    # What formatting left is wiped, so nothing half-made can pass for a filesystem; udev runs again.
+    assert rig.calls[-2:] == [["wipefs", "--all", "/dev/sdb1"], ["udevadm", "control", "--start-exec-queue"]]
+    [rec] = rig.records()
+    assert rec["step"] == "formatting" and rec["ptuuid"] == "new-pt" and rec["serial"] == "WD-TEST1"
+    assert rec["disk_size"] == 512_000 and rec["label"] == "Archive 1" and "boom" in rec["error"]
+
+
+def test_helper_stops_a_format_that_takes_too_long_and_remembers_the_disk(tmp_path, monkeypatch):
+    """A WD Elements drive whose format ran past the old 3-minute limit: it's stopped, said
+    plainly, udev runs again, and the helper remembers the disk so the erase can be finished."""
+    rig = EraseRig(tmp_path, monkeypatch)
+    rig.hang = "mkfs.ntfs"
+    resp = rig.h.handle({"cmd": "erase_disk", "args": dict(
+        dev="/dev/sdb", part="/dev/sdb1", fs_uuid="ABCD-1234", disk_size=512_000, listing_hash=rig.hash,
+        label="Archive 1")})
+    assert resp["ok"] is False and "formatting it as NTFS didn't finish in 60 minutes" in resp["error"]
     assert rig.calls[-1] == ["udevadm", "control", "--start-exec-queue"]
+    [rec] = rig.records()
+    assert rec["step"] == "formatting" and "didn't finish" in rec["error"]
+
+
+def _left_half_erased(tmp_path, monkeypatch):
+    rig = EraseRig(tmp_path, monkeypatch)
+    rig.hang = "mkfs.ntfs"
+    with pytest.raises(HelperError):
+        rig.erase()
+    rig.hang = None
+    rig.calls.clear()
+    return rig
+
+
+def test_helper_finishes_an_erase_it_started(tmp_path, monkeypatch):
+    rig = _left_half_erased(tmp_path, monkeypatch)
+    assert rig.fs == "" and rig.ptuuid == "new-pt"
+    got = rig.h.handle({"cmd": "finish_erase", "args": {"dev": "/dev/sdb", "disk_size": 512_000}})
+    assert got == {"ok": True, "result": {"partition": "/dev/sdb1", "fs_uuid": "0011223344556677", "ptuuid": "new-pt"}}
+    assert ["mkfs.ntfs", "--quick", "--label", "Archive 1", "/dev/sdb1"] in rig.calls   # the name asked for at first
+    assert rig.records() == []
+    # The partition table it wrote is gone, but the disk's serial number still names it.
+    rig = _left_half_erased(tmp_path / "2", monkeypatch)
+    rig.ptuuid = ""
+    assert rig.h.handle({"cmd": "finish_erase", "args": {"dev": "/dev/sdb", "disk_size": 512_000}})["ok"]
+
+
+def test_helper_finishes_an_erase_that_left_a_half_made_ntfs_on_its_own_partition_table(tmp_path, monkeypatch):
+    """Stopped partway (unplugged mid-format, say), formatting can leave an NTFS that can't be
+    opened. On the partition table the helper wrote, that's its own; anywhere else it isn't."""
+    rig = _left_half_erased(tmp_path, monkeypatch)
+    rig.fs = "ntfs"
+    assert rig.h.handle({"cmd": "finish_erase", "args": {"dev": "/dev/sdb", "disk_size": 512_000}})["ok"]
+    rig = _left_half_erased(tmp_path / "2", monkeypatch)
+    rig.fs, rig.ptuuid = "ntfs", "made-elsewhere"       # the same disk by its serial, but formatted since
+    with pytest.raises(HelperError, match=r"has a filesystem \(ntfs\) on it now"):
+        rig.h.cmd_finish_erase("/dev/sdb", 512_000)
+    assert not rig.wrote()
+
+
+@pytest.mark.parametrize("case, match", [
+    ("never started", "no record of starting to erase"),
+    ("other disk", "no record of starting to erase"),
+    ("size", "its size differs"),
+    ("formatted since", r"has a filesystem \(exfat\) on it now"),
+    ("encrypted since", "looks encrypted now"),
+    ("mounted", "mounted"),
+    ("allowlisted", "never erased"),
+    ("partition", "a partition, not a whole disk"),
+])
+def test_helper_never_finishes_erasing_a_disk_it_did_not_start_or_that_changed(tmp_path, monkeypatch, case, match):
+    rig = EraseRig(tmp_path, monkeypatch) if case == "never started" else _left_half_erased(tmp_path, monkeypatch)
+    rig.fs = "" if case == "never started" else rig.fs      # a damaged drive looks the same: never touched
+    real = rig.run
+    kw = {"dev": "/dev/sdb", "disk_size": 512_000}
+    if case == "other disk":
+        rig.ptuuid = "someone-elses"
+        rig.h.run = lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "OTHER-SERIAL\n", "") \
+            if cmd[0] == "lsblk" else real(cmd, **k)
+    elif case == "size":
+        kw["disk_size"] = 1_024_000
+    elif case == "formatted since":
+        rig.fs = "exfat"
+    elif case == "encrypted since":
+        rig.h._head = lambda dev: os.urandom(65536) if dev == "/dev/sdb1" else b"\0" * 65536
+    elif case == "mounted":
+        rig.mountinfo.write_text(f"40 35 8:17 / {rig.mount} ro shared:1 - exfat /dev/sdb1 ro\n")
+    elif case == "allowlisted":
+        (tmp_path / "etc/writable-disks").write_text("ptuuid=new-pt size=1000\n")
+    elif case == "partition":
+        kw["dev"] = "/dev/sdb1"
+    with pytest.raises(HelperError, match=match):
+        rig.h.cmd_finish_erase(**kw)
+    assert not rig.wrote() and not any(c[:2] == ["udevadm", "control"] for c in rig.calls)
+
+
+def test_a_disk_with_a_readable_filesystem_is_no_longer_half_erased(tmp_path, monkeypatch):
+    """Formatted and used elsewhere since: the record is dropped when it's opened, so finishing
+    can never be offered for it again, even if its filesystem is damaged later."""
+    rig = _left_half_erased(tmp_path, monkeypatch)
+    rig.fs = "exfat"
+    rig.h._setro = lambda kname: None
+    real = rig.run
+
+    def mounting(cmd, **k):
+        if cmd[0] == "mount":
+            rig.mountinfo.write_text(f"40 35 8:17 / {rig.mount} ro shared:1 - exfat /dev/sdb1 ro\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real(cmd, **k)
+    rig.h.run = mounting
+    rig.h.cmd_mount_source("/dev/sdb1", "exfat")
+    assert rig.records() == []
 
 
 @pytest.mark.parametrize("case, match", [
@@ -404,7 +535,8 @@ def test_helper_never_erases_a_disk_that_is_not_what_was_confirmed(tmp_path, mon
         (tmp_path / "etc").mkdir(exist_ok=True)
         (tmp_path / "etc/writable-disks").write_text("ptuuid=old-pt size=1000\n")
         real = rig.run
-        rig.h.run = lambda cmd: subprocess.CompletedProcess(cmd, 0, "old-pt\n", "") if "PTUUID" in cmd else real(cmd)
+        rig.h.run = lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "old-pt\n", "") if "PTUUID" in cmd \
+            else real(cmd, **k)
     elif case == "system":
         rig.mountinfo.write_text(rig.mountinfo.read_text() + "41 35 8:18 / / rw shared:2 - ext4 /dev/sdb1 rw\n")
     elif case == "bad path":

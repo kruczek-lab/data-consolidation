@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 import sqlite3
+import threading
 from typing import Callable
 
 from archivist import db, settings
@@ -46,6 +47,7 @@ class DeviceManager:
         self.probe = probe
         self.helper = helper
         self.notify = notify or (lambda kind, title, msg: None)
+        self._erasers: dict[str, threading.Thread] = {}     # disk -> the thread erasing it
 
     # ── main loop entry ─────────────────────────────────────────────────────────
     def refresh(self) -> dict:
@@ -57,12 +59,18 @@ class DeviceManager:
             return changes
         allow = read_allowlist(self.cfg.writable_disks_file)
         rows = {r["kname"]: r for r in db.fetch_all(self.conn, "SELECT * FROM attached_device")}
+        busy = self._erasing_disks()      # left alone while they're erased: partitions come and go
         for kname in set(rows) - set(current):
+            if rows[kname]["disk_kname"] in busy:
+                continue
             self._detached(rows[kname])
             changes["detached"].append(kname)
         for kname, info in current.items():
+            if info.disk_kname in busy:
+                continue
             row = rows.get(kname)
-            if row and self._same_device(row, info):
+            if (row and row["match_state"] not in ("erasing", "erased") and self._same_device(row, info)
+                    and not self._learned_more(row, info)):
                 # A system partition first seen before its type was known: set it aside now.
                 if row["match_state"] == "new" and self._ignore_reason(info, json.loads(row["info"])):
                     self._ignore(info, json.loads(row["info"]))
@@ -92,6 +100,15 @@ class DeviceManager:
             info.parttype = stored.get("parttype") or ""
         self._upsert_row(info, "ignored",
                          extra={"explanation": self._ignore_reason(info) + ": nothing of yours is stored here."})
+
+    @staticmethod
+    def _learned_more(row: dict, info: VolumeInfo) -> bool:
+        """A drive set aside as unreadable while the probe didn't yet know its filesystem (udev
+        still busy with it, or a format just finishing): look at it again once it does."""
+        if row["match_state"] not in ("unsupported", "erase_failed"):
+            return False
+        old = json.loads(row["info"])
+        return bool((info.fstype and not old.get("fstype")) or (info.uuid and not old.get("uuid")))
 
     @staticmethod
     def _same_device(row: dict, info: VolumeInfo) -> bool:
@@ -172,6 +189,11 @@ class DeviceManager:
             return True
         fstype = cls["fstype"]
         if fstype not in mountopts.SOURCE_FS:
+            attempt = None if fstype else self._erase_attempt(info)
+            if attempt:
+                # Erasing it from the Drives page didn't finish: say so, and offer to finish it.
+                self._upsert_row(info, "erase_failed", extra={"erase_attempt": attempt})
+                return True
             why = cls["explanation"] or f"Archivist can't read {fstype} volumes."
             self._upsert_row(info, "unsupported", extra={"explanation": why, "fstype": fstype})
             return True
@@ -181,6 +203,12 @@ class DeviceManager:
         try:
             mount_path = self.helper.mount_source(info.dev_path, fstype, codepage)
         except HelperError as e:
+            attempt = self._erase_attempt(info)
+            if attempt:
+                # What an erase stopped partway left (a format that can't be opened): offer to finish it.
+                why = attempt.get("error") or f"what it left can't be opened ({e})"
+                self._upsert_row(info, "erase_failed", extra={"erase_attempt": {**attempt, "error": why}})
+                return True
             self._upsert_row(info, "error", mount_error=str(e))
             log_event(self.conn, "error", "mount_failed", f"Couldn't open {self._describe(info)} read-only: {e}",
                       dedup_key=f"mount:{info.uuid or info.kname}")
@@ -194,6 +222,13 @@ class DeviceManager:
                  if v["id"] not in attached_ids]
         res = identity.match(fp, cands)
         used = self.probe.used_bytes(mount_path)
+        attempt = self._erase_attempt(info)
+        note = {}
+        if attempt:
+            # It has a readable filesystem, so it isn't left half-erased (or it was never touched).
+            self._meta_del(self.conn, self._attempt_key(info))
+            if attempt.get("error"):
+                note = {"erase_error": attempt["error"]}
         wanted = self._erased_for(info.uuid) if res["state"] == "new" else None
         if wanted:
             # Erased from the Drives page a moment ago: it becomes the archive disk asked for.
@@ -203,7 +238,7 @@ class DeviceManager:
             return True
         self._upsert_row(info, res["state"] if res["state"] != "matched" else "matching",
                          candidates=res["candidates"], mount_path=mount_path,
-                         extra={"fingerprint": fp, "used_bytes": used})
+                         extra={"fingerprint": fp, "used_bytes": used, **note})
         if res["state"] == "matched":
             self._link(info.kname, res["volume_id"], identity_state="auto")
         elif res["state"] == "ambiguous":
@@ -324,17 +359,51 @@ class DeviceManager:
         self.conn.execute("DELETE FROM meta WHERE key=?", (f"erased:{uuid}",))
         return json.loads(row[0])
 
+    # ── erasing a new disk ──────────────────────────────────────────────────────
+    def _erasing_disks(self) -> set[str]:
+        for disk in [d for d, t in self._erasers.items() if not t.is_alive()]:
+            del self._erasers[disk]
+        return set(self._erasers)
+
+    @staticmethod
+    def _attempt_key(info: VolumeInfo) -> str:
+        """Where an erase of this disk is remembered until it's done: by its serial number (the
+        same before and after), else by where it's connected."""
+        return f"erase_attempt:{info.serial or info.disk_kname}:{info.disk_size}"
+
+    def _erase_attempt(self, info: VolumeInfo) -> dict | None:
+        return self._meta_get(self.conn, self._attempt_key(info))
+
+    @staticmethod
+    def _meta_get(conn, key: str) -> dict | None:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _meta_put(conn, key: str, value: dict) -> None:
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (key, json.dumps(value)))
+
+    @staticmethod
+    def _meta_del(conn, key: str) -> None:
+        conn.execute("DELETE FROM meta WHERE key=?", (key,))
+
     def _erase(self, row: dict, current: dict) -> None:
         """Erase a new disk that holds nothing of yours, asked for on the Drives page. Checked
-        again first, on what it holds now; the root helper checks it once more itself."""
+        again first, on what it holds now; the root helper checks it once more itself. Or
+        finish erasing one whose erasing didn't finish, which the helper allows only for a disk
+        it started erasing itself."""
         payload = json.loads(row["info"])
         role = payload.get("requested_role") or "destination"
         label = payload.get("requested_label") or ""
+        finish = bool(payload.pop("finish", False))
         info = current.get(row["kname"])
+        if info is not None and info.disk_kname in self._erasing_disks():
+            return                                     # still at it
         payload.pop("requested_role", None)
         payload.pop("requested_label", None)
         stored = VolumeInfo(**{k: v for k, v in payload.items() if k in VolumeInfo.__dataclass_fields__})
-        extras = {k: payload[k] for k in ("fingerprint", "used_bytes") if k in payload}
+        extras = {k: payload[k] for k in ("fingerprint", "used_bytes", "erase_attempt") if k in payload}
 
         def refuse(why: str) -> None:
             self._upsert_row(info or stored, "error", mount_path=row["mount_path"], extra=extras,
@@ -343,6 +412,13 @@ class DeviceManager:
 
         if info is None or not self._same_device(row, info):
             return refuse("it was unplugged or changed before it could be erased.")
+        if finish:
+            if info.fstype and info.fstype != "ntfs":       # (a format stopped partway may leave NTFS)
+                return refuse("it has a filesystem on it now, so it isn't as Archivist left it.")
+            if not self._erase_attempt(info):
+                return refuse("Archivist has no record of starting to erase it.")
+            disk, size = f"/dev/{info.disk_kname}", info.disk_size
+            return self._start_erase(info, label, role, lambda h: h.finish_erase(disk, size, label))
         info.fstype, info.uuid = info.fstype or stored.fstype, info.uuid or stored.uuid
         mount = row["mount_path"]
         fp = identity.fingerprint(info, identity.root_listing(mount)) if mount else {}
@@ -356,19 +432,41 @@ class DeviceManager:
         verdict = erase.check(fp, self.probe.used_bytes(mount), sides)
         if not verdict["ok"]:
             return refuse(verdict["why"])
+        args = (f"/dev/{info.disk_kname}", info.dev_path, info.uuid, info.disk_size, fp["listing_hash"], label)
+        self._start_erase(info, label, role, lambda h: h.erase_disk(*args))
+
+    def _start_erase(self, info: VolumeInfo, label: str, role: str, call) -> None:
+        """Erasing takes from seconds to many minutes (formatting a slow drive): it runs in its
+        own thread, and the disk is left alone meanwhile. It's remembered until it's done, so
+        if it doesn't finish the drive's card says so and offers to finish it."""
+        key = self._attempt_key(info)
+        self._meta_put(self.conn, key, {"label": label, "role": role, "at": now_iso(), "error": "",
+                                        "serial": info.serial, "disk_size": info.disk_size})
+        self._upsert_row(info, "erasing", extra={"requested_label": label, "requested_role": role})
+        t = threading.Thread(target=self._run_erase, args=(call, key, label, role, self._describe(info)),
+                             name=f"erase-{info.disk_kname}", daemon=True)
+        self._erasers[info.disk_kname] = t
+        t.start()
+
+    def _run_erase(self, call, key: str, label: str, role: str, describe: str) -> None:
+        conn = db.connect(self.cfg.db_path)
         try:
-            made = self.helper.erase_disk(f"/dev/{info.disk_kname}", info.dev_path, info.uuid, info.disk_size,
-                                          fp["listing_hash"], label)
-        except HelperError as e:
-            self._upsert_row(info, "error", extra=extras, mount_error=f"Erasing failed: {e}")
-            log_event(self.conn, "error", "erase_failed", f"Erasing {self._describe(info)} failed: {e}")
-            return
-        self.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                          (f"erased:{made['fs_uuid']}", json.dumps({"label": label, "role": role, "at": now_iso()})))
-        self._upsert_row(info, "erased", extra=extras)
-        what = "the archive" if role == "destination" else "the second copy"
-        log_event(self.conn, "info", "disk_erased", f"Erased {self._describe(info)} and formatted it as NTFS. "
-                  f"Setting it up as “{label}”, for {what}.")
+            try:
+                made = call(self.helper)
+            except Exception as e:  # noqa: BLE001 - whatever went wrong is said on the drive's card
+                why = str(e) or type(e).__name__
+                rec = self._meta_get(conn, key) or {"label": label, "role": role}
+                rec.update(error=why, failed_at=now_iso())
+                self._meta_put(conn, key, rec)
+                log_event(conn, "error", "erase_failed", f"Erasing {describe} failed: {why}")
+                return
+            self._meta_put(conn, f"erased:{made['fs_uuid']}", {"label": label, "role": role, "at": now_iso()})
+            self._meta_del(conn, key)
+            what = "the archive" if role == "destination" else "the second copy"
+            log_event(conn, "info", "disk_erased", f"Erased {describe} and formatted it as NTFS. "
+                      f"Setting it up as “{label}”, for {what}.")
+        finally:
+            conn.close()
 
     # ── destination ─────────────────────────────────────────────────────────────
     def _destination_for(self, info: VolumeInfo) -> dict | None:
