@@ -542,6 +542,11 @@ class Worker:
                                      "AND state='running') LIMIT 1").fetchone()
             if not busy:
                 queue_job(self.conn, "plan")
+        # An approved plan follows the archive disks: register a bigger one, or change their size in Settings,
+        # and what's still to copy is laid out on them again (a running copy does that itself, disk by disk).
+        if not any(self._job_kind(j) in COPY_JOBS for j in list(self.threads)) and not self.conn.execute(
+                "SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='running' LIMIT 1").fetchone():
+            copy_control.refit(self.conn)
 
     def watch_stalls(self) -> None:
         limit = int(settings.get(self.conn, "stall_seconds"))

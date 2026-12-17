@@ -54,8 +54,9 @@ def _card(conn, p: dict, cur_basis: dict, latest_id: int) -> dict:
         # registered since.
         if p["state"] == "approved" or not stale:
             summary["disks"] = _disk_cards(conn, p["id"], summary.get("disks") or [])
-        live = preflight.space(conn, summary)
-        pre = sorted([live if c["key"] == "space" else c for c in pre], key=lambda c: preflight.LEVELS[c["level"]])
+        live, big = preflight.space(conn, summary), preflight.too_big(summary)
+        pre = [live if c["key"] == "space" else c for c in pre if c["key"] != "too_big"] + ([big] if big else [])
+        pre = sorted(pre, key=lambda c: preflight.LEVELS[c["level"]])
     if p["state"] == "ready":
         if p["id"] != latest_id:
             why = "A newer plan has been made."

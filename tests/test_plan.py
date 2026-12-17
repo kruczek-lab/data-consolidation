@@ -378,6 +378,66 @@ def test_the_plan_says_how_many_archive_disks_it_needs(planned, tmp_path):
     assert plan_views.overview(conn)["plan"]["can_approve"]
 
 
+def test_an_approved_plan_is_laid_out_again_on_a_bigger_archive_disk(planned, tmp_path, monkeypatch):
+    """Approved while disks were taken to be small (1 TB, say), then a 4 TB disk is registered:
+    the plan shows everything on it at once, not only once copying reaches it."""
+    from archivist.archive import pack
+    from archivist.copy import control
+    conn = _copy(planned[0], tmp_path)
+    settings.put(conn, "dest_margin_percent", 0)
+    settings.put(conn, "dest_margin_gb", 0)
+    assert control.refit(conn) is None                                     # no approved plan: nothing to do
+    pid = build.build_plan(conn)
+    summary, _ = _summary(conn, pid)
+    third = summary["new_bytes"] // 3
+    small = third
+    while pack.usable(conn, small, summary["files"]) < third:
+        small += third - pack.usable(conn, small, summary["files"])
+    with monkeypatch.context() as m:
+        m.setattr(pack, "new_disk_bytes", lambda conn: small)
+        pid = build.build_plan(conn)
+        assert len(_summary(conn, pid)[0]["disks"]) >= 2
+        plan_views.approve(conn, pid)
+    card = plan_views.overview(conn)["plan"]
+    assert card["state"] == "approved" and len(card["summary"]["disks"]) >= 2
+    big = 50 * summary["new_bytes"]
+    conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
+                 "VALUES ('Archive 1', 'destination', 'ntfs', 1, ?, ?, ?, ?)", (big, big, big, now_iso()))
+    out = control.refit(conn)
+    assert out["moved"] > 0 and out["too_big"] == 0
+    assert {r[0] for r in conn.execute("SELECT disk_no FROM plan_item WHERE plan_id=?", (pid,))} == {1}
+    card = plan_views.overview(conn)["plan"]
+    assert [(d["no"], d["label"]) for d in card["summary"]["disks"]] == [(1, "Archive 1")]
+    space = next(c for c in card["preflight"] if c["key"] == "space")
+    assert space["title"] == "Fits on your archive disks", space
+    assert "now needs 1 archive disk." in conn.execute(
+        "SELECT message FROM event WHERE code='plan_refit'").fetchone()[0]
+    assert control.refit(conn) is None                                     # done until the disks change again
+
+    # Room kept free in Settings that no disk can give: the files are left without a disk (as a
+    # plan being made leaves them), not failed, and are placed again once it's put back.
+    n = conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND pinned=0", (pid,)).fetchone()[0]
+    settings.put(conn, "dest_margin_gb", 10000)
+    assert control.refit(conn)["too_big"] == n
+    assert not conn.execute("SELECT 1 FROM plan_item WHERE plan_id=? AND copy_state IS NOT NULL", (pid,)).fetchone()
+    card = plan_views.overview(conn)["plan"]
+    assert next(c for c in card["preflight"] if c["key"] == "too_big")["count"] == n
+    settings.put(conn, "dest_margin_gb", 0)
+    assert control.refit(conn)["moved"] == n
+    assert {r[0] for r in conn.execute("SELECT disk_no FROM plan_item WHERE plan_id=?", (pid,))} == {1}
+    card = plan_views.overview(conn)["plan"]
+    assert not [c for c in card["preflight"] if c["key"] == "too_big"] and card["summary"]["too_big"] == 0
+
+    # Once copying has reached a disk, that disk is left to it: it knows what still fits (it
+    # may have said it's full). Only the disks after it are laid out again.
+    first = conn.execute("SELECT min(id) FROM plan_item WHERE plan_id=? AND pinned=0", (pid,)).fetchone()[0]
+    conn.execute("UPDATE plan_item SET copy_state='done' WHERE id=?", (first,))
+    conn.execute("UPDATE volume SET free_bytes=0 WHERE set_no=1")
+    settings.put(conn, "archive_disk_gb", 1)
+    assert control.refit(conn) == {"moved": 0, "too_big": 0}
+    assert {r[0] for r in conn.execute("SELECT disk_no FROM plan_item WHERE plan_id=?", (pid,))} == {1}
+
+
 # ── the Plan screen ────────────────────────────────────────────────────────────
 def _api(decided):
     import warnings

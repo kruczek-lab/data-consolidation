@@ -648,8 +648,10 @@ Each file is archived once. Identical copies come from the place the rules chose
   card lists each disk with what goes on it (for example *Photos/ 1998 … 2013*), and
   whether it's registered and connected. Disks not registered yet are counted at the size
   of the last one you registered (or set it in **Settings → Archive disk size**); you can
-  register them now or when copying asks. A file bigger than a whole disk is listed and
-  left out; it can't be split.
+  register them now or when copying asks. Register a disk of another size, or change that
+  setting, and the plan's disks are worked out again within a few seconds, even after
+  you've approved it (a disk copying has already reached is left as copying found it). A
+  file bigger than a whole disk is listed and left out; it can't be split.
 - **Before copying** lists what's worth knowing, most important first. Red items block
   approval: Archivist's own no-loss check finding a file that's neither in the plan nor
   left out for a reason. That would be a bug: please tell me.

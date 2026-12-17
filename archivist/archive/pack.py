@@ -15,7 +15,8 @@ room for the archive's own files (its README, the manifest and the lists).
 
 Disks not registered yet are taken to be as large as Settings says (archive_disk_gb), or as
 large as the last disk registered, or 1 TB. When a real disk turns out larger, smaller or
-fuller than that, the files still to copy are packed again from that disk on.
+fuller than that, the files still to copy are packed again from that disk on: as soon as
+it's registered (copy.control.refit, for an approved plan), and again when copying reaches it.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ SMALL_SHARE = 0.05              # folders up to this share of a disk move whole 
 DEFAULT_GB = 1000
 RANK = {"Music": 0, "Photos": 1, "Files": 2, "_Quarantine": 3}
 TODO = "p.plan_id=? AND p.pinned=0 AND p.copy_state IS NULL"
+TOO_BIG = "It's bigger than a whole archive disk, so it can't be copied to disks of that size."
 
 
 def alloc(size: int) -> int:
@@ -174,16 +176,18 @@ def plan_files(conn, plan_id: int) -> int:
     return conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=?", (plan_id,)).fetchone()[0]
 
 
-def repack(conn, plan_id: int, from_no: int, *, full: int | None = None, skip=()) -> dict:
+def repack(conn, plan_id: int, from_no: int, *, full: int | None = None, skip=(), fail_too_big: bool = True) -> dict:
     """Place the plan's files still to copy on archive disk ``from_no`` and later again,
     from what the disks really have free. ``full``: a disk with no more room for them.
-    ``skip``: items being written right now, which stay where they are.
+    ``skip``: items being written right now, which stay where they are. Files no disk can
+    take fail (copying), or with ``fail_too_big=False`` are left without a disk, as a plan
+    being made leaves them, so a later layout can still place them.
 
     Returns {"moved": files given another disk, "too_big": files no disk can take}.
     """
     skip = set(skip)
     rows = [r for r in conn.execute(f"SELECT p.id, p.dest_path, p.size, p.disk_no FROM plan_item p WHERE {TODO} "
-                                    "AND coalesce(p.disk_no, 1)>=?", (plan_id, from_no)) if r[0] not in skip]
+                                    "AND (p.disk_no IS NULL OR p.disk_no>=?)", (plan_id, from_no)) if r[0] not in skip]
     n = plan_files(conn, plan_id)
     room = spaces(conn, n)
     if full is not None:
@@ -195,13 +199,13 @@ def repack(conn, plan_id: int, from_no: int, *, full: int | None = None, skip=()
     placed, too_big = pack([(r[0], r[1], r[2]) for r in rows], room, new_room, first=from_no)
     was = {r[0]: r[3] for r in rows}
     changes = [(no, item) for item, no in placed.items() if was.get(item) != no]
+    changes += [(None, item) for item in too_big if not fail_too_big and was.get(item) is not None]
     if changes or too_big:
         with db.tx(conn):
             conn.executemany("UPDATE plan_item SET disk_no=? WHERE id=?", changes)
-            if too_big:
+            if too_big and fail_too_big:
                 conn.executemany("UPDATE plan_item SET copy_state='failed', error=? WHERE id=?",
-                                 [("It's bigger than a whole archive disk, so it can't be copied to disks of that size.",
-                                   i) for i in too_big])
+                                 [(TOO_BIG, i) for i in too_big])
             save_overview(conn, plan_id)
     return {"moved": len(changes), "too_big": len(too_big)}
 
@@ -265,4 +269,11 @@ def save_overview(conn, plan_id: int) -> None:
         return
     summary = json.loads(row[0] or "{}")
     summary["disks"] = overview(conn, plan_id)
+    big = conn.execute("SELECT dest_path, size FROM plan_item WHERE plan_id=? AND pinned=0 AND ((disk_no IS NULL AND "
+                       "copy_state IS NULL) OR (copy_state='failed' AND error=?)) ORDER BY size DESC",
+                       (plan_id, TOO_BIG)).fetchall()
+    if len(big) != summary.get("too_big", 0):
+        summary["too_big"] = len(big)
+        summary["too_big_bytes"] = big[0][1] if big else 0
+        summary["too_big_examples"] = [f"{path} ({size:,} bytes)" for path, size in big[:12]]
     conn.execute("UPDATE plan SET summary=? WHERE id=?", (json.dumps(summary), plan_id))

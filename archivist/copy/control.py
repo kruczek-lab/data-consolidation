@@ -19,6 +19,7 @@ import json
 import sqlite3
 
 from archivist import db, settings
+from archivist.archive import pack
 from archivist.catalog import log_event
 from archivist.copy import cover
 from archivist.jobs.queue import queue_job, request
@@ -52,7 +53,7 @@ def _set_meta(conn, key: str, value) -> None:
                  (key, str(value)))
 
 
-TOO_BIG = "It's bigger than a whole archive disk, so it can't be copied to disks of that size."
+TOO_BIG = pack.TOO_BIG
 
 
 def _meta(conn, key: str) -> str | None:
@@ -73,9 +74,51 @@ def fit_disk(conn: sqlite3.Connection, plan_id: int, no: int, vid: int) -> dict 
     mark = f"{plan_id}:{no}:{vid}"
     if _meta(conn, "packed_disk") == mark:
         return None
-    from archivist.archive import pack
     out = pack.repack(conn, plan_id, no)
     _set_meta(conn, "packed_disk", mark)
+    return out
+
+
+def refit(conn: sqlite3.Connection) -> dict | None:
+    """Place an approved plan's files still to copy on the archive disks again once the disks
+    have changed since it was made (or last placed): one registered, a different size than
+    assumed, or Settings changing their size or the room kept free. Copying does this anyway
+    as it reaches each disk, but the Plan page should show it as soon as the disk is known.
+    The caller makes sure no copy is running (it places files itself)."""
+    row = conn.execute("SELECT id, basis FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    pid, now = row[0], build.disks_key(conn)
+    mark = _meta(conn, "packed_for") or ""
+    plan_of, _, was = mark.partition("|")
+    if plan_of != str(pid):
+        was = json.loads(row[1] or "{}").get("disks")
+    if was == now:
+        return None
+    no = cover.current_disk(conn, pid)
+    if no is None and conn.execute(f"SELECT 1 FROM plan_item p WHERE {cover.TODO} LIMIT 1", (pid,)).fetchone():
+        # Nothing still to copy has a disk (none could take it): from the last disk copying reached.
+        no = conn.execute("SELECT max(disk_no) FROM plan_item WHERE plan_id=? AND pinned=0 AND copy_state IS NOT NULL",
+                          (pid,)).fetchone()[0] or 1
+    if no is not None and ((_meta(conn, "packed_disk") or "").startswith(f"{pid}:{no}:") or conn.execute(
+            "SELECT 1 FROM plan_item WHERE plan_id=? AND disk_no=? AND pinned=0 AND copy_state IS NOT NULL LIMIT 1",
+            (pid, no)).fetchone()):
+        no += 1         # copying has reached that disk: it knows best what still fits there (it may be full)
+    # Files no disk can take are left without one, not failed: Settings may change again.
+    out = pack.repack(conn, pid, no, fail_too_big=False) if no is not None else None
+    _set_meta(conn, "packed_for", f"{pid}|{now}")
+    if out and out["moved"] and copying_plan(conn) == pid:
+        # Copying has started: the drives the disk being filled needs may have changed too.
+        with db.tx(conn):
+            if settings.get(conn, "dry_run") or active_jobs(conn, ("paused",)):
+                cover.assign(conn, pid)     # resuming queues the rest, after the first drive
+            else:
+                _next(conn, pid)
+    if out and (out["moved"] or out["too_big"]):
+        n = conn.execute("SELECT count(DISTINCT disk_no) FROM plan_item WHERE plan_id=? AND disk_no IS NOT NULL",
+                         (pid,)).fetchone()[0]
+        log_event(conn, "info", "plan_refit", f"The archive disks changed, so the approved plan was laid out on them "
+                  f"again: it now needs {n} archive disk{'' if n == 1 else 's'}.", dedup_key=f"refit:{pid}:{now}")
     return out
 
 

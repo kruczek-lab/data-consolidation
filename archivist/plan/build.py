@@ -93,13 +93,19 @@ def basis(conn: sqlite3.Connection) -> dict:
                              "('catalog_rev', 'analyzed_rev', 'resolved_rev', 'decisions_rev')").fetchall())
     lab = json.dumps(labels(conn), sort_keys=True)
     arch = conn.execute("SELECT count(*), coalesce(max(id), 0) FROM archive_file").fetchone()
-    disks = [f"{r[0]}:{r[1]}:{r[2] or 0}" for r in conn.execute(
-        "SELECT id, coalesce(set_no, 1), coalesce(fs_bytes, size_bytes) FROM volume WHERE role='destination' ORDER BY id")]
-    sizes = [settings.get(conn, k) for k in ("dest_margin_percent", "dest_margin_gb", "archive_disk_gb")]
     return {"rules": RULES, "catalog": str(meta.get("catalog_rev", "0")), "analyzed": meta.get("analyzed_rev"),
             "decisions": meta.get("decisions_rev"), "music": music_layout.state_key(conn),
             "settings": plan_settings(conn), "labels": hashlib.sha1(lab.encode()).hexdigest()[:12],
-            "archive": f"{arch[0]}:{arch[1]}", "disks": ",".join(disks) + "|" + ",".join(map(str, sizes))}
+            "archive": f"{arch[0]}:{arch[1]}", "disks": disks_key(conn)}
+
+
+def disks_key(conn: sqlite3.Connection) -> str:
+    """The archive disks registered, their sizes, and the sizes Settings give: what decides
+    which disk each file goes on."""
+    disks = [f"{r[0]}:{r[1]}:{r[2] or 0}" for r in conn.execute(
+        "SELECT id, coalesce(set_no, 1), coalesce(fs_bytes, size_bytes) FROM volume WHERE role='destination' ORDER BY id")]
+    sizes = [settings.get(conn, k) for k in ("dest_margin_percent", "dest_margin_gb", "archive_disk_gb")]
+    return ",".join(disks) + "|" + ",".join(map(str, sizes))
 
 
 def is_stale(stored: dict, current: dict, *, approved: bool = False) -> bool:

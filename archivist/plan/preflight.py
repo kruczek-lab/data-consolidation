@@ -56,8 +56,8 @@ def space(conn: sqlite3.Connection, summary: dict) -> dict:
     return {"key": "space", "level": "info", "title": f"{_n(more, 'more archive disk')} needed",
             "text": f"This plan adds {human_bytes(adds)}, across {_n(need, 'archive disk')} (disks still to add are "
                     f"taken to be {size}, like the last one or as Settings says). You have {len(have)}. Copying asks "
-                    "for a blank disk when it needs the next one, and works out again what goes on it once it knows "
-                    "the disk's real size."}
+                    "for a blank disk when it needs the next one. Register a disk of another size, or change the size "
+                    "in Settings, and the plan is laid out on the disks again, even once it's approved."}
 
 
 def too_big(summary: dict) -> dict | None:

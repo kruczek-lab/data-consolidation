@@ -1194,7 +1194,17 @@ sizes, and the second copy is a set of its own.
   (*Photos/ 1998 … 2013*, or *all of it*). The Plan page adds each disk's name, whether
   it's registered and connected, and how far copying to it has got. The registered
   disks and the size settings are part of an unapproved plan's basis, so registering a
-  disk packs it again; an approved plan is never made stale by them.
+  disk packs it again; an approved plan is never made stale by them. Instead, once
+  they differ from what an approved plan was packed for (`build.disks_key`, against its
+  basis or `meta packed_for`), the worker lays its files still to copy out again
+  (`control.refit`, never while a copy or finish job runs). It starts at the current
+  disk, or the one after it once copying has reached it (`fit_disk` has run, or files
+  are copied there; that disk is the copier's to judge, since it may have been found
+  full). So registering a 4 TB disk for a plan approved when disks were taken to be
+  1 TB shows it all on that disk at once. Files no disk can take are left without a
+  disk (not failed, as a size setting may change back), and `summary.too_big` is
+  counted again. If copying has started, the drives the current disk needs are worked
+  out again (`_next`; only `cover.assign` while copying is paused or dry run is on).
 - **Copying, one disk at a time.** The current disk is the lowest `disk_no` with items
   left (`cover.current_disk`). The drive-swap planner gives out only that disk's items,
   and copy jobs wait (`destination`) until that disk is registered and connected. The
