@@ -154,7 +154,9 @@ Why three processes:
   never touches running jobs. The worker restarts on its own (`Restart=always`)
   and resumes from checkpoints.
 - **Separate root helper.** Almost nothing runs as root. The helper's whole job
-  is about 300 lines you can read, and it can only mount sources read-only.
+  is a few hundred lines you can read: it mounts sources read-only, mounts and
+  registers archive disks, and erases a new drive that holds nothing of yours
+  (§8, *Erasing a new drive first*), checking that itself.
 
 ### 3.2 Stack
 
@@ -1993,7 +1995,30 @@ for read errors and stalls instead.
 - **Registering it.** The first time you plug a new disk in, it's read-only like
   every other disk (§2.1). Choose *Use for the archive* (or *Use for the second
   copy*) in the UI and type its name to confirm. It gets the next number in its
-  set.
+  set. Only a blank disk is offered this, formatted as one of `mountopts.DEST_FS`
+  with a partition table.
+- **Erasing a new drive first** (`archivist/devices/erase.py`). A drive as it comes
+  from the shop has its maker's software on it, or is FAT32. Its card offers *Erase
+  and use for the archive* only when nothing of yours can be on it: the listing
+  (three levels, `identity.root_listing`) was read whole; every top-level name is one
+  a maker or formatting puts there (`MAKER` patterns, exact forms only: a folder
+  called *Samsung Galaxy photos* or *SanDiskSecureAccess Vault* never counts); trash
+  folders hold only empty folders and `desktop.ini`, `lost+found` is empty; under
+  2 GiB is used (`statvfs` on the read-only mount); the disk's other partitions are
+  only EFI or Microsoft reserved ones under 1 GiB; the device is `new` (not ambiguous)
+  and no registered volume is on the same disk (partition-table ID, trusted serial, or
+  filesystem ID). The request names the filesystem ID and listing hash the page showed.
+  The worker (`DeviceManager._erase`) lists the drive again and checks it all; then the
+  root helper (`erase_disk`) checks once more on its own listing, refuses the system
+  disk, an allowlisted disk, a size or filesystem ID that differs, and any mount but
+  its own read-only one under the source root. Only then: unmount, pause udev's queue
+  (its rule would make the new partition read-only mid-format; resumed in `finally`),
+  `wipefs` each partition and the disk, `parted` a GPT with one partition, `mkfs.ntfs
+  --quick` with the disk's name as label. The new filesystem's ID is kept in
+  `meta erased:<uuid>` with the name and role asked for; when the new partition is
+  seen (blank NTFS, read-only like any new disk), it's registered as that archive or
+  second-copy disk without asking again. Nothing about it bypasses dry run's purpose:
+  no file is copied, and the drive held nothing of yours.
 
 ---
 

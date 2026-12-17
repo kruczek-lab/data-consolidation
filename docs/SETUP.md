@@ -55,7 +55,7 @@ read-only and shows up as a new drive; unplug it if it's not one to scan.
 
 | Step | What | Why | Undo |
 |---|---|---|---|
-| 1 | Installs packages: python3, smartmontools, ntfs-3g, dosfstools, exfatprogs, cryptsetup, gddrescue, ffmpeg, flac, libjpeg-turbo-progs, and hfsprogs/libfvde-utils/apfs-fuse where packaged | Reading every filesystem read-only, health data, imaging, checking files for damage | `apt remove` them |
+| 1 | Installs packages: python3, smartmontools, ntfs-3g, dosfstools, exfatprogs, cryptsetup, gddrescue, parted, ffmpeg, flac, libjpeg-turbo-progs, and hfsprogs/libfvde-utils/apfs-fuse where packaged | Reading every filesystem read-only, health data, imaging, checking files for damage | `apt remove` them |
 | 2 | Creates the `archivist` system user, `/var/lib/archivist` (catalog), `/srv/archivist/src`, `/srv/archivist/dest` and `/srv/archivist/mirror` | The services run unprivileged | `userdel archivist` |
 | 3 | Installs the app into `/opt/archivist` and links `/usr/local/bin/archivist`; writes `/etc/archivist/config.toml` (kept if it exists) | | `rm -rf /opt/archivist /usr/local/bin/archivist` |
 | 4 | Records the **system disk** in `/etc/archivist/writable-disks` (by its partition-table ID and size) | So the next step can never make it read-only | Edit the file |
@@ -198,7 +198,20 @@ ones (any sizes; the Plan page says how many it needs once it's made). Format ea
 **NTFS** with a **GPT** partition table. Macs can then read it, Windows can
 read and write it, and the archive can't be changed by accident from a Mac.
 
-- **Easiest: format it on a Windows PC.** Open Disk Management, initialize the disk as
+- **Easiest: let Archivist do it.** A new drive straight from the shop usually has
+  only its maker's software on it (WD Discovery, Seagate's Start_Here, LaCie Setup
+  Assistant and the like), or it's formatted in a way an archive disk can't be (FAT32).
+  Plug it in: its card on the Drives page says *Only its maker's software is on it*
+  and offers **Erase and use for the archive…** (or **…for the second copy**). The
+  form lists exactly what's on the drive; type its new name twice and it's erased,
+  formatted as NTFS on GPT, and registered, all in one go. Archivist offers this only
+  when it could read the whole drive and found nothing but a maker's software (or
+  nothing at all), with under 2 GB used, empty trash folders, and no other partition
+  holding anything. The worker and the root helper each check all that again on what
+  the drive holds at that moment, and erase nothing if anything changed. A drive with
+  anything else on it is never offered: its card says why.
+
+- **On a Windows PC** (for a drive Archivist won't erase). Open Disk Management, initialize the disk as
   GPT, create a new simple volume, and choose NTFS.
 - **On the Archivist PC.** This **erases the disk**. Check the name, size and model three
   times. New disks are made read-only when plugged in, so you pause that briefly. Don't
@@ -214,7 +227,9 @@ read and write it, and the archive can't be changed by accident from a Mac.
   ```
 
 Then unplug it and plug it back in. In the UI it appears as a new drive: choose **Use for
-the archive instead…** and type its name to confirm. That adds it to the writable list
+the archive instead…** and type its name to confirm (a blank exFAT disk is accepted
+too, but NTFS is better: it keeps a journal, so an unplug mid-copy can't damage its
+file table). That adds it to the writable list
 and mounts it at `/srv/archivist/dest/1`; the next archive disk you register becomes
 disk 2 at `/srv/archivist/dest/2`, and so on. You can register the others now or when
 copying asks for them. Archivist only takes a blank disk: one with nothing on it but what

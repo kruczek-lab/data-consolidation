@@ -7,6 +7,7 @@
   let label = $state('');
   let codepage = $state('437');
   let mode = $state('register'); // register | destination | mirror
+  let wipe = $state(false); // erase it first (a new drive with nothing of yours on it)
   let confirmText = $state('');
   let busy = $state(false);
   let err = $state('');
@@ -35,12 +36,21 @@
   const destination = (e) => {
     e.preventDefault();
     const role = mode === 'mirror' ? 'mirror' : 'destination';
-    call(`/api/devices/${device.kname}/destination`, { label, confirm: confirmText, role },
-      role === 'mirror' ? `Setting it up as second-copy disk ${nextNo}…` : `Setting it up as archive disk ${nextNo}…`);
+    const as = role === 'mirror' ? `second-copy disk ${nextNo}` : `archive disk ${nextNo}`;
+    if (wipe) {
+      call(`/api/devices/${device.kname}/erase`,
+        { label, confirm: confirmText, role, expect: { uuid: device.uuid, listing_hash: device.listing_hash } },
+        `Erasing it and setting it up as ${as}…`);
+    } else {
+      call(`/api/devices/${device.kname}/destination`, { label, confirm: confirmText, role }, `Setting it up as ${as}…`);
+    }
   };
   const nextNo = $derived((mode === 'mirror' ? archive.mirror : archive.destination) + 1);
-  function use(m) {
+  const found = $derived(device.erase?.found || []);
+  const foundText = $derived(found.length > 4 ? `${found.slice(0, 4).join(', ')} and ${found.length - 4} more` : found.join(', '));
+  function use(m, erase = false) {
     mode = m;
+    wipe = erase;
     const n = (m === 'mirror' ? archive.mirror : archive.destination) + 1;
     if (!label) label = m === 'mirror' ? (n > 1 ? `Archive copy ${n}` : 'Archive copy') : n > 1 ? `Archive ${n}` : 'Archive';
   }
@@ -52,16 +62,16 @@
     <span class="badge {device.state === 'error' ? 'bad' : device.state === 'encrypted' ? 'warn' : 'info'}">
       {{ new: 'Needs a name', ambiguous: 'Please confirm', encrypted: 'Locked', error: "Couldn't open",
         unsupported: 'Not readable', ignored: 'Nothing to scan', matching: 'Identifying…', link_requested: 'Setting up…',
-        dest_requested: 'Setting up…' }[device.state] ?? device.state}
+        dest_requested: 'Setting up…', erase_requested: 'Erasing…', erased: 'Setting up…' }[device.state] ?? device.state}
     </span>
   </div>
   <p class="small muted">
-    {name} · {fsName(device.fstype)} · {bytes(device.size)}{#if device.link} · {device.link}{/if}
+    {name} · {fsName(device.fstype)} · {bytes(device.size)}{#if device.link}{' · '}{device.link}{/if}
     {#if device.serial}<br />Serial {device.serial}{/if}
   </p>
 
   {#if device.top_folders?.length && (device.state === 'new' || device.state === 'ambiguous')}
-    <p class="small"><span class="muted">At the top:</span> {device.top_folders.slice(0, 8).join('  ')}</p>
+    <p class="small"><span class="muted">At the top:</span> {device.top_folders.slice(0, 8).join(' · ')}</p>
   {/if}
 
   {#if device.state === 'ambiguous'}
@@ -92,7 +102,7 @@
         {/if}
         <div class="row">
           <button class="btn primary" disabled={busy || !label.trim()}>Register as a source</button>
-          {#if device.blank}
+          {#if device.usable}
             <button type="button" class="btn quiet small" onclick={() => use('destination')}>
               {archive.destination ? `Use as archive disk ${archive.destination + 1} instead…` : 'Use for the archive instead…'}
             </button>
@@ -101,16 +111,50 @@
                 {archive.mirror ? `Use as second-copy disk ${archive.mirror + 1} instead…` : 'Use for the second copy instead…'}
               </button>
             {/if}
+          {:else if device.erase}
+            <button type="button" class="btn quiet small" onclick={() => use('destination', true)}>
+              {archive.destination ? `Erase it for archive disk ${archive.destination + 1}…` : 'Erase and use for the archive…'}
+            </button>
+            {#if archive.destination}
+              <button type="button" class="btn quiet small" onclick={() => use('mirror', true)}>
+                {archive.mirror ? `Erase it for second-copy disk ${archive.mirror + 1}…` : 'Erase and use for the second copy…'}
+              </button>
+            {/if}
           {/if}
         </div>
-        <p class="tiny muted">
-          It stays read-only either way. Registering only gives it a name so it can be scanned.
-          {#if !device.blank}It isn't blank, so it can't be an archive disk: Archivist writes only to blank disks.{/if}
-        </p>
+        {#if device.erase}
+          <p class="note neutral small">
+            {#if found.length}
+              Only its maker's software is on it ({foundText}). If you want it for the archive, Archivist can erase it
+              and format it as NTFS.
+            {:else}
+              It's empty, but it can't be an archive disk formatted as it is ({fsName(device.fstype)}). Archivist can
+              erase it and format it as NTFS.
+            {/if}
+          </p>
+        {:else if device.why_not && device.own_files}
+          <p class="small muted">{device.why_not}</p>
+        {:else if device.why_not}
+          <p class="note neutral small">{device.why_not}</p>
+        {/if}
+        <p class="tiny muted">Registering it as a source keeps it read-only: it only gets a name so it can be scanned.</p>
       </form>
     {:else}
       <form class="stack" onsubmit={destination}>
-        {#if mode === 'mirror'}
+        {#if wipe}
+          <div class="note bad stack" style="gap:6px">
+            <p><strong>Erasing deletes everything on this drive.</strong> It can't be undone.</p>
+            <p class="small">{device.model || name} · {bytes(device.size)} · {fsName(device.fstype)}{#if device.serial}{' · serial '}{device.serial}{/if}</p>
+            <p class="small">
+              On it now: {found.length ? foundText : 'nothing'}{#if device.erase?.used != null}{' '}({bytes(device.erase.used)} used){/if}.
+              Archivist checked that this is only what a maker puts on a new drive, and checks again just before erasing.
+            </p>
+            <p class="small">
+              It's then formatted as NTFS and becomes {mode === 'mirror' ? `second-copy disk ${nextNo}: it holds the same
+              files as the archive disks` : `archive disk ${nextNo}`}.
+            </p>
+          </div>
+        {:else if mode === 'mirror'}
           <p class="note warn">
             The second copy holds the same files as the archive disks, so losing any one disk loses nothing. Each archive
             disk's copy goes whole onto one second-copy disk: a disk the same size holds one archive disk, a disk twice the
@@ -136,7 +180,7 @@
         </label>
         <div class="row">
           <button class="btn danger" disabled={busy || !label.trim() || confirmText !== label}>
-            {mode === 'mirror' ? `Make it second-copy disk ${nextNo}` : `Make it archive disk ${nextNo}`}
+            {wipe ? 'Erase and make it ' : 'Make it '}{mode === 'mirror' ? `second-copy disk ${nextNo}` : `archive disk ${nextNo}`}
           </button>
           <button type="button" class="btn quiet small" onclick={() => (mode = 'register')}>Back</button>
         </div>

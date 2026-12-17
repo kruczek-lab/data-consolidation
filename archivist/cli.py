@@ -101,6 +101,8 @@ def cmd_dev(args) -> int:
     if sum(hw.is_destination(k) for k in hw.devices) < 2:
         hw.add_blank_disk("sdy1", label="Second blank disk", attached=False,
                           description="An empty disk: use it as the second copy of the archive")
+    if "sdv1" not in hw.devices:
+        hw.add_makers_disk("sdv1", attached=False)     # a new drive with its maker's software: erase it to use it
     if args.disk_mb:
         # Small blank disks, so the archive needs several of them: as many as there are to try with.
         for kname, label in (("sdx1", "Third blank disk"), ("sdw1", "Fourth blank disk")):

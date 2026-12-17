@@ -16,7 +16,7 @@ from typing import Callable
 from archivist import db, settings
 from archivist.catalog import log_event
 from archivist.config import Config
-from archivist.devices import identity, linkspeed, signatures, smart
+from archivist.devices import erase, identity, linkspeed, signatures, smart
 from archivist.devices.probe import VolumeInfo, disk_allowlisted, read_allowlist
 from archivist.helper import mountopts
 from archivist.helper.service import HelperError
@@ -71,6 +71,8 @@ class DeviceManager:
                 self._detached(row)
             if self._attached(info, allow):
                 changes["attached"].append(kname)
+        for row in db.fetch_all(self.conn, "SELECT * FROM attached_device WHERE match_state='erase_requested'"):
+            self._erase(row, current)
         for row in db.fetch_all(self.conn, "SELECT * FROM attached_device WHERE match_state IN ('link_requested', 'dest_requested')"):
             if row["match_state"] == "link_requested":
                 self._link(row["kname"], row["volume_id"], identity_state="confirmed")
@@ -191,8 +193,17 @@ class DeviceManager:
                  for v in db.fetch_all(self.conn, "SELECT id, label, fingerprint FROM volume WHERE role = 'source'")
                  if v["id"] not in attached_ids]
         res = identity.match(fp, cands)
+        used = self.probe.used_bytes(mount_path)
+        wanted = self._erased_for(info.uuid) if res["state"] == "new" else None
+        if wanted:
+            # Erased from the Drives page a moment ago: it becomes the archive disk asked for.
+            self._upsert_row(info, "dest_requested", mount_path=mount_path,
+                             extra={"fingerprint": fp, "used_bytes": used, "requested_label": wanted["label"],
+                                    "requested_role": wanted["role"]})
+            return True
         self._upsert_row(info, res["state"] if res["state"] != "matched" else "matching",
-                         candidates=res["candidates"], mount_path=mount_path, extra={"fingerprint": fp})
+                         candidates=res["candidates"], mount_path=mount_path,
+                         extra={"fingerprint": fp, "used_bytes": used})
         if res["state"] == "matched":
             self._link(info.kname, res["volume_id"], identity_state="auto")
         elif res["state"] == "ambiguous":
@@ -300,6 +311,64 @@ class DeviceManager:
              None if a["passed"] is None else int(a["passed"]), a["reallocated"], a["pending"], a["uncorrectable"],
              a["crc_errors"], a["power_on_hours"], a["temp_c"], json.dumps(data)[:200_000] if data else None))
         return a
+
+    # ── erasing a new disk ──────────────────────────────────────────────────────
+    def _erased_for(self, uuid: str) -> dict | None:
+        """What an erased disk was asked to become, by its new filesystem's ID (made at random by the
+        format, so it names that disk only)."""
+        if not uuid:
+            return None
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (f"erased:{uuid}",)).fetchone()
+        if not row:
+            return None
+        self.conn.execute("DELETE FROM meta WHERE key=?", (f"erased:{uuid}",))
+        return json.loads(row[0])
+
+    def _erase(self, row: dict, current: dict) -> None:
+        """Erase a new disk that holds nothing of yours, asked for on the Drives page. Checked
+        again first, on what it holds now; the root helper checks it once more itself."""
+        payload = json.loads(row["info"])
+        role = payload.get("requested_role") or "destination"
+        label = payload.get("requested_label") or ""
+        info = current.get(row["kname"])
+        payload.pop("requested_role", None)
+        payload.pop("requested_label", None)
+        stored = VolumeInfo(**{k: v for k, v in payload.items() if k in VolumeInfo.__dataclass_fields__})
+        extras = {k: payload[k] for k in ("fingerprint", "used_bytes") if k in payload}
+
+        def refuse(why: str) -> None:
+            self._upsert_row(info or stored, "error", mount_path=row["mount_path"], extra=extras,
+                             mount_error=f"Not erased: {why}")
+            log_event(self.conn, "warn", "erase_refused", f"{self._describe(stored)} was not erased: {why}")
+
+        if info is None or not self._same_device(row, info):
+            return refuse("it was unplugged or changed before it could be erased.")
+        info.fstype, info.uuid = info.fstype or stored.fstype, info.uuid or stored.uuid
+        mount = row["mount_path"]
+        fp = identity.fingerprint(info, identity.root_listing(mount)) if mount else {}
+        if not fp.get("listing_hash") or fp["listing_hash"] != (payload.get("fingerprint") or {}).get("listing_hash"):
+            return refuse("what's on it changed since you looked. Look at it again on the Drives page.")
+        known = erase.registered_on_disk(self.conn, info.to_dict())
+        if known:
+            return refuse(f"it's the disk of “{known}”, a drive you've registered.")
+        sides = [{"kname": v.kname, "parttype": v.parttype, "label": v.label, "size": v.size}
+                 for v in current.values() if v.disk_kname == info.disk_kname and v.kname != info.kname]
+        verdict = erase.check(fp, self.probe.used_bytes(mount), sides)
+        if not verdict["ok"]:
+            return refuse(verdict["why"])
+        try:
+            made = self.helper.erase_disk(f"/dev/{info.disk_kname}", info.dev_path, info.uuid, info.disk_size,
+                                          fp["listing_hash"], label)
+        except HelperError as e:
+            self._upsert_row(info, "error", extra=extras, mount_error=f"Erasing failed: {e}")
+            log_event(self.conn, "error", "erase_failed", f"Erasing {self._describe(info)} failed: {e}")
+            return
+        self.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (f"erased:{made['fs_uuid']}", json.dumps({"label": label, "role": role, "at": now_iso()})))
+        self._upsert_row(info, "erased", extra=extras)
+        what = "the archive" if role == "destination" else "the second copy"
+        log_event(self.conn, "info", "disk_erased", f"Erased {self._describe(info)} and formatted it as NTFS. "
+                  f"Setting it up as “{label}”, for {what}.")
 
     # ── destination ─────────────────────────────────────────────────────────────
     def _destination_for(self, info: VolumeInfo) -> dict | None:

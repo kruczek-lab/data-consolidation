@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
+import zlib
 from pathlib import Path
 
 from archivist.devices.probe import VolumeInfo
@@ -73,6 +75,53 @@ class FakeHardware:
             state[kname] = attached
             self._save(state)
         return kname
+
+    MAKERS_FILES = {"WD Discovery/WD Discovery for Windows.exe": 96_000_000,
+                    "WD Discovery/WD Discovery for Mac.dmg": 88_000_000,
+                    "Install WD Discovery for Windows.exe": 1_200_000, "Install WD Discovery for Mac.dmg": 900_000,
+                    "Autorun.inf": 120, "Warranty.pdf": 210_000}
+
+    def add_makers_disk(self, kname: str = "sdv1", label: str = "My Passport", size: int = 5 * 10 ** 12,
+                        attached: bool = True, files: dict[str, int] | None = None, fstype: str = "exfat") -> str:
+        """A new drive as it comes from the shop: exFAT, with only its maker's software on it
+        (sparse files, so they take no room here). It can be erased to become an archive disk."""
+        d = {"kname": kname, "drive": f"new-{kname}", "disk_kname": kname.rstrip("0123456789"), "fstype": fstype,
+             "uuid": "{0:04X}-{1:04X}".format(*divmod(zlib.crc32(f"{kname}:{label}".encode()), 0x10000)),
+             "partuuid": f"new-{kname}-part", "label": label, "size": size, "ptuuid": f"new-{kname}-pt",
+             "serial": f"WX{kname.upper()}1234", "model": "WD My Passport 2626", "vendor": "WD", "tran": "usb",
+             "rota": True, "link": {"bus": "usb", "mbps": 5000, "usb_driver": "uas"},
+             "description": "A new drive with only its maker's software on it: erase it to use it for the archive"}
+        self._save_extra(d)
+        top = self.drive_dir(kname)
+        for rel, n in (self.MAKERS_FILES if files is None else files).items():
+            path = top / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.truncate(n)
+        with _lock:
+            state = self._load()
+            state[kname] = attached
+            self._save(state)
+        return kname
+
+    def _save_extra(self, d: dict) -> None:
+        extra = self.root / "extra_devices.json"
+        rows = json.loads(extra.read_text()) if extra.exists() else []
+        rows = [r for r in rows if r["kname"] != d["kname"]] + [d]
+        extra.write_text(json.dumps(rows))
+        self.devices[d["kname"]] = d
+        self.drive_dir(d["kname"]).mkdir(parents=True, exist_ok=True)
+
+    def erase(self, kname: str, label: str) -> dict:
+        """What formatting does: the drive comes back empty, NTFS, with new IDs."""
+        d = dict(self.devices[kname])
+        shutil.rmtree(self.drive_dir(kname), ignore_errors=True)
+        n = d.get("erased", 0) + 1
+        d.update(drive=f"blank-{kname}", fstype="ntfs", uuid=f"ERASED{kname.upper()}{n:04d}", label=label[:32],
+                 ptuuid=f"erased-{kname}-pt{n}", partuuid=f"erased-{kname}-part{n}", erased=n,
+                 description="Erased from the Drives page")
+        self._save_extra(d)
+        return d
 
     def resize_blank_disks(self, size: int) -> None:
         """Make every blank disk hold ``size`` bytes (dev mode's --disk-mb)."""
@@ -185,6 +234,20 @@ class FakeProbe:
     def present(self, kname: str) -> bool:
         return kname in self.hw.devices and self.hw.attached(kname)
 
+    @staticmethod
+    def used_bytes(mount_path: str | None) -> int | None:
+        """What the files in the drive's folder add up to (not the space used where the fake lives)."""
+        if not mount_path or not os.path.isdir(mount_path):
+            return None
+        total = 0
+        for dirpath, _dirs, files in os.walk(mount_path):
+            for f in files:
+                try:
+                    total += os.lstat(os.path.join(dirpath, f)).st_size
+                except OSError:
+                    pass
+        return total
+
     def usb3_ports_available(self) -> bool:
         return True
 
@@ -239,6 +302,26 @@ class FakeHelper:
             with open(self.allowlist, "a") as fh:
                 fh.write(f"ptuuid={d['ptuuid']} size={(d['size'] + 2 * 1048576) // 512} # {role} {label}\n")
         return {"registered": True, "ptuuid": d["ptuuid"]}
+
+    def erase_disk(self, dev, part, fs_uuid, disk_size, listing_hash, label="") -> dict:
+        """Like the real helper, with the checks it can make here: the same drive, the same listing."""
+        from archivist.devices import erase, identity
+        k = self._kname(part)
+        self.calls.append(("erase_disk", dev, k))
+        d = self.hw.devices[k]
+        if not self.hw.attached(k):
+            raise HelperError(f"{part} is not connected")
+        if d["uuid"] != fs_uuid or d["size"] + 2 * 1048576 != disk_size:
+            raise HelperError("this isn't the drive you confirmed. Nothing was erased.")
+        listing = identity.root_listing(str(self.hw.drive_dir(k)))
+        if listing["hash"] != listing_hash:
+            raise HelperError("what's on the drive changed since you looked. Nothing was erased.")
+        fp = {"listing_hash": listing["hash"], "listing_names": listing["names"], "listing_count": listing["count"]}
+        verdict = erase.check(fp, FakeProbe.used_bytes(str(self.hw.drive_dir(k))))
+        if not verdict["ok"]:
+            raise HelperError(f"it can't be erased: {verdict['why']} Nothing was erased.")
+        new = self.hw.erase(k, erase.fs_label(label))
+        return {"partition": f"/dev/{k}", "fs_uuid": new["uuid"], "ptuuid": new["ptuuid"]}
 
     def flush_destination(self, dev) -> None:
         self.calls.append(("flush_destination", dev))

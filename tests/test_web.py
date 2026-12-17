@@ -189,11 +189,89 @@ def test_only_a_blank_disk_becomes_an_archive_disk(app, cfg, worker, dataset):
     assert row(stick)["match_state"] == "error" and "isn't blank" in row(stick)["mount_error"]
     assert not db.fetch_all(worker.conn, "SELECT id FROM volume WHERE role IN ('destination', 'mirror')")
     assert not [c for c in worker.helper.calls if c[0] == "register_destination"]
-    # A blank disk needs its name typed to confirm, and must be NTFS or ext4.
-    assert register(fat, "Archive", confirm="archive").status_code == 400
-    assert register(fat, "Archive").status_code == 200
+    # A blank disk must be formatted the way an archive disk can be: a FAT32 one is offered for erasing.
+    assert devs[fat]["erase"] == {"found": [], "used": 0} and not devs[fat]["usable"]
+    r = register(fat, "Archive")
+    assert r.status_code == 409 and "Erase it" in r.json()["error"]
+    # The worker refuses it too.
+    info = json.loads(row(fat)["info"])
+    info.update(requested_label="Archive", requested_role="destination")
+    worker.conn.execute("UPDATE attached_device SET match_state='dest_requested', info=? WHERE kname=?",
+                        (json.dumps(info), fat))
     worker.tick()
     assert row(fat)["match_state"] == "error" and "NTFS" in row(fat)["mount_error"]
+
+
+def test_a_new_drive_with_only_its_makers_software_is_erased_for_the_archive(app, cfg, worker, dataset):
+    """A drive straight from the shop: exFAT with WD's software on it. It can be erased from the
+    Drives page and becomes an archive disk; a drive with anything else on it can't."""
+    hw = worker.probe.hw
+    for k in list(hw.devices):
+        hw.unplug(k)
+    stick = hw.by_drive("kingston")
+    hw.plug(stick)
+    shop = hw.add_makers_disk("sdv1")
+    full = hw.add_makers_disk("sdu1", label="Old Passport", files={**hw.MAKERS_FILES, "Photos/IMG_0001.JPG": 3_000_000})
+    big = hw.add_makers_disk("sdt1", label="Busy Passport", files={"WD Discovery/backup.bin": 5 * 1024 ** 3})
+
+    def row(kname):
+        return db.fetch_one(worker.conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+
+    run_until(worker, lambda: all(row(k) and row(k)["match_state"] == "new" for k in (stick, shop, full, big)),
+              timeout=20)
+    c = logged_in(app, cfg)
+    devs = {d["kname"]: d for d in c.get("/api/status").json()["devices"]}
+    d = devs[shop]
+    assert not d["blank"] and not d["usable"] and not d["why_not"]
+    assert d["erase"]["found"] == ["WD Discovery/", "Autorun.inf", "Install WD Discovery for Mac.dmg",
+                                   "Install WD Discovery for Windows.exe", "Warranty.pdf"]
+    # Old photos, or more than a maker's software takes: never offered, and the card says why.
+    assert devs[full]["erase"] is None and devs[full]["own_files"] and "files of its own" in devs[full]["why_not"]
+    assert devs[big]["erase"] is None and "more than a maker's software takes" in devs[big]["why_not"]
+    assert devs[stick]["erase"] is None and devs[stick]["own_files"] and not devs[shop]["own_files"]
+
+    def wipe(kname, label="Archive", confirm=None, role="destination", expect=None):
+        dd = devs[kname]
+        return c.post(f"/api/devices/{kname}/erase", headers=H, json={
+            "label": label, "confirm": label if confirm is None else confirm, "role": role,
+            "expect": expect if expect is not None else {"uuid": dd["uuid"], "listing_hash": dd["listing_hash"]}})
+
+    assert wipe(full).status_code == 409 and wipe(stick).status_code == 409
+    assert wipe(shop, role="mirror").status_code == 409             # the second copy needs an archive disk first
+    assert wipe(shop, confirm="archive").status_code == 400
+    assert wipe(shop, expect={"uuid": "X", "listing_hash": "Y"}).status_code == 409
+    # The destination button isn't the way for it: it isn't blank.
+    r = c.post(f"/api/devices/{shop}/destination", headers=H, json={"label": "Archive", "confirm": "Archive"})
+    assert r.status_code == 409
+    # The worker checks again, on what the drive holds now: a file added meanwhile stops it.
+    (hw.drive_dir(shop) / "notes.txt").write_text("mine")
+    assert wipe(shop).status_code == 200
+    worker.tick()
+    assert row(shop)["match_state"] == "error" and "changed since you looked" in row(shop)["mount_error"]
+    assert not [x for x in worker.helper.calls if x[0] == "erase_disk"]
+    (hw.drive_dir(shop) / "notes.txt").unlink()
+    c.post(f"/api/devices/{shop}/retry", headers=H)
+    run_until(worker, lambda: row(shop) and row(shop)["match_state"] == "new", timeout=20)
+    devs = {d["kname"]: d for d in c.get("/api/status").json()["devices"]}
+    # Even past the page, a drive with files of its own isn't erased.
+    info = json.loads(row(full)["info"])
+    info.update(requested_label="Archive", requested_role="destination")
+    worker.conn.execute("UPDATE attached_device SET match_state='erase_requested', info=? WHERE kname=?",
+                        (json.dumps(info), full))
+    worker.tick()
+    assert row(full)["match_state"] == "error" and "files of its own" in row(full)["mount_error"]
+    assert (hw.drive_dir(full) / "Photos/IMG_0001.JPG").exists()
+    # Erased, formatted, and registered as archive disk 1 under the name typed.
+    assert wipe(shop, label="Archive 1").status_code == 200
+    run_until(worker, lambda: row(shop) and row(shop)["match_state"] == "destination", timeout=20)
+    vol = db.fetch_one(worker.conn, "SELECT * FROM volume WHERE role='destination'")
+    assert vol["label"] == "Archive 1" and vol["set_no"] == 1 and vol["fs_type"] == "ntfs"
+    assert [x[0] for x in worker.helper.calls if x[0] in ("erase_disk", "register_destination")] == \
+        ["erase_disk", "register_destination"]
+    assert not any(hw.drive_dir(shop).iterdir()) or not (hw.drive_dir(shop) / "WD Discovery").exists()
+    kinds = [r[0] for r in worker.conn.execute("SELECT code FROM event ORDER BY id")]
+    assert "disk_erased" in kinds and "destination_registered" in kinds
+    assert not worker.conn.execute("SELECT 1 FROM meta WHERE key LIKE 'erased:%'").fetchone()
 
 
 def test_archive_and_second_copy_disks_are_registered(app, cfg, worker, dataset):

@@ -28,6 +28,7 @@ from archivist import __version__, db, heartbeat, settings
 from archivist.config import Config
 from archivist.jobs.queue import queue_job, request as job_request
 from archivist.notify import send_ntfy
+from archivist.helper import mountopts
 from archivist.util import now_iso
 from archivist.integrity.cache import KINDS as PREVIEW_KINDS, PreviewCache
 from archivist.resolve import choices, engine as resolver, rules as rule_sets, spotcheck
@@ -252,6 +253,9 @@ def create_app(cfg: Config) -> FastAPI:
         why = identity.not_blank(info.get("fingerprint") or {}, what)
         if why:
             error(409, why)
+        if info.get("fstype") not in mountopts.DEST_FS or not info.get("ptuuid"):
+            error(409, f"It's blank, but {views.unusable_format(info)}, so it can't be {what} as it is. Erase it "
+                       "on the Drives page to format it as NTFS, or format it yourself (setup guide, section 8).")
         label = str(body.get("label") or "").strip()
         if not LABEL_RE.match(label):
             error(400, f"Give {what} a name of 1 to 80 characters.")
@@ -263,6 +267,51 @@ def create_app(cfg: Config) -> FastAPI:
         info["requested_role"] = role
         c.execute("UPDATE attached_device SET match_state='dest_requested', info=?, updated_at=? WHERE kname=?",
                   (json.dumps(info), now_iso(), kname))
+        return {"ok": True}
+
+    @app.post("/api/devices/{kname}/erase")
+    def erase_device(kname: str, body: dict = Body(...)):
+        """Erase a new drive that holds nothing of yours, then make it an archive disk (or a
+        second-copy disk). The worker checks it again, and the root helper once more."""
+        c = conn()
+        row = db.fetch_one(c, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+        role = str(body.get("role") or "destination")
+        if role not in ("destination", "mirror"):
+            error(400, "A new archive disk is part of the archive or of its second copy.")
+        what = "an archive disk" if role == "destination" else "a second-copy disk"
+        if not row or row["match_state"] != "new":
+            error(409, "Only a newly connected drive that isn't one you've registered can be erased.")
+        have = {r[0] for r in c.execute("SELECT role FROM volume WHERE role IN ('destination', 'mirror')")}
+        if role == "mirror" and "destination" not in have:
+            error(409, "Register an archive disk first: the second copy is a copy of the archive.")
+        info = json.loads(row["info"])
+        expect = body.get("expect") or {}
+        if expect.get("uuid") != info.get("uuid") or \
+                expect.get("listing_hash") != (info.get("fingerprint") or {}).get("listing_hash"):
+            error(409, "The drive changed since this page showed it. Look at it again before erasing it.")
+        rows = db.fetch_all(c, "SELECT kname, info FROM attached_device WHERE kname<>?", (kname,))
+        siblings = []
+        for r in rows:
+            i = json.loads(r["info"])
+            if i.get("disk_kname") == info.get("disk_kname"):
+                siblings.append({"kname": r["kname"], "parttype": i.get("parttype"), "label": i.get("label"),
+                                 "size": i.get("size")})
+        opts = views.archive_options(c, "new", info, siblings)
+        if opts["usable"]:
+            error(409, f"It's blank already: it can become {what} without erasing it.")
+        if not opts["erase"]:
+            error(409, opts["why_not"] or "It can't be erased from here.")
+        label = str(body.get("label") or "").strip()
+        if not LABEL_RE.match(label):
+            error(400, f"Give {what} a name of 1 to 80 characters.")
+        if db.fetch_one(c, "SELECT id FROM volume WHERE label=?", (label,)):
+            error(409, "Another drive already has that name.")
+        if str(body.get("confirm") or "").strip() != label:
+            error(400, "Type the name again exactly to confirm: everything on the drive will be erased.")
+        info["requested_label"] = label
+        info["requested_role"] = role
+        c.execute("UPDATE attached_device SET match_state='erase_requested', info=?, updated_at=? WHERE kname=? "
+                  "AND match_state='new'", (json.dumps(info), now_iso(), kname))
         return {"ok": True}
 
     @app.post("/api/devices/{kname}/retry")

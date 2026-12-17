@@ -146,6 +146,12 @@ class Probe:
     def present(self, kname: str) -> bool:
         return (Path(self.sysfs) / "class/block" / kname).exists()
 
+    @staticmethod
+    def used_bytes(mount_path: str | None) -> int | None:
+        """Space used on a drive opened for a look (to tell a new drive with only its maker's software)."""
+        from archivist.devices.erase import used_bytes
+        return used_bytes(mount_path)
+
     def usb3_ports_available(self) -> bool:
         return linkspeed.has_usb3_root_hub(self.sysfs)
 

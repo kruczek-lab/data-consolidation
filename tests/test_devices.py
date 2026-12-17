@@ -2,6 +2,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from archivist.devices import identity, linkspeed, signatures, smart
 from archivist.devices.probe import Probe, VolumeInfo, disk_allowlisted, read_allowlist
 
@@ -351,3 +353,54 @@ def test_blkid_names_lose_their_escaping():
     assert blkid_value(r"Tom\'s \$stuff \<2009\>") == "Tom's $stuff <2009>"
     assert blkid_value(r"C:\\Data") == "C:\\Data"
     assert blkid_value("NO NAME") == "NO NAME"
+
+
+# ── what may be erased ─────────────────────────────────────────────────────────
+def _fp(names, count=None):
+    return {"listing_hash": "h", "listing_names": names, "listing_count": len(names) if count is None else count}
+
+
+@pytest.mark.parametrize("name, is_dir, makers", [
+    ("Start_Here_Mac.app", True, True), ("Start_Here_Win.exe", False, True), ("WD Discovery", True, True),
+    ("Install WD Discovery for Windows.exe", False, True), ("Seagate Toolkit Installer.exe", False, True),
+    ("LaCie Setup Assistant.app", True, True), ("SamsungPortableSSD_Setup_Win_1.7.exe", False, True),
+    ("SanDiskSecureAccessV3_win.exe", False, True), ("User Manual.pdf", False, True), ("Warranty.pdf", False, True),
+    ("Register Your Drive.url", False, True), ("autorun.inf", False, True), ("._.DS_Store", False, True),
+    ("System Volume Information", True, True),
+    # Names a person might give their own things are never a maker's.
+    ("Samsung Galaxy S9 photos", True, False), ("SanDiskSecureAccess Vault", True, False), ("Seagate", True, False),
+    ("WD backup of laptop", True, False), ("Toolkit", True, False), ("Photos", True, False), ("Install", True, False),
+    ("manual.docx", False, False), ("Readme for Grandma.txt", False, False),
+])
+def test_names_a_maker_puts_on_a_new_drive(name, is_dir, makers):
+    from archivist.devices import erase
+    assert erase.is_makers(name, is_dir) is makers
+
+
+def test_only_a_drive_with_nothing_of_yours_may_be_erased():
+    from archivist.devices import erase
+    makers = ["Autorun.inf:120", "WD Discovery/", "WD Discovery/setup.exe:9000", "System Volume Information/",
+              "System Volume Information/IndexerVolumeGuid:76", "$RECYCLE.BIN/", "$RECYCLE.BIN/S-1-5-21-1/",
+              "$RECYCLE.BIN/S-1-5-21-1/desktop.ini:129"]
+    ok = erase.check(_fp(makers), 200_000_000)
+    assert ok["ok"] and ok["found"] == ["WD Discovery/", "Autorun.inf"]
+    assert erase.check(_fp([]), 0)["ok"]                                  # empty, but formatted wrongly
+    refused = {
+        "couldn't look inside": erase.check({"listing_hash": "", "listing_names": []}, 0),
+        "files of its own": erase.check(_fp(makers + ["Photos/"]), 0),
+        "more on it than a new drive": erase.check(_fp(makers, count=900), 0),
+        "trash has files": erase.check(_fp(makers + ["$RECYCLE.BIN/S-1-5-21-1/$IAB12CD.jpg:544"]), 0),
+        "trash has files ": erase.check(_fp(makers + [".Trashes/", ".Trashes/501/", ".Trashes/501/Old/"]), 0),
+        "lost+found has files": erase.check(_fp(["lost+found/", "lost+found/#12345:4096"]), 0),
+        "couldn't be read": erase.check(_fp(makers + ["Secret?"]), 0),
+        "more than a maker's software": erase.check(_fp(makers), 3 * 1024 ** 3),
+        "couldn't tell how much": erase.check(_fp(makers), None),
+        "another part": erase.check(_fp(makers), 0, [{"kname": "sdb2", "parttype": "0x07", "size": 10 ** 9}]),
+    }
+    for words, verdict in refused.items():
+        assert not verdict["ok"] and words.strip() in verdict["why"], (words, verdict)
+    assert refused["files of its own"]["theirs"] == ["Photos/"]
+    # An EFI or Microsoft reserved partition next to it holds nothing of yours.
+    efi = {"kname": "sdb1", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "size": 200 * 2 ** 20}
+    assert erase.check(_fp(makers), 0, [efi])["ok"]
+    assert not erase.check(_fp(makers), 0, [{**efi, "size": 50 * 2 ** 30}])["ok"]

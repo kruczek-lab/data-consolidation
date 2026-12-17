@@ -18,6 +18,8 @@ class Helper(Protocol):
     def register_destination(self, dev: str, label: str = "", role: str = "destination") -> dict: ...
     def mount_destination(self, dev: str, fstype: str, role: str = "destination", slot: int | None = None) -> str: ...
     def flush_destination(self, dev: str) -> None: ...
+    def erase_disk(self, dev: str, part: str, fs_uuid: str, disk_size: int, listing_hash: str,
+                   label: str = "") -> dict: ...
 
 
 class HelperClient:
@@ -77,3 +79,7 @@ class HelperClient:
 
     def flush_destination(self, dev) -> None:
         self.call("flush_destination", dev=dev)
+
+    def erase_disk(self, dev, part, fs_uuid, disk_size, listing_hash, label="") -> dict:
+        return self.call("erase_disk", dev=dev, part=part, fs_uuid=fs_uuid, disk_size=int(disk_size),
+                         listing_hash=listing_hash, label=label)

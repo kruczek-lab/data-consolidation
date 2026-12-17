@@ -36,7 +36,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   python3 python3-venv python3-pip util-linux udev iproute2 smartmontools ntfs-3g dosfstools exfatprogs \
-  cryptsetup gddrescue ca-certificates \
+  cryptsetup gddrescue ca-certificates parted \
   ffmpeg flac libjpeg-turbo-progs >/dev/null   # file checks: video/audio decoding, FLAC checksums, djpeg
 # Optional: FileVault and APFS tools (see docs/SETUP.md), and hfsprogs, which only the
 # real-filesystem tests use (reading HFS+ needs just the kernel module).

@@ -6,7 +6,8 @@ import json
 
 from archivist import db, heartbeat, settings
 from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, flag_labels
-from archivist.devices import identity, linkspeed, smart
+from archivist.devices import erase, identity, linkspeed, smart
+from archivist.helper import mountopts
 from archivist.integrity.grades import CHECKER_VERSION
 from archivist.jobs.queue import KINDS
 from archivist.util import fs_name, human_bytes, parse_iso
@@ -274,11 +275,60 @@ def _top_level(names: list[str]) -> list[str]:
     return (dirs + files)[:12]
 
 
+def unusable_format(info: dict) -> str:
+    """Why a blank drive can't be an archive disk as it is formatted."""
+    if info.get("fstype") not in mountopts.DEST_FS:
+        return f"it's formatted as {fs_name(info.get('fstype')) or 'nothing Archivist knows'}"
+    return "it has no partition table"
+
+
+def archive_options(conn, state: str, info: dict, siblings: list[dict]) -> dict:
+    """What a newly connected drive can be for the archive: used as it is (blank, and formatted
+    the way an archive disk can be), erased first (nothing of yours on it), or neither, and why."""
+    fp = info.get("fingerprint") or {}
+    contents = identity.contents(fp)
+    blank = contents == []
+    usable = blank and info.get("fstype") in mountopts.DEST_FS and bool(info.get("ptuuid"))
+    out = {"blank": blank, "usable": usable, "erase": None, "why_not": "", "own_files": False}
+    if usable or state != "new":
+        return out
+    verdict = erase.check(fp, info.get("used_bytes"), siblings)
+    known = erase.registered_on_disk(conn, info) if verdict["ok"] else None
+    if known:
+        verdict = {**verdict, "ok": False, "why": f"It's on the same disk as “{known}”, a drive you've registered."}
+    if verdict["ok"]:
+        out["erase"] = {"found": verdict["found"], "used": info.get("used_bytes")}
+        return out
+    advice = ("If nothing on it matters, format it yourself (setup guide, section 8), then unplug it and plug it "
+              "back in.")
+    if contents is None:
+        out["why_not"] = ("Archivist couldn't look inside this drive, so it can't tell whether anything of yours is "
+                          f"on it, and it can't be used for the archive. {advice}")
+    elif blank:
+        out["why_not"] = (f"It's empty, but {unusable_format(info)}, and it can't be erased from here: "
+                          f"{verdict['why']} {advice}")
+    elif verdict.get("theirs"):
+        out["own_files"] = True          # the usual case for a source: said in a line, not a box
+        out["why_not"] = ("Not offered for the archive: it has files of its own, and Archivist only writes to a "
+                          "drive with nothing of yours on it. If nothing on it matters, format it first (setup "
+                          "guide, section 8).")
+    else:
+        shown = verdict["found"] or [n for n in contents if n != "…"]
+        out["why_not"] = (f"It isn't blank ({erase.name_list(shown) or 'it has files on it'}), and it can't be erased "
+                          f"from here: {verdict['why']} If these are old files, register it as a source to scan "
+                          f"them. {advice}")
+    return out
+
+
 def devices(conn) -> list[dict]:
     out = []
-    for r in db.fetch_all(conn, "SELECT * FROM attached_device ORDER BY first_seen"):
-        info = json.loads(r["info"])
+    rows = db.fetch_all(conn, "SELECT * FROM attached_device ORDER BY first_seen")
+    infos = {r["kname"]: json.loads(r["info"]) for r in rows}
+    for r in rows:
+        info = infos[r["kname"]]
         fp = info.get("fingerprint") or {}
+        siblings = [{"kname": k, "parttype": i.get("parttype"), "label": i.get("label"), "size": i.get("size")}
+                    for k, i in infos.items() if k != r["kname"] and i.get("disk_kname") == info.get("disk_kname")]
         out.append({
             "kname": r["kname"], "dev_path": r["dev_path"], "state": r["match_state"], "volume_id": r["volume_id"],
             "fstype": info.get("fstype"), "label": info.get("label"), "size": info.get("size"),
@@ -287,7 +337,8 @@ def devices(conn) -> list[dict]:
             "encryption": r["encryption"], "explanation": info.get("explanation") or "",
             "error": r["mount_error"], "candidates": json.loads(r["match_candidates"] or "[]"),
             "top_folders": _top_level(fp.get("listing_names") or []),
-            "blank": identity.contents(fp) == [],       # only a blank disk can become an archive disk
+            "uuid": info.get("uuid"), "listing_hash": fp.get("listing_hash"),
+            **archive_options(conn, r["match_state"], info, siblings),   # only a blank disk can become an archive disk
             "first_seen": r["first_seen"],
         })
     return out

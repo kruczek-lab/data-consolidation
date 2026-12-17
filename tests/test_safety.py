@@ -271,6 +271,163 @@ def test_helper_mounts_each_archive_disk_at_its_number(tmp_path):
         assert h.handle({"cmd": "unmount", "args": {"path": path}})["ok"] is False, path
 
 
+# ── erasing a new disk ─────────────────────────────────────────────────────────
+MAKERS = {"WD Discovery/WD Discovery for Windows.exe": b"x" * 100, "Autorun.inf": b"[autorun]",
+          "Install WD Discovery for Mac.dmg": b"y" * 50}
+
+
+class EraseRig:
+    """The helper with a new disk sdb (partition sdb1, exFAT, the maker's software on it) opened
+    read-only for Archivist at src/sdb1, and a runner that answers like the real tools."""
+
+    def __init__(self, tmp_path, monkeypatch, files=MAKERS, sides=None):
+        from archivist.devices import erase, identity
+        disks = {"sdb": {"size": "1000", "parts": ["sdb1", *(sides or {})]}}
+        self.h = helper(tmp_path)
+        sysfs = tmp_path / "sys"
+        import shutil
+        shutil.rmtree(sysfs)
+        fake_sys(tmp_path, disks)
+        for part in disks["sdb"]["parts"]:
+            (sysfs / "class/block" / part / "size").write_text(str((sides or {}).get(part, {}).get("sectors", 900)))
+        self.sides = sides or {}
+        self.sysfs = sysfs
+        self.h._require_block = lambda dev: None
+        self.h._have = lambda tool: True
+        self.mount = tmp_path / "src/sdb1"
+        for rel, data in files.items():
+            (self.mount / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.mount / rel).write_bytes(data)
+        self.mountinfo = tmp_path / "proc/self/mountinfo"
+        self.mountinfo.write_text(f"40 35 8:17 / {self.mount} ro,noatime shared:1 - exfat /dev/sdb1 ro\n")
+        monkeypatch.setattr(erase, "used_bytes", lambda path: 5_000_000)
+        self.hash = identity.root_listing(str(self.mount))["hash"]
+        self.calls: list[list[str]] = []
+        self.fail = None
+        self.formatted = False
+        self.h.run = self.run
+
+    def run(self, cmd):
+        self.calls.append(cmd)
+        out, rc = "", 0
+        if cmd[0] == "blkid":
+            dev = cmd[-1]
+            if "PTUUID" in cmd:
+                out = "new-pt\n" if self.formatted else ""
+            elif dev == "/dev/sdb1":
+                out = "TYPE=ntfs\nUUID=0011223344556677\n" if self.formatted else \
+                    "TYPE=exfat\nUUID=ABCD-1234\nPART_ENTRY_TYPE=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\n"
+            elif dev[5:] in self.sides:
+                out = f"PART_ENTRY_TYPE={self.sides[dev[5:]]['type']}\n"
+            elif dev == "/dev/sdb":
+                out = "PTUUID=new-pt\n" if self.formatted else ""
+        elif cmd[0] == "umount":
+            self.mountinfo.write_text("")
+        elif cmd[0] == "mkfs.ntfs":
+            self.formatted = True
+        elif cmd[0] == "parted":                 # the new table has one partition: sdb1
+            for part in self.sides:
+                link = self.sysfs / "class/block" / part
+                (link.resolve() / "partition").unlink()
+                link.unlink()
+        if self.fail and cmd[0] == self.fail:
+            rc = 1
+        return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="boom" if rc else "")
+
+    def erase(self, **kw):
+        args = dict(dev="/dev/sdb", part="/dev/sdb1", fs_uuid="ABCD-1234", disk_size=512_000,
+                    listing_hash=self.hash, label="Archive 1")
+        args.update(kw)
+        return self.h.cmd_erase_disk(**args)
+
+    def wrote(self):
+        return [c for c in self.calls if c[0] in ("wipefs", "parted", "mkfs.ntfs")]
+
+
+def test_helper_erases_a_new_disk_and_formats_it_as_ntfs(tmp_path, monkeypatch):
+    rig = EraseRig(tmp_path, monkeypatch)
+    got = rig.erase()
+    assert got == {"partition": "/dev/sdb1", "fs_uuid": "0011223344556677", "ptuuid": "new-pt"}
+    steps = [c for c in rig.calls if c[0] != "blkid"]
+    assert steps == [
+        ["umount", str(rig.mount)],
+        ["udevadm", "control", "--stop-exec-queue"],
+        ["blockdev", "--setrw", "/dev/sdb"], ["blockdev", "--setrw", "/dev/sdb1"],
+        ["wipefs", "--all", "/dev/sdb1"], ["wipefs", "--all", "/dev/sdb"],
+        ["parted", "--script", "/dev/sdb", "mklabel", "gpt", "mkpart", "Archive", "ntfs", "1MiB", "100%"],
+        ["partprobe", "/dev/sdb"],
+        ["blockdev", "--setrw", "/dev/sdb1"],
+        ["mkfs.ntfs", "--quick", "--label", "Archive 1", "/dev/sdb1"],
+        ["udevadm", "control", "--start-exec-queue"],
+        ["udevadm", "settle", "--timeout=30"],
+    ]
+
+
+def test_helper_restarts_udev_when_formatting_fails(tmp_path, monkeypatch):
+    rig = EraseRig(tmp_path, monkeypatch)
+    rig.fail = "mkfs.ntfs"
+    with pytest.raises(HelperError, match="formatting it as NTFS failed"):
+        rig.erase()
+    assert rig.calls[-1] == ["udevadm", "control", "--start-exec-queue"]
+
+
+@pytest.mark.parametrize("case, match", [
+    ("size", "its size differs"),
+    ("uuid", "its filesystem ID differs"),
+    ("changed", "changed since you looked"),
+    ("own files", "files of its own"),
+    ("elsewhere", "by something else"),
+    ("not open", "isn't open read-only"),
+    ("partition", "a partition, not a whole disk"),
+    ("allowlisted", "never erased"),
+    ("system", "never erased"),
+    ("bad path", "not an allowed device path"),
+    ("no parted", "parted, partprobe isn't installed"),
+])
+def test_helper_never_erases_a_disk_that_is_not_what_was_confirmed(tmp_path, monkeypatch, case, match):
+    files = {**MAKERS, "Photos/IMG_0001.JPG": b"me"} if case == "own files" else MAKERS
+    rig = EraseRig(tmp_path, monkeypatch, files=files)
+    kw = {}
+    if case == "size":
+        kw["disk_size"] = 512_000 * 2
+    elif case == "uuid":
+        kw["fs_uuid"] = "FFFF-0000"
+    elif case == "changed":
+        (rig.mount / "notes.txt").write_text("mine")
+    elif case == "elsewhere":
+        rig.mountinfo.write_text("40 35 8:17 / /media/usb ro shared:1 - exfat /dev/sdb1 ro\n")
+    elif case == "not open":
+        rig.mountinfo.write_text("")
+    elif case == "partition":
+        kw["dev"] = "/dev/sdb1"
+    elif case == "allowlisted":
+        (tmp_path / "etc").mkdir(exist_ok=True)
+        (tmp_path / "etc/writable-disks").write_text("ptuuid=old-pt size=1000\n")
+        real = rig.run
+        rig.h.run = lambda cmd: subprocess.CompletedProcess(cmd, 0, "old-pt\n", "") if "PTUUID" in cmd else real(cmd)
+    elif case == "system":
+        rig.mountinfo.write_text(rig.mountinfo.read_text() + "41 35 8:18 / / rw shared:2 - ext4 /dev/sdb1 rw\n")
+    elif case == "bad path":
+        kw["dev"] = "/dev/sdb;reboot"
+    elif case == "no parted":
+        rig.h._have = lambda tool: tool not in ("parted", "partprobe")
+    with pytest.raises(HelperError, match=match):
+        rig.erase(**kw)
+    assert not rig.wrote() and not any(c[:2] == ["udevadm", "control"] for c in rig.calls)
+
+
+def test_helper_never_erases_a_disk_with_another_partition_holding_data(tmp_path, monkeypatch):
+    data = {"sdb2": {"type": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "sectors": 900}}
+    rig = EraseRig(tmp_path, monkeypatch, sides=data)
+    with pytest.raises(HelperError, match="another part"):
+        rig.erase()
+    assert not rig.wrote()
+    # A Microsoft reserved partition next to it holds nothing: that one's fine.
+    rig = EraseRig(tmp_path / "2", monkeypatch, sides={"sdb2": {"type": "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+                                                                "sectors": 32768}})
+    assert rig.erase()["fs_uuid"] == "0011223344556677"
+
+
 # ── confined I/O ───────────────────────────────────────────────────────────────
 def test_source_reader_refuses_paths_outside_mount(tmp_path):
     (tmp_path / "src").mkdir()
