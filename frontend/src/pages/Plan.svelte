@@ -585,9 +585,15 @@
             Writing the README, manifest and report{#if prog.disk} on <strong>{prog.disk}</strong>{/if}…
           {:else}
             {#if (c.disks_total || 1) > 1 && c.disk}Filling <strong>{diskName(c.disk.no, c.disk.label)}</strong>.{/if}
+            {#if prog.phase === 'Getting ready'}
+              Getting ready to copy from <strong>{running.label}</strong>: working out which files it gives. With a
+              large plan this can take a few minutes.
+            {:else}
             From <strong>{running.label}</strong>: {count(prog.files_done || 0)} of {count(prog.files_total || 0)} files
             {#if prog.bytes_total}<span class="num"> · {bytes(prog.bytes_done || 0)} of {bytes(prog.bytes_total)}</span>{/if}
             {#if prog.mbps}<span class="muted num"> · {prog.mbps} MB/s</span>{/if}
+            {#if prog.phase === 'Checking copies'}<span class="muted"> · reading back the files just written to check them</span>{/if}
+            {/if}
           {/if}
         </p>
         {#if running.kind === 'copy' && prog.bytes_total}
