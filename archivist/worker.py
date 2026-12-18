@@ -562,6 +562,7 @@ class Worker:
         # and what's still to copy is laid out on them again (a running copy does that itself, disk by disk).
         if not any(self._job_kind(j) in COPY_JOBS for j in list(self.threads)) and not self.conn.execute(
                 "SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='running' LIMIT 1").fetchone():
+            copy_control.reclaim(self.conn)
             copy_control.refit(self.conn)
 
     def watch_stalls(self) -> None:

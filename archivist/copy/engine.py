@@ -372,8 +372,10 @@ class Copier:
         """The disk has no room for the rest of what was planned for it: that goes on the next
         disk instead (what's been written and waits to be read back stays)."""
         from archivist.archive import pack
+        from archivist.copy import control
         skip = [w.item for w in self.pending]
         out = pack.repack(self.conn, self.plan["id"], self.no, full=self.no, skip=skip)
+        control.mark_full(self.conn, self.plan["id"], self.no)
         self.full = True
         self.stats["moved_on"] += out["moved"]
         disk = f"archive disk {self.no} “{self.dest['label']}”"
@@ -854,7 +856,7 @@ def run_copy(ctx: JobContext) -> str:
     # and finding which files this drive gives can take a while with a large plan.
     ctx.report(force=True, phase="Getting ready", files_total=None, files_done=0, bytes_total=None, bytes_done=0,
                eta_seconds=None, current=None)
-    note_free(conn, dest["volume_id"], dest["mount_path"])
+    note_free(conn, dest["volume_id"], dest["mount_path"], dest["mount_dev"])
     t0 = time.monotonic()
     control.fit_disk(conn, plan["id"], no, dest["volume_id"])
     copier = Copier(ctx, plan, dest, writer)
@@ -862,6 +864,6 @@ def run_copy(ctx: JobContext) -> str:
     try:
         summary = copier.run()
     finally:
-        note_free(conn, dest["volume_id"], dest["mount_path"])
+        note_free(conn, dest["volume_id"], dest["mount_path"], dest["mount_dev"])
     control.after_drive(conn, plan["id"], copier.vid)
     return summary

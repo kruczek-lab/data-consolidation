@@ -149,9 +149,14 @@ def flush(ctx: JobContext, d: dict) -> None:
                   dedup_key=f"flush:{ctx.job_id}")
 
 
-def note_free(conn, vid: int, mount_path: str | None) -> tuple[int, int] | None:
-    """Remember how much room the disk has, for working out plans while it's unplugged."""
+def note_free(conn, vid: int, mount_path: str | None, dev: int | None = None) -> tuple[int, int] | None:
+    """Remember how much room the disk has, for working out plans while it's unplugged.
+    ``dev``: the disk's device when it was mounted. A folder whose mount went away is left on
+    the system disk, and its free space is the system disk's: that's never taken for the
+    archive disk's (copying once planned a 4 TB disk as if it held what the system disk had free)."""
     if not mount_path:
+        return None
+    if dev is not None and mounts.device_of(mount_path) != dev:
         return None
     try:
         free, total = safety_io.fs_space(mount_path)

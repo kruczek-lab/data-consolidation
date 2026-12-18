@@ -609,7 +609,7 @@ def run_finish(ctx: JobContext) -> str:
                                                      "state='ok' AND tags IS NOT NULL", (dvid,)).fetchone()[0]))
     conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                  (f"disk_files:{dvid}", set_mark(conn)))
-    archive_disks.note_free(conn, dvid, dest["mount_path"])
+    archive_disks.note_free(conn, dvid, dest["mount_path"], dest.get("mount_dev"))
     refresh = bool(ctx.params.get("refresh"))
     log_event(conn, "info", "disk_files_written" if refresh else "copy_finished", f"{disk_name[0].upper()}{disk_name[1:]} is up to date: {tot[0]:,} files "
               f"({human_bytes(tot[1])}). Its README, manifest and report are written.", volume_id=dvid)

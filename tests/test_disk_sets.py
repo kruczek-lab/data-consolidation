@@ -155,3 +155,19 @@ def test_the_second_copy_follows_a_replacement_on_another_archive_disk(tmp_path)
     mirror._follow(conn, a1, m1)
     r = db.fetch_one(conn, "SELECT state, superseded_by FROM archive_file WHERE id=?", (old_copy,))
     assert r == {"state": "superseded", "superseded_by": new_copy}
+
+
+def test_free_space_is_only_measured_on_the_disks_own_mount(tmp_path):
+    """A folder whose mount went away is on the system disk: its free space is never taken for
+    the archive disk's."""
+    from archivist.devices import mounts
+    conn = _conn(tmp_path)
+    vid = _disk(conn, "destination", 1, 4 * TB)
+    conn.execute("UPDATE volume SET free_bytes=?, fs_bytes=? WHERE id=?", (3 * TB, 4 * TB, vid))
+    folder = tmp_path / "dest-1"
+    folder.mkdir()
+    dev = mounts.device_of(folder)
+    assert disks.note_free(conn, vid, str(folder), dev + 1) is None      # not the device it was mounted from
+    assert tuple(conn.execute("SELECT free_bytes, fs_bytes FROM volume WHERE id=?", (vid,)).fetchone()) == (3 * TB, 4 * TB)
+    got = disks.note_free(conn, vid, str(folder), dev)
+    assert got and tuple(conn.execute("SELECT free_bytes, fs_bytes FROM volume WHERE id=?", (vid,)).fetchone()) == got

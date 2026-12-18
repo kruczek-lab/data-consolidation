@@ -911,6 +911,38 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
     `sudo chown -R archivist: "/srv/archivist/dest/1/Some/Folder"`.
   - *NTFS disk*: Archivist owns everything on it, so a refusal there is unusual. Run
     `archivist doctor` and keep the message.
+- **An archive disk was called done long before it was full**, and copying asks for the
+  next disk. Fixed: copying once reached an archive disk while its mount had gone (the
+  update that unmounted NTFS disks, above), measured the free space of the empty folder
+  left behind (that's the system disk's) and planned only that much for the disk. Since
+  then free space is measured only on the disk's own mount. After updating, Archivist sees
+  the disk's real room by itself: what was waiting for the next disk goes on it after all,
+  files that failed only because of the layout are tried again, and Activity says so
+  ("… has far more room than copying counted on …"). What was copied stays where it is;
+  each file was read back and checked when it was written. To recover with nothing
+  starting before you've looked:
+  1. Press **Pause** on the Plan page, then update (`git pull && sudo ./deploy/setup.sh`).
+  2. `sudo archivist diagnose | less` (below): the plan by disk should now show the files
+     to copy on disk 1 and none on disk 2.
+  3. On the Archive page, press **Check now** on the disk: every file on it is read back
+     and its hash compared with the one recorded when it was copied (which matched the
+     original). It also lists anything on the disk Archivist didn't put there.
+  4. Press **Resume** on the Plan page. When the disk is done, its README, manifest and
+     report are written again with everything on it.
+- **A copy job shows as cancelled although you didn't cancel it.** Copying queues a job
+  for each drive the disk being filled needs. When the plan changes underneath (a disk
+  turns out bigger or smaller, or a drive couldn't give its files), drives no longer needed
+  for that disk are taken off the queue. Activity says which and why, and the job's line
+  on the Jobs page too. They're asked for again when a later disk needs them.
+- **Gathering what Archivist knows, to get help.** `sudo archivist diagnose` prints the
+  approved plan by archive disk and state, why files couldn't be copied (with an example
+  of each), the archive disks with the size and free space measured on them, the drives,
+  the latest jobs and events, and what's mounted under /srv/archivist. It only reads. Save
+  it, and the logs, to files in your home folder:
+  ```sh
+  sudo archivist diagnose > ~/archivist-diagnose.txt
+  journalctl -u archivist-worker -u archivist-web -u archivist-helper --since "2 days ago" --no-pager > ~/archivist-logs.txt
+  ```
 - **Forgot the password.** Run `sudo archivist set-password`. Everyone is logged out.
 - **An account called archivist.** Archivist's services run as a user named
   `archivist`. If that's also the account you log in with (the name chosen while

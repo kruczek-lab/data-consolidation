@@ -1240,7 +1240,20 @@ sizes, and the second copy is a set of its own.
   left (`cover.current_disk`). The drive-swap planner gives out only that disk's items,
   and copy jobs wait (`destination`) until that disk is registered and connected. The
   first copy job on a disk packs what's left again with the disk's real free space
-  (`fit_disk`, once per plan, disk and volume). When the disk turns out to be full
+  (`fit_disk`, once per plan, disk, volume and filesystem size). Free space is measured
+  only on the disk's own mount (`disks.note_free` with the mount's device number): once,
+  copying reached disk 1 while its NTFS mount had gone, measured the empty folder left
+  behind (the system disk: about 46 GB free), packed only that much on a 4 TB disk and
+  asked for disk 2. `control.reclaim` (run by the worker when no copy runs, and only when
+  the copy disk or a disk's measured room changed) undoes that kind of layout: a
+  registered disk before the current one whose room is more than moving on can leave
+  (more than `SMALL_SHARE` of the disk or the biggest file still to copy, plus 1 GiB),
+  while nothing is copied to a later disk yet, and copying never found it full (`meta
+  full_disks:<plan>`, set by `move_on`: a disk can be out of room for new files, ext4
+  out of inodes say, while showing bytes free), gets what's still to copy packed from it
+  again. Files failed only for how things stood (`TOO_BIG`, no drive left) are decided
+  again; read failures stay. Drives a disk no longer needs have their queued copy jobs
+  cancelled with a summary and a `copy_dropped` event saying why. When the disk turns out to be full
   (free space would drop below the margin, or `ENOSPC`), the copier repacks the rest
   from the next disk on, keeping the files written and waiting to be read back
   (`Copier.move_on`; event `disk_full`), and carries on: nothing pauses. When copying

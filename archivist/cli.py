@@ -193,6 +193,18 @@ def cmd_doctor(args) -> int:
     return {"ok": 0, "warn": 1, "fail": 2}[worst]
 
 
+def cmd_diagnose(args) -> int:
+    from archivist.diagnose import report
+    cfg = _cfg(args)
+    _as_service_user(cfg)
+    if not cfg.db_path.exists():
+        print(f"No catalog at {cfg.db_path}.", file=sys.stderr)
+        return 1
+    conn = db.connect(cfg.db_path, readonly=True)
+    sys.stdout.write(report(conn, events=args.events, jobs=args.jobs))
+    return 0
+
+
 def cmd_backup(args) -> int:
     from archivist.backup import backup_catalog
     cfg = _cfg(args)
@@ -260,6 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("doctor", help="check every safety layer")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("diagnose", help="print what Archivist knows about the copying, to paste or save "
+                                        "(sudo archivist diagnose > ~/archivist-diagnose.txt)")
+    s.add_argument("--events", type=int, default=80, help="how many of the latest events (default 80)")
+    s.add_argument("--jobs", type=int, default=30, help="how many of the latest jobs (default 30)")
+    s.set_defaults(func=cmd_diagnose)
 
     sub.add_parser("backup-now", help="back up the catalog now").set_defaults(func=cmd_backup)
     sub.add_parser("init", help="create or upgrade the catalog").set_defaults(func=cmd_init)

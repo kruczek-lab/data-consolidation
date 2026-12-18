@@ -71,8 +71,9 @@ def disk_volume(conn, no: int | None) -> dict | None:
 
 def fit_disk(conn: sqlite3.Connection, plan_id: int, no: int, vid: int) -> dict | None:
     """The first time copying reaches archive disk ``no``, work out again what goes on it (and
-    after it) from the room it really has."""
-    mark = f"{plan_id}:{no}:{vid}"
+    after it) from the room it really has (and again if its size measures differently)."""
+    fs = conn.execute("SELECT fs_bytes FROM volume WHERE id=?", (vid,)).fetchone()
+    mark = f"{plan_id}:{no}:{vid}:{(fs[0] if fs else None) or 0}"
     if _meta(conn, "packed_disk") == mark:
         return None
     out = pack.repack(conn, plan_id, no)
@@ -123,6 +124,102 @@ def refit(conn: sqlite3.Connection) -> dict | None:
     return out
 
 
+NO_SOURCE = "No drive has a readable copy of it."
+# Why a file couldn't be copied that only says where things stood when it was decided (how big
+# the disks were, which drives were left), not that reading it failed: worth deciding again.
+PLANNING = (TOO_BIG, NO_SOURCE)
+
+
+def reclaim(conn: sqlite3.Connection) -> dict | None:
+    """An archive disk that copying has moved past with plenty of room still free.
+
+    Copying fills the disks in order and moves on when the next files don't fit, so a disk it
+    left behind has at most a few files' worth of room. When one has much more (its free
+    space was measured wrong when its files were placed, or files were deleted from it since),
+    what's still to copy is placed again from that disk, so its room is used and no new disk is
+    asked for early. Only while nothing has been copied to a later disk yet: once copying is
+    filling the next disk, the one before isn't asked for again. The caller makes sure no copy
+    is running.
+    """
+    row = conn.execute("SELECT id FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
+    pid = copying_plan(conn)
+    if not row or row[0] != pid:
+        return None
+    key = f"{pid}|{_meta(conn, 'copy_disk')}|" + ",".join(
+        f"{r[0]}:{r[1]}:{r[2]}:{r[3]}" for r in conn.execute(
+            "SELECT id, set_no, free_bytes, fs_bytes FROM volume WHERE role='destination' ORDER BY id"))
+    if _meta(conn, "reclaim_key") == key:
+        return None
+    out = None
+    no = cover.current_disk(conn, pid)
+    k = _roomy_disk(conn, pid, no) if no is not None and no > 1 else None
+    if k is not None:
+        out = _place_from(conn, pid, k, no)
+    _set_meta(conn, "reclaim_key", key)
+    return out
+
+
+def mark_full(conn, pid: int, no: int) -> None:
+    """Copying found archive disk ``no`` full (it said so, whatever free space it shows: a
+    disk can run out of room for new files before it runs out of bytes)."""
+    _set_meta(conn, f"full_disks:{pid}", ",".join(map(str, sorted(full_disks(conn, pid) | {no}))))
+
+
+def full_disks(conn, pid: int) -> set[int]:
+    return {int(n) for n in (_meta(conn, f"full_disks:{pid}") or "").split(",") if n}
+
+
+def _roomy_disk(conn, pid: int, no: int) -> int | None:
+    """The first registered archive disk before ``no`` with far more room than copying moving
+    past it can leave, while nothing is copied to a disk after it yet. Never one copying found
+    full."""
+    if conn.execute("SELECT 1 FROM plan_item WHERE plan_id=? AND pinned=0 AND copy_state IN ('done','quarantined') "
+                    "AND disk_no>=? LIMIT 1", (pid, no)).fetchone():
+        return None
+    biggest = conn.execute(f"SELECT max(p.size) FROM plan_item p WHERE {cover.TODO}", (pid,)).fetchone()[0] or 0
+    room = pack.spaces(conn, pack.plan_files(conn, pid))
+    full = full_disks(conn, pid)
+    for k in sorted(room):
+        if k >= no:
+            break
+        if k in full:
+            continue
+        s = room[k]
+        if conn.execute("SELECT free_bytes FROM volume WHERE id=?", (s.vid,)).fetchone()[0] is None:
+            continue            # never measured: nothing to go by
+        if s.room > max(pack.SMALL_SHARE * s.cap, pack.alloc(biggest)) + 2 ** 30:
+            return k
+    return None
+
+
+def _place_from(conn, pid: int, k: int, was: int) -> dict:
+    """Place what's still to copy from archive disk ``k`` on, deciding again about files that
+    couldn't be copied only because of how things stood (no disk big enough, no drive left)."""
+    with db.tx(conn):
+        freed = conn.execute(
+            f"UPDATE plan_item SET copy_state=NULL, error=NULL, disk_no=NULL WHERE plan_id=? AND pinned=0 "
+            f"AND copy_state='failed' AND error IN ({','.join('?' * len(PLANNING))}) "
+            f"AND (disk_no IS NULL OR disk_no>=?)", (pid, *PLANNING, k)).rowcount
+    out = pack.repack(conn, pid, k, fail_too_big=False)
+    out["freed"] = freed
+    _set_meta(conn, "packed_for", f"{pid}|{build.disks_key(conn)}")
+    with db.tx(conn):
+        v = disk_volume(conn, k)
+        label = f"“{v['label']}”" if v else f"Archive disk {k}"
+        n = conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM plan_item WHERE plan_id=? AND disk_no=? "
+                         "AND pinned=0 AND copy_state IS NULL", (pid, k)).fetchone()
+        again = f" {freed:,} files listed as couldn't be copied are tried again." if freed else ""
+        log_event(conn, "warn", "plan_reclaimed",
+                  f"Archive disk {k} {label} has far more room than copying counted on when it moved on to disk "
+                  f"{was}, so {n[0]:,} more files ({human_bytes(n[1])}) go on it after all, and disk {was} isn't "
+                  f"needed yet.{again} Copying goes on with it.")
+        if settings.get(conn, "dry_run") or active_jobs(conn, ("paused",)):
+            cover.assign(conn, pid)
+        else:
+            _next(conn, pid)
+    return out
+
+
 def _queue_finish(conn, vid: int) -> None:
     queue_job(conn, "finish", vid)
 
@@ -147,16 +244,14 @@ def _next(conn: sqlite3.Connection, plan_id: int, running: set[int] = frozenset(
     while True:
         no = cover.current_disk(conn, plan_id)
         prev = _meta(conn, "copy_disk")
-        if prev is not None and (no is None or int(prev) != no):
+        if prev is not None and (no is None or int(prev) < no):
             v = disk_volume(conn, int(prev))
             if v:
                 _queue_finish(conn, v["id"])
         _set_meta(conn, "copy_disk", no)
         out = cover.assign(conn, plan_id, no)
         wanted = [d["volume_id"] for d in out["drives"]]
-        for j in active_jobs(conn, ("queued", "paused", "waiting_for_drive")):
-            if j["kind"] == "copy" and j["volume_id"] not in wanted:
-                conn.execute("UPDATE job SET state='cancelled', finished_at=? WHERE id=?", (now_iso(), j["id"]))
+        _drop_unneeded(conn, plan_id, no, wanted)
         if out["uncovered"]["files"]:
             conn.execute(f"UPDATE plan_item SET copy_state='failed', error=coalesce(error, ?) WHERE id IN "
                          f"(SELECT p.id FROM plan_item p WHERE {cover.TODO}{cover.ON_DISK} AND p.source_volume_id IS NULL)",
@@ -169,6 +264,34 @@ def _next(conn: sqlite3.Connection, plan_id: int, running: set[int] = frozenset(
                 _queue_copy(conn, vid, running)
             return out
         # Nothing on this disk can be copied any more: on to the next one.
+
+
+def _drop_unneeded(conn, plan_id: int, no: int | None, wanted: list[int]) -> None:
+    """Take the copy jobs of drives the disk being filled doesn't need off the queue, and say
+    why: it isn't something you did, and a drive is asked for again when a later disk needs it."""
+    dropped = []
+    why = (f"Not needed for archive disk {no}: nothing still to copy to it has to come from this drive. It's asked "
+           "for again if a later disk needs it." if no is not None else "Nothing more is needed from this drive.")
+    for j in active_jobs(conn, ("queued", "paused", "waiting_for_drive")):
+        if j["kind"] == "copy" and j["volume_id"] not in wanted:
+            conn.execute("UPDATE job SET state='cancelled', finished_at=?, summary=? WHERE id=?",
+                         (now_iso(), why, j["id"]))
+            dropped.append(j["volume_id"])
+    if not dropped:
+        return
+    labels = dict(conn.execute("SELECT id, label FROM volume"))
+    names = [f"“{labels.get(v, f'Drive {v}')}”" for v in dropped]
+    one = len(names) == 1
+    shown = names[0] if one else ", ".join(names[:-1]) + " and " + names[-1]
+    jobs = "its copy job was" if one else "their copy jobs were"
+    if no is None:
+        text = f"Nothing more is needed from {shown}, so {jobs} taken off the queue."
+    else:
+        text = (f"{shown} {'isn' if one else 'aren'}'t needed for archive disk {no}: nothing still to copy to it has "
+                f"to come from {'it' if one else 'them'}. So {jobs} taken off the queue (shown as cancelled), and "
+                f"{'it is' if one else 'they are'} asked for again if a later disk needs {'it' if one else 'them'}. "
+                "Nothing was lost, and you didn't cause it.")
+    log_event(conn, "info", "copy_dropped", text)
 
 
 def _finish_the_rest(conn, prev: str | None) -> None:

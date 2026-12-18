@@ -488,7 +488,7 @@ class DeviceManager:
             path = self.helper.mount_destination(info.dev_path, info.fstype, role=role, slot=slot)
             self._upsert_row(info, role, volume_id=vol["id"], mount_path=path)
             from archivist.archive.disks import note_free     # (it imports the job context, which imports this)
-            note_free(self.conn, vol["id"], path)
+            note_free(self.conn, vol["id"], path, mounts.device_of(path))
             log_event(self.conn, "info", f"{role}_connected", f"{what} “{vol['label']}” connected.", volume_id=vol["id"])
         except HelperError as e:
             self._upsert_row(info, "error", volume_id=vol["id"], mount_error=str(e))

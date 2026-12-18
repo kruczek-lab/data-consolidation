@@ -438,6 +438,118 @@ def test_an_approved_plan_is_laid_out_again_on_a_bigger_archive_disk(planned, tm
     assert {r[0] for r in conn.execute("SELECT disk_no FROM plan_item WHERE plan_id=?", (pid,))} == {1}
 
 
+def test_room_left_on_a_disk_copying_moved_past_is_used(planned, tmp_path):
+    """Copying reached archive disk 1 while its mount had gone, so the room measured for it was
+    the system disk's (about 46 GB of a 4 TB disk): it filled that much, called the disk done
+    and asked for disk 2. Once the disk's real room is known, what's waiting for disk 2 goes on
+    disk 1 after all; files failed only for how things stood are decided again; drives
+    no longer needed say why they're taken off the queue."""
+    from archivist.copy import control, cover
+    conn = _copy(planned[0], tmp_path)
+    settings.put(conn, "dest_margin_percent", 0)
+    settings.put(conn, "dest_margin_gb", 0)
+    pid = build.build_plan(conn)
+    plan_views.approve(conn, pid)
+    big = 4 * 10 ** 12
+    vid = conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
+                       "VALUES ('Archive 1', 'destination', 'ntfs', 1, ?, ?, ?, ?)", (big, big, big, now_iso())).lastrowid
+    control.refit(conn)
+    settings.put(conn, "dry_run", False)
+    ids = [r[0] for r in conn.execute("SELECT id FROM plan_item WHERE plan_id=? AND pinned=0 ORDER BY dest_path", (pid,))]
+    assert len(ids) > 10
+    done, rest = ids[:5], ids[5:]
+    marks = ",".join("?" * len(done))
+    conn.execute(f"UPDATE plan_item SET copy_state='done', disk_no=1 WHERE id IN ({marks})", done)
+    marks = ",".join("?" * len(rest))
+    conn.execute(f"UPDATE plan_item SET disk_no=2 WHERE id IN ({marks})", rest)
+    conn.execute("UPDATE plan_item SET copy_state='failed', error=?, disk_no=NULL WHERE id=?", (control.TOO_BIG, rest[0]))
+    conn.execute("UPDATE plan_item SET copy_state='failed', error=? WHERE id=?", (control.NO_SOURCE, rest[1]))
+    conn.execute("UPDATE plan_item SET copy_state='failed', error='Reading it failed twice: Input/output error.' "
+                 "WHERE id=?", (rest[2],))
+    conn.execute("UPDATE volume SET free_bytes=? WHERE id=?", (big - 10 ** 9, vid))
+    spare = conn.execute("INSERT INTO volume (label, role, fs_type, created_at) VALUES ('Spare', 'source', 'ntfs', ?)",
+                         (now_iso(),)).lastrowid
+    for k, v in (("copy_plan_id", pid), ("copy_disk", 2)):
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (k, str(v)))
+    conn.execute("INSERT INTO job (kind, volume_id, state, pause_reason, created_at) "
+                 "VALUES ('copy', ?, 'waiting_for_drive', 'destination', ?)", (spare, now_iso()))
+    assert cover.current_disk(conn, pid) == 2
+
+    out = control.reclaim(conn)
+    assert out and out["moved"] >= len(rest) - 2 and out["freed"] == 2, out
+    assert cover.current_disk(conn, pid) == 1
+    assert not conn.execute("SELECT 1 FROM plan_item WHERE plan_id=? AND disk_no=2 AND copy_state IS NULL",
+                            (pid,)).fetchone()
+    states = dict(conn.execute("SELECT id, coalesce(copy_state, 'todo') FROM plan_item WHERE id IN (?, ?, ?)",
+                               rest[:3]).fetchall())
+    assert states[rest[0]] == "todo" and states[rest[2]] == "failed", states
+    assert states[rest[1]] in ("todo", "failed")      # decided again: failed only if no drive has it
+    msg = conn.execute("SELECT message FROM event WHERE code='plan_reclaimed'").fetchone()[0]
+    assert "Archive disk 1 “Archive 1” has far more room" in msg and "disk 2 isn't needed yet" in msg, msg
+    assert conn.execute("SELECT value FROM meta WHERE key='copy_disk'").fetchone()[0] == "1"
+    job = db.fetch_one(conn, "SELECT state, summary FROM job WHERE volume_id=?", (spare,))
+    assert job["state"] == "cancelled" and "Not needed for archive disk 1" in job["summary"], job
+    dropped = conn.execute("SELECT message FROM event WHERE code='copy_dropped'").fetchone()[0]
+    assert "“Spare” isn't needed for archive disk 1" in dropped and "you didn't cause it" in dropped, dropped
+    assert conn.execute("SELECT count(*) FROM job WHERE kind='copy' AND state='queued'").fetchone()[0] >= 1
+    assert control.reclaim(conn) is None                                  # nothing more to take back
+
+    # A disk copying left behind with only a few files' worth of room is left alone...
+    conn.execute("UPDATE plan_item SET disk_no=2 WHERE plan_id=? AND pinned=0 AND copy_state IS NULL", (pid,))
+    conn.execute("UPDATE meta SET value='2' WHERE key='copy_disk'")
+    conn.execute("UPDATE volume SET free_bytes=? WHERE id=?", (2 ** 30, vid))
+    assert control.reclaim(conn) is None and cover.current_disk(conn, pid) == 2
+    # ...and so is one with room, once copying has put files on the next disk.
+    first = conn.execute("SELECT min(id) FROM plan_item WHERE plan_id=? AND disk_no=2 AND copy_state IS NULL",
+                         (pid,)).fetchone()[0]
+    conn.execute("UPDATE plan_item SET copy_state='done' WHERE id=?", (first,))
+    conn.execute("UPDATE volume SET free_bytes=? WHERE id=?", (big - 10 ** 9, vid))
+    assert control.reclaim(conn) is None and cover.current_disk(conn, pid) == 2
+    # Paused by you: the files go back on disk 1, but nothing starts until you press Resume.
+    conn.execute("UPDATE plan_item SET copy_state=NULL WHERE id=?", (first,))
+    conn.execute("UPDATE volume SET free_bytes=? WHERE id=?", (big - 2 * 10 ** 9, vid))   # measured again
+    conn.execute("UPDATE job SET state='paused', pause_reason='user' WHERE kind='copy' AND state='queued'")
+    paused = conn.execute("SELECT count(*) FROM job WHERE state='paused'").fetchone()[0]
+    assert control.reclaim(conn) and cover.current_disk(conn, pid) == 1
+    assert conn.execute("SELECT count(*) FROM job WHERE state='paused'").fetchone()[0] == paused
+    assert not conn.execute("SELECT 1 FROM job WHERE state='queued'").fetchone()
+    # A disk copying found full stays done, whatever free space it shows (out of room for new
+    # files before out of bytes).
+    conn.execute("UPDATE plan_item SET disk_no=2 WHERE plan_id=? AND pinned=0 AND copy_state IS NULL", (pid,))
+    conn.execute("UPDATE meta SET value='2' WHERE key='copy_disk'")
+    conn.execute("UPDATE volume SET free_bytes=? WHERE id=?", (big - 3 * 10 ** 9, vid))
+    control.mark_full(conn, pid, 1)
+    assert control.full_disks(conn, pid) == {1}
+    assert control.reclaim(conn) is None and cover.current_disk(conn, pid) == 2
+
+
+def test_diagnose_reports_the_plan_disks_jobs_and_events(planned, tmp_path, capsys):
+    from archivist import cli
+    from archivist.diagnose import report
+    conn = _copy(planned[0], tmp_path)
+    pid = build.build_plan(conn)
+    plan_views.approve(conn, pid)
+    conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
+                 "VALUES ('Archive 1', 'destination', 'ntfs', 1, 4000000000000, 98000000000, 46000000000, ?)",
+                 (now_iso(),))
+    conn.execute("UPDATE plan_item SET copy_state='failed', error='It went wrong.' WHERE id=(SELECT min(id) FROM "
+                 "plan_item WHERE plan_id=? AND pinned=0)", (pid,))
+    text = report(conn)
+    for part in ("== Plan ==", f"Approved plan {pid}", "Files by archive disk:", "couldn't be copied",
+                 "1 files", "It went wrong.", "== Archive disks ==", "Archive 1", "4.0 TB", "98.0 GB",
+                 "== Drives ==", "== Jobs", "== Events", "== Mounted under /srv/archivist ==", "journalctl -u archivist-worker"):
+        assert part in text, (part, text)
+    # From the command line, reading the catalog only.
+    data = tmp_path / "data"
+    data.mkdir()
+    conn.execute("VACUUM INTO ?", (str(data / "catalog.db"),))
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(f'data_dir = "{data}"\n')
+    assert cli.main(["--config", str(cfg_file), "diagnose", "--events", "5"]) == 0
+    out = capsys.readouterr().out
+    assert f"Approved plan {pid}" in out and "== Events (latest 5" in out
+
+
 # ── the Plan screen ────────────────────────────────────────────────────────────
 def _api(decided):
     import warnings
