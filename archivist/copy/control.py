@@ -358,15 +358,19 @@ def queue_drives(conn: sqlite3.Connection, plan_id: int) -> dict:
     return _next(conn, plan_id)
 
 
-def after_drive(conn: sqlite3.Connection, plan_id: int, vid: int | None = None) -> None:
-    """Called at the end of each copy job (``vid``: the drive it copied from)."""
+def after_drive(conn: sqlite3.Connection, plan_id: int, vid: int | None = None, no: int | None = None) -> None:
+    """Called at the end of each copy job (``vid``: the drive it copied from, ``no``: the
+    archive disk it copied to)."""
     if copying_plan(conn) != plan_id:
         return
     with db.tx(conn):
         out = cover.assign(conn, plan_id)
-        if vid is not None and out["disk"] is not None and vid in [d["volume_id"] for d in out["drives"]]:
-            # The drive's job went through everything it could give, so whatever is still given
-            # to it wasn't readable there after all: the next drive with a copy gets it.
+        if vid is not None and no is not None and out["disk"] == no \
+                and vid in [d["volume_id"] for d in out["drives"]]:
+            # The drive's job went through everything it could give to this disk, so whatever
+            # on it is still given to the drive wasn't readable there after all: the next drive
+            # with a copy gets it. Never for another disk: when this one is done (or full) and
+            # copying moves on, the drive hasn't been asked for anything on the next disk yet.
             conn.execute(f"UPDATE plan_item SET tried=coalesce(tried, ',') || ? || ',' WHERE id IN "
                          f"(SELECT p.id FROM plan_item p WHERE {cover.TODO}{cover.ON_DISK} AND p.source_volume_id=?)",
                          (vid, plan_id, out["disk"], vid))
@@ -383,13 +387,64 @@ def pause(conn: sqlite3.Connection) -> int:
 
 
 def resume(conn: sqlite3.Connection) -> int:
+    """Go on copying: the paused jobs, and a copy job for every drive the disk being filled
+    still needs (what was placed again while copying was paused can need drives that have no
+    job yet)."""
     if settings.get(conn, "dry_run"):
         raise CopyError("Dry run is on. Start copying again from the Plan page.")
     n = 0
-    for j in active_jobs(conn, ("paused",)):
-        request(conn, j["id"], "resume")
-        n += 1
+    with db.tx(conn):
+        for j in active_jobs(conn, ("paused",)):
+            request(conn, j["id"], "resume")
+            n += 1
+        # A job asked to pause that hasn't reached its next checkpoint yet just goes on.
+        n += conn.execute("UPDATE job SET requested=NULL WHERE kind IN ('copy','finish') AND state='running' "
+                          "AND requested='pause'").rowcount
+        pid = copying_plan(conn)
+        row = conn.execute("SELECT id FROM plan WHERE state='approved' ORDER BY id DESC LIMIT 1").fetchone()
+        if pid is not None and row and row[0] == pid and cover.current_disk(conn, pid) is not None:
+            _next(conn, pid)
     return n
+
+
+# The bug ``recheck_tries`` repairs: until it was fixed, a copy job that ended as copying moved on
+# to the next archive disk marked the drive as unable to give everything on that next disk it
+# was the drive for, although it hadn't been asked for any of it. Files only that drive holds
+# were then listed as couldn't be copied ("No drive has a readable copy of it.").
+TRIES_CHECKED = "tries_checked"
+
+
+def recheck_tries(conn: sqlite3.Connection) -> dict | None:
+    """Once: forget drives marked as unable to give a file that was never tried on any drive
+    (no failed attempt recorded), so each such file is asked of its drives again. A file that
+    really failed to read keeps its marks. The caller makes sure no copy is running."""
+    if _meta(conn, TRIES_CHECKED):
+        return None
+    pid = copying_plan(conn)
+    out = None
+    with db.tx(conn):
+        if pid is not None:
+            rows = conn.execute(
+                "SELECT id, copy_state, size FROM plan_item WHERE plan_id=? AND pinned=0 AND tried IS NOT NULL "
+                "AND attempts=0 AND (copy_state IS NULL OR (copy_state='failed' AND error=?))",
+                (pid, NO_SOURCE)).fetchall()
+            if rows:
+                conn.executemany("UPDATE plan_item SET tried=NULL, copy_state=NULL, error=NULL WHERE id=?",
+                                 [(r[0],) for r in rows])
+                failed = [r for r in rows if r[1] == "failed"]
+                out = {"cleared": len(rows), "freed": len(failed)}
+                again = (f" {len(failed):,} of them ({human_bytes(sum(r[2] or 0 for r in failed))}) were listed as "
+                         "couldn't be copied and are back on the list to copy." if failed else "")
+                log_event(conn, "warn", "copy_tries_fixed",
+                          f"{len(rows):,} files were marked as unreadable on a drive that was never asked for them "
+                          f"(a fault in how copying moved on to the next archive disk, now fixed). Nothing was read, "
+                          f"written or lost because of it.{again} Each is asked of its drives again.")
+                if settings.get(conn, "dry_run") or active_jobs(conn, ("paused",)):
+                    cover.assign(conn, pid)
+                else:
+                    _next(conn, pid)
+        _set_meta(conn, TRIES_CHECKED, now_iso())
+    return out
 
 
 def stop_for_new_plan(conn: sqlite3.Connection) -> None:

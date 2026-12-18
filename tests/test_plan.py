@@ -523,6 +523,93 @@ def test_room_left_on_a_disk_copying_moved_past_is_used(planned, tmp_path):
     assert control.reclaim(conn) is None and cover.current_disk(conn, pid) == 2
 
 
+def test_a_drive_is_only_marked_unable_for_the_disk_its_job_copied_to(planned, tmp_path):
+    """A drive's job for archive disk 1 ended just as disk 1 had nothing more to copy, so the
+    disk being filled was already disk 2: the drive was marked as unable to give everything on
+    disk 2 it was the drive for, although it was never asked for any of it, and the files only
+    it holds were listed as couldn't be copied (28,641 of them). Only the disk the job copied
+    to counts; marks left by the fault are forgotten once; Resume asks for every drive needed."""
+    from archivist.copy import control, cover
+    conn = _copy(planned[0], tmp_path)
+    pid = build.build_plan(conn)
+    plan_views.approve(conn, pid)
+    big = 4 * 10 ** 12
+    for no in (1, 2):
+        conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
+                     "VALUES (?, 'destination', 'ntfs', ?, ?, ?, ?, ?)", (f"Archive {no}", no, big, big, big, now_iso()))
+    settings.put(conn, "dry_run", False)
+    ids = [r[0] for r in conn.execute("SELECT id FROM plan_item WHERE plan_id=? AND pinned=0 ORDER BY dest_path", (pid,))]
+    done, rest = ids[:5], ids[5:]
+    conn.execute(f"UPDATE plan_item SET copy_state='done', disk_no=1 WHERE id IN ({','.join('?' * len(done))})", done)
+    conn.execute(f"UPDATE plan_item SET disk_no=2 WHERE id IN ({','.join('?' * len(rest))})", rest)
+    for k, v in (("copy_plan_id", pid), ("copy_disk", 1)):
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (k, str(v)))
+    conn.execute("DELETE FROM meta WHERE key=?", (control.TRIES_CHECKED,))
+    out = cover.assign(conn, pid)
+    assert out["disk"] == 2 and out["drives"], out
+    drive = out["drives"][0]["volume_id"]
+    mine = out["drives"][0]["files"]
+    failed_before = conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND copy_state='failed'",
+                                 (pid,)).fetchone()[0]
+
+    # The drive's job for disk 1 ends: nothing on disk 2 has been asked of it yet.
+    control.after_drive(conn, pid, drive, 1)
+    assert not conn.execute("SELECT 1 FROM plan_item WHERE plan_id=? AND tried IS NOT NULL", (pid,)).fetchone()
+    assert conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND copy_state='failed'",
+                        (pid,)).fetchone()[0] == failed_before
+    assert conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND copy_state IS NULL AND source_volume_id=?",
+                        (pid, drive)).fetchone()[0] == mine
+    assert conn.execute("SELECT 1 FROM job WHERE kind='copy' AND volume_id=? AND state='queued'", (drive,)).fetchone()
+    assert conn.execute("SELECT value FROM meta WHERE key='copy_disk'").fetchone()[0] == "2"
+
+    # Its job for disk 2 ends with files still given to it: those weren't readable there after
+    # all, so the next drive with a copy gets them (or, with none, they couldn't be copied).
+    control.after_drive(conn, pid, drive, 2)
+    marked = conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND instr(tried, ?) > 0",
+                          (pid, f",{drive},")).fetchone()[0]
+    assert marked == mine
+    assert not conn.execute("SELECT 1 FROM plan_item WHERE plan_id=? AND copy_state IS NULL AND source_volume_id=?",
+                            (pid, drive)).fetchone()
+
+    # That is also what the fault left behind: marks with no failed attempt. Forgotten once,
+    # while a file that really failed to read keeps its marks.
+    real = conn.execute("SELECT id FROM plan_item WHERE plan_id=? AND instr(tried, ?) > 0 ORDER BY id LIMIT 2",
+                        (pid, f",{drive},")).fetchall()
+    conn.execute("UPDATE plan_item SET attempts=1, copy_state='failed', error='Reading it failed twice: Input/output "
+                 "error.' WHERE id=?", (real[0][0],))
+    conn.execute("UPDATE plan_item SET attempts=1, copy_state=NULL, error='Reading it failed: Input/output error.' "
+                 "WHERE id=?", (real[1][0],))
+    conn.execute("UPDATE job SET state='done' WHERE kind='finish'")       # disk 1's own files were written
+    conn.execute("UPDATE job SET state='paused', pause_reason='user' WHERE kind='copy' AND state IN ('queued', "
+                 "'waiting_for_drive')")
+    conn.execute("UPDATE job SET state='cancelled' WHERE kind='copy' AND volume_id=?", (drive,))
+    fixed = control.recheck_tries(conn)
+    assert fixed and fixed["cleared"] == marked - 2, (fixed, marked)
+    left = dict(conn.execute("SELECT id, tried FROM plan_item WHERE plan_id=? AND tried IS NOT NULL", (pid,)).fetchall())
+    assert set(left) == {real[0][0], real[1][0]}, left
+    assert conn.execute("SELECT copy_state FROM plan_item WHERE id=?", (real[0][0],)).fetchone()[0] == "failed"
+    msg = conn.execute("SELECT message FROM event WHERE code='copy_tries_fixed'").fetchone()[0]
+    assert f"{marked - 2:,} files were marked as unreadable on a drive that was never asked" in msg, msg
+    assert "Nothing was read, written or lost" in msg
+    # Paused: given to their drives again, but nothing starts until Resume...
+    assert conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND copy_state IS NULL AND source_volume_id=?",
+                        (pid, drive)).fetchone()[0] == mine - 2
+    assert not conn.execute("SELECT 1 FROM job WHERE state='queued'").fetchone()
+    assert control.recheck_tries(conn) is None                           # once only
+    # ...which asks for every drive the disk needs, the one whose job was dropped too.
+    paused = conn.execute("SELECT count(*) FROM job WHERE state='paused'").fetchone()[0]
+    assert control.resume(conn) >= paused
+    wanted = {d["volume_id"] for d in cover.assign(conn, pid)["drives"]}
+    queued = {r[0] for r in conn.execute("SELECT volume_id FROM job WHERE kind='copy' AND state='queued'")}
+    assert drive in queued and wanted <= queued, (wanted, queued)
+    assert not conn.execute("SELECT 1 FROM job WHERE state='paused'").fetchone()
+    # A job asked to pause that hasn't stopped yet just goes on.
+    conn.execute("UPDATE job SET state='running', requested='pause' WHERE id=(SELECT min(id) FROM job WHERE "
+                 "kind='copy' AND state='queued')")
+    control.resume(conn)
+    assert not conn.execute("SELECT 1 FROM job WHERE requested='pause'").fetchone()
+
+
 def test_diagnose_reports_the_plan_disks_jobs_and_events(planned, tmp_path, capsys):
     from archivist import cli
     from archivist.diagnose import report
@@ -532,11 +619,12 @@ def test_diagnose_reports_the_plan_disks_jobs_and_events(planned, tmp_path, caps
     conn.execute("INSERT INTO volume (label, role, fs_type, set_no, size_bytes, fs_bytes, free_bytes, created_at) "
                  "VALUES ('Archive 1', 'destination', 'ntfs', 1, 4000000000000, 98000000000, 46000000000, ?)",
                  (now_iso(),))
-    conn.execute("UPDATE plan_item SET copy_state='failed', error='It went wrong.' WHERE id=(SELECT min(id) FROM "
-                 "plan_item WHERE plan_id=? AND pinned=0)", (pid,))
+    conn.execute("UPDATE plan_item SET copy_state='failed', error='It went wrong.', tried=',1,' WHERE id=(SELECT "
+                 "min(id) FROM plan_item WHERE plan_id=? AND pinned=0)", (pid,))
     text = report(conn)
     for part in ("== Plan ==", f"Approved plan {pid}", "Files by archive disk:", "couldn't be copied",
-                 "1 files", "It went wrong.", "== Archive disks ==", "Archive 1", "4.0 TB", "98.0 GB",
+                 "1 files", "It went wrong.", "(tried elsewhere): 1", "drives/1 ", "1 files, 1 of them with no failed",
+                 "Marks from drives never asked, checked:", "== Archive disks ==", "Archive 1", "4.0 TB", "98.0 GB",
                  "== Drives ==", "== Jobs", "== Events", "== Mounted under /srv/archivist ==", "journalctl -u archivist-worker"):
         assert part in text, (part, text)
     # From the command line, reading the catalog only.

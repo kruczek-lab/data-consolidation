@@ -865,5 +865,5 @@ def run_copy(ctx: JobContext) -> str:
         summary = copier.run()
     finally:
         note_free(conn, dest["volume_id"], dest["mount_path"], dest["mount_dev"])
-    control.after_drive(conn, plan["id"], copier.vid)
+    control.after_drive(conn, plan["id"], copier.vid, copier.no)
     return summary

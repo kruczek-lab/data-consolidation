@@ -95,6 +95,20 @@ def report(conn: sqlite3.Connection, *, events: int = 80, jobs: int = 30) -> str
                 out.append(f"        e.g. {example}")
         tried = conn.execute("SELECT count(*) FROM plan_item WHERE plan_id=? AND tried IS NOT NULL", (pid,)).fetchone()[0]
         out.append(f"  Files a drive couldn't give (tried elsewhere): {tried:,}")
+        if tried:
+            per: dict[int, list[int]] = {}
+            for marks, attempts in conn.execute("SELECT tried, attempts FROM plan_item WHERE plan_id=? AND "
+                                                "tried IS NOT NULL", (pid,)):
+                for v in {int(x) for x in marks.split(",") if x.strip().isdigit()}:
+                    n = per.setdefault(v, [0, 0])
+                    n[0] += 1
+                    n[1] += attempts == 0
+            labels = dict(conn.execute("SELECT id, label FROM volume"))
+            for v, (n, never) in sorted(per.items(), key=lambda kv: -kv[1][0]):
+                out.append(f"    drives/{v} “{labels.get(v, '?')}”: {n:,} files, {never:,} of them with no failed "
+                           "read recorded")
+        checked = conn.execute("SELECT value FROM meta WHERE key='tries_checked'").fetchone()
+        out.append(f"  Marks from drives never asked, checked: {checked[0][:19] if checked else 'not yet'}")
         need = conn.execute(
             "SELECT p.source_volume_id, v.label, count(*), sum(p.size) FROM plan_item p LEFT JOIN volume v "
             "ON v.id=p.source_volume_id WHERE p.plan_id=? AND p.pinned=0 AND p.copy_state IS NULL "

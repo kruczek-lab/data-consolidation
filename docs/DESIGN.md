@@ -1253,7 +1253,18 @@ sizes, and the second copy is a set of its own.
   out of inodes say, while showing bytes free), gets what's still to copy packed from it
   again. Files failed only for how things stood (`TOO_BIG`, no drive left) are decided
   again; read failures stay. Drives a disk no longer needs have their queued copy jobs
-  cancelled with a summary and a `copy_dropped` event saying why. When the disk turns out to be full
+  cancelled with a summary and a `copy_dropped` event saying why. At the end of a copy job,
+  files on the job's own disk still given to its drive are marked as tried there
+  (`plan_item.tried`: the job went through everything it could give, so they weren't
+  readable), and only on that disk (`after_drive(..., no)`). Once, the end of a disk-1 job
+  came after disk 1 had nothing left, the disk being filled was already disk 2, and the
+  drive was marked for everything on disk 2 it was the drive for: files only it holds
+  became "No drive has a readable copy of it." `control.recheck_tries` (once, meta
+  `tries_checked`, from the worker when no copy runs) forgets marks on files with no failed
+  attempt (`attempts=0`) and lists those failed that way to copy again (event
+  `copy_tries_fixed`). Resume (`control.resume`) also runs `_next`, so every drive the disk
+  being filled needs has a copy job, including drives whose job was dropped while copying
+  was paused. When the disk turns out to be full
   (free space would drop below the margin, or `ENOSPC`), the copier repacks the rest
   from the next disk on, keeping the files written and waiting to be read back
   (`Copier.move_on`; event `disk_full`), and carries on: nothing pauses. When copying

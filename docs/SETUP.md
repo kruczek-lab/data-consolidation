@@ -923,12 +923,23 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
   starting before you've looked:
   1. Press **Pause** on the Plan page, then update (`git pull && sudo ./deploy/setup.sh`).
   2. `sudo archivist diagnose | less` (below): the plan by disk should now show the files
-     to copy on disk 1 and none on disk 2.
+     to copy on disk 1 and none on disk 2, and "Marks from drives never asked, checked"
+     with a time (the next entry).
   3. On the Archive page, press **Check now** on the disk: every file on it is read back
      and its hash compared with the one recorded when it was copied (which matched the
      original). It also lists anything on the disk Archivist didn't put there.
   4. Press **Resume** on the Plan page. When the disk is done, its README, manifest and
      report are written again with everything on it.
+- **Thousands of files "couldn't be copied: No drive has a readable copy of it" while their
+  drive is fine.** Fixed: when a drive's job for one archive disk ended just as that disk
+  had nothing more to copy, the drive was marked as unable to give the files it was meant
+  to give for the *next* disk, although it hadn't been asked for any of them, so the files
+  only that drive holds were listed as couldn't be copied. Nothing was read, written or
+  lost. After updating, Archivist forgets those marks by itself, once (only on files that
+  never had a failed read), and Activity says how many ("… files were marked as unreadable
+  on a drive that was never asked for them …"). `sudo archivist diagnose` then shows the
+  drive among those the disk is waiting for again. Pressing **Resume** queues a copy job for
+  every drive the disk still needs, the connected ones first.
 - **A copy job shows as cancelled although you didn't cancel it.** Copying queues a job
   for each drive the disk being filled needs. When the plan changes underneath (a disk
   turns out bigger or smaller, or a drive couldn't give its files), drives no longer needed
