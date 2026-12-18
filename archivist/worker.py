@@ -284,8 +284,15 @@ class Worker:
         return row[0] if row else None
 
     def _start(self, job: dict) -> None:
+        # Its progress as the last run left it, but dated now: the stall watch counts from the
+        # last report, and a job going on after a pause hasn't reported anything yet.
+        row = self.conn.execute("SELECT progress FROM job WHERE id=?", (job["id"],)).fetchone()
+        prog = json.loads((row[0] if row else None) or "{}")
+        prog.pop("stop_message", None)
+        prog["updated_at"] = now_iso()
         self.conn.execute("UPDATE job SET state='running', started_at=coalesce(started_at, ?), heartbeat_at=?, "
-                          "requested=NULL, pause_reason=NULL WHERE id=?", (now_iso(), now_iso(), job["id"]))
+                          "requested=NULL, pause_reason=NULL, progress=? WHERE id=?",
+                          (now_iso(), now_iso(), json.dumps(prog), job["id"]))
         t = threading.Thread(target=self._run, args=(job["id"],), name=f"job-{job['id']}", daemon=True)
         self.threads[job["id"]] = t
         t.start()

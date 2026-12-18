@@ -62,8 +62,13 @@ def _install_stop(worker) -> None:
 
 
 def cmd_worker(args) -> int:
+    import faulthandler
+
     from archivist.worker import Worker
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    # Where every thread is, written to the journal on request, when a job seems stuck:
+    #   sudo systemctl kill -s USR1 --kill-whom=main archivist-worker
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     worker = Worker(_cfg(args))
     _install_stop(worker)
     worker.run_forever()

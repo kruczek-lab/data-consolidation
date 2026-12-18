@@ -28,6 +28,7 @@ don't fit move on to the next archive disk (pack.repack), and this job stops cop
 from __future__ import annotations
 
 import errno
+import logging
 import json
 import os
 import time
@@ -53,8 +54,12 @@ from archivist.util import CHUNK, PARTIAL_SPAN, human_bytes, now_iso, partial_ha
 
 BATCH_FILES = 400
 BATCH_BYTES = 2 << 30          # read back at least every 2 GB, so little is ever unverified
+FIRST_BATCH_FILES = 25         # the first batch is small, so the first checked copies show soon
+FIRST_BATCH_BYTES = 256 << 20
 MAX_VERIFY_FAILURES = 3        # files that didn't read back right, in one job, before it stops
 SPACE_CHECK_BYTES = 256 << 20  # look at free space again after this much has been written
+log = logging.getLogger("archivist.copy")
+
 DEST_GONE = {errno.ENOENT, errno.ENOTCONN, errno.ENODEV, errno.ENXIO, errno.ESHUTDOWN, errno.EIO}
 
 
@@ -313,6 +318,8 @@ class Copier:
         self.pace = eta.pace(self.conn)
         self.src_bps = eta.read_speed(self.conn, self.vid)
         self._labels: dict[int, str] | None = None
+        self.bytes_base = 0             # bytes of this drive's files done before the one being copied
+        self.bytes_total = 0
 
     # names on the destination -------------------------------------------------
     def _folder(self, folder: str) -> dict[str, str]:
@@ -428,6 +435,9 @@ class Copier:
                 self.src_seconds += time.monotonic() - t1
                 h.update(chunk)
                 total += len(chunk)
+                # A big file takes minutes: the count of bytes moves as it's read (at most once a
+                # second), so the page shows progress and the stall watch knows reading goes on.
+                self.ctx.report(bytes_done=min(self.bytes_base + total, self.bytes_total))
                 if w.expect is None:
                     if len(head) < PARTIAL_SPAN:
                         need = PARTIAL_SPAN - len(head)
@@ -583,15 +593,18 @@ class Copier:
         flush_destination(self.ctx, self.dest)
         again: list[Work] = []
         good: list[Work] = []
+        self.ctx.report(force=True, phase="Checking copies", checking=len(batch), checked=0)
         try:
             self._verify_each(batch, again, good)
         finally:
             self._name_and_record(good)   # whatever read back right counts, even if the job stops here
+        self.ctx.report(force=True, phase="Copying", checking=None, checked=None)
         return again
 
     def _verify_each(self, batch: list[Work], again: list[Work], good: list[Work]) -> None:
-        for w in batch:
+        for k, w in enumerate(batch):
             self.ctx.check_stop()
+            self.ctx.report(checked=k)
             if w.adopt and w.digest is not None and w.digest == (w.ledger or w.expect) and \
                     self._ledger_ok(w.target, w.ledger or w.expect):
                 good.append(w)
@@ -602,6 +615,7 @@ class Copier:
                 for chunk in self.writer.read_chunks(w.target if w.adopt else w.tmp):
                     h.update(chunk)
                     n += len(chunk)
+                    self.ctx.report()       # (at most once a second: reading back goes on)
                 got = h.digest()
             except FileNotFoundError as e:
                 # Gone because the disk was unplugged (its mount folder empties) isn't a bad copy.
@@ -734,7 +748,10 @@ class Copier:
 
     # the loop ---------------------------------------------------------------
     def run(self) -> str:
+        t0 = time.monotonic()
         work = work_list(self.conn, self.plan["id"], self.vid, self.no)
+        log.info("copy job %s: %d files to copy from “%s”, listed in %.1f s", self.ctx.job_id, len(work),
+                 self.vol["label"], time.monotonic() - t0)
         try:
             self._loop(work)
         finally:
@@ -771,7 +788,9 @@ class Copier:
 
     def _loop(self, work: list[Work]) -> None:
         total_bytes = sum(w.size for w in work)
+        self.bytes_total = total_bytes
         done_bytes = 0
+        first = True
         self.ctx.report(force=True, phase="Copying", files_total=len(work), bytes_total=total_bytes, files_done=0,
                         bytes_done=0, failed=0, destination=self.dest["label"],
                         eta_seconds=self._left(len(work), total_bytes))
@@ -783,8 +802,12 @@ class Copier:
             self.pending = []
             size = 0
             started, src0, read0, n, nbytes = time.monotonic(), self.src_seconds, self.read_bytes, 0, 0
-            while i < len(queue) and len(self.pending) < BATCH_FILES and (
-                    not self.pending or size + queue[i].size <= BATCH_BYTES):
+            most_files, most_bytes = BATCH_FILES, BATCH_BYTES
+            if first:
+                most_files, most_bytes = min(FIRST_BATCH_FILES, most_files), min(FIRST_BATCH_BYTES, most_bytes)
+            first = False
+            while i < len(queue) and len(self.pending) < most_files and (
+                    not self.pending or size + queue[i].size <= most_bytes):
                 w = queue[i]
                 i += 1
                 self.ctx.check_stop()
@@ -792,6 +815,7 @@ class Copier:
                 if state is None or state[0] is not None or state[1] != self.no:
                     continue            # done meanwhile, the plan was replaced, or it moved on to the next disk
                 self.ctx.report(current=w.shown)
+                self.bytes_base = min(done_bytes, total_bytes)
                 if self.copy_with_retry(w):
                     self.pending.append(w)
                     size += w.size
@@ -826,9 +850,15 @@ def run_copy(ctx: JobContext) -> str:
         control.after_drive(conn, plan["id"], None)
         return "Nothing left to copy."
     dest, writer = open_destination(ctx, no)
+    # Before the first file: placing what goes on this disk (the first time copying reaches it)
+    # and finding which files this drive gives can take a while with a large plan.
+    ctx.report(force=True, phase="Getting ready", files_total=None, files_done=0, bytes_total=None, bytes_done=0,
+               eta_seconds=None, current=None)
     note_free(conn, dest["volume_id"], dest["mount_path"])
+    t0 = time.monotonic()
     control.fit_disk(conn, plan["id"], no, dest["volume_id"])
     copier = Copier(ctx, plan, dest, writer)
+    log.info("copy job %s: ready in %.1f s", ctx.job_id, time.monotonic() - t0)
     try:
         summary = copier.run()
     finally:

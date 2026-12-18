@@ -178,6 +178,12 @@ Why three processes:
     that stopped meanwhile carry on as when a drive comes back;
   - a scan whose drive's mount changed while it was listed lists the drive
     again, so no file is taken as gone because of an empty folder;
+  - a job going on after a pause is dated anew, so the stall watch doesn't call
+    it stalled before it has reported anything; a copy job reports *Getting
+    ready* before its first file, its bytes counter moves while a big file is
+    read, it says when it reads a batch back, and its first batch is small (25
+    files or 256 MB), so the first checked copies show soon. `SIGUSR1` makes the
+    worker write every thread's stack to the journal;
   - writing on an archive disk that's refused (*Permission denied*) is checked
     first: if the disk's folder isn't the disk any more, copying waits for it
     as for an unplugged disk. If the disk is mounted, copying pauses with what

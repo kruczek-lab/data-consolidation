@@ -561,10 +561,25 @@ def test_writing_refused_on_a_mounted_archive_disk_is_not_called_damage(fresh, m
     assert (f"was refused in “{folder}”: Permission denied." if folder else "in its top folder") in text
     assert "isn't damage to the disk" in text and "chkdsk" not in text and "Resume" in text
     monkeypatch.undo()
+    # Paused long ago, as a stop you find later is: going on isn't taken for a stalled read,
+    # and the Plan page says it's getting ready until the first file.
+    jid, prog = conn.execute("SELECT id, progress FROM job WHERE kind='copy' AND state='paused'").fetchone()
+    conn.execute("UPDATE job SET progress=? WHERE id=?",
+                 (json.dumps({**json.loads(prog), "updated_at": "2026-01-01T00:00:00+00:00"}), jid))
+    phases = []
+    real_fit = control.fit_disk
+
+    def fit_disk(c, *a):
+        phases.append(json.loads(c.execute("SELECT progress FROM job WHERE id=?", (jid,)).fetchone()[0]))
+        return real_fit(c, *a)
+
+    monkeypatch.setattr(control, "fit_disk", fit_disk)
     assert control.resume(conn) >= 1
     _wait_idle(w)
     _check_archive(w, hw)
     assert control.status(conn)["finished"]
+    assert phases and phases[0]["phase"] == "Getting ready" and "stop_message" not in phases[0]
+    assert not conn.execute("SELECT 1 FROM event WHERE code='read_stall' AND job_id=?", (jid,)).fetchone()
 
 
 def test_writing_refused_because_the_disks_mount_went_away_waits_and_goes_on(fresh, monkeypatch):

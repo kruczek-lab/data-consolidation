@@ -883,6 +883,19 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
   - *database or disk is full*: free some space on the internal SSD (`df -h /var/lib`).
   - Anything else: leave the catalog as it is, keep the message, and get help with it.
     Older copies of the catalog are in `/var/lib/archivist/backups`.
+- **Copying or a scan seems stuck.** Copying counts a file as copied only once it has been
+  read back and checked, which happens after each batch (the first holds 25 files or
+  256 MB, later ones up to 400 files or 2 GB). Before the first file of each drive, the
+  Plan page says *Getting ready* while it works out which files that drive gives. If
+  nothing moves for long (the bytes counter moves at least once a second while a file is
+  read), see what the worker is doing:
+  ```sh
+  sudo systemctl kill -s USR1 --kill-whom=main archivist-worker   # writes where each thread is
+  sudo journalctl -u archivist-worker -n 120 --no-pager
+  sudo journalctl -k --since -1h --no-pager | grep -iE "I/O error|reset|sd[a-z]" | tail -20
+  ```
+  The first two show where each job is; nothing is interrupted. The last shows disk and
+  USB errors: many of them for one drive mean it's struggling (see §6).
 - **Writing on an archive disk is refused** ("… was refused in “Some/Folder”: Permission
   denied"). This isn't damage to the disk: something on it is set so Archivist (the
   `archivist` account) can't write there. Nothing was changed, and what was copied and
