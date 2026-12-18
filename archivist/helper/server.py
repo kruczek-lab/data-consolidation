@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pwd
+import shutil
 import socket
 import socketserver
 import struct
@@ -57,6 +58,14 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
+def systemd_run() -> str | None:
+    """systemd-run, when systemd runs this machine: FUSE mounts then get a scope of their own, so
+    they outlive a restart of the helper (see HelperService._own_scope)."""
+    if not os.path.isdir("/run/systemd/system"):
+        return None
+    return shutil.which("systemd-run")
+
+
 def serve(cfg: Config, owner: str = "archivist") -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     path = str(cfg.helper_socket)
@@ -73,7 +82,7 @@ def serve(cfg: Config, owner: str = "archivist") -> None:
     except KeyError:
         log.warning("user %r not found; only root may use the helper", owner)
     server = _Server(path, _Handler)
-    server.service = HelperService(cfg, owner=owner)  # type: ignore[attr-defined]
+    server.service = HelperService(cfg, owner=owner, systemd_run=systemd_run())  # type: ignore[attr-defined]
     server.service.clear_erase_marks()  # type: ignore[attr-defined]
     server.allowed_uids = allowed  # type: ignore[attr-defined]
     os.chmod(path, 0o660)

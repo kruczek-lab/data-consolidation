@@ -13,10 +13,11 @@ import os
 
 from archivist import db, settings
 from archivist.catalog import log_event
+from archivist.devices import mounts
 from archivist.helper.service import HelperError
 from archivist.jobs.context import RECHECK_DELAY, JobContext, JobStopped
 from archivist.safety import io as safety_io
-from archivist.safety.io import DestWriter
+from archivist.safety.io import PARTIAL_PREFIX, DestWriter
 from archivist.util import now_iso
 
 ROLES = ("destination", "mirror")
@@ -31,9 +32,10 @@ OWN_UNLISTED = ("_Archivist/catalog-backups/", "_Archivist/logs/")
 SYSTEM_DIRS = {"System Volume Information", "$RECYCLE.BIN", "RECYCLER", "lost+found", ".Trashes", ".Spotlight-V100",
                ".fseventsd", ".TemporaryItems", "$Extend"}
 GONE = {errno.ENOENT, errno.ENOTCONN, errno.ENODEV, errno.ENXIO, errno.ESHUTDOWN, errno.EIO}
+DENIED = {errno.EACCES, errno.EPERM}     # not allowed to write there: not damage to the disk
 
 _COLS = ("SELECT v.id AS volume_id, v.label, v.role, v.size_bytes, v.fs_type, coalesce(v.set_no, 1) AS set_no, "
-         "v.copy_on, v.free_bytes, v.fs_bytes, a.kname, a.dev_path, a.mount_path, "
+         "v.copy_on, v.free_bytes, v.fs_bytes, a.kname, a.dev_path, a.mount_path, a.mount_dev, "
          "(SELECT count(*) FROM volume s WHERE s.role=v.role) AS in_set "
          "FROM volume v LEFT JOIN attached_device a ON a.volume_id=v.id AND a.match_state=v.role ")
 _ORDER = " ORDER BY CASE v.role WHEN 'destination' THEN 0 ELSE 1 END, coalesce(v.set_no, 1), v.id"
@@ -58,7 +60,8 @@ def all_disks(conn) -> list[dict]:
 
 
 def connected(d: dict | None) -> bool:
-    return bool(d and d.get("mount_path") and os.path.isdir(d["mount_path"]))
+    """Connected, and still mounted as it was mounted (see devices/mounts.py)."""
+    return mounts.live(d)
 
 
 def name(d: dict) -> str:
@@ -79,13 +82,17 @@ def source_areas(conn, cfg) -> list[str]:
 
 def writer_for(ctx: JobContext, d: dict) -> DestWriter:
     """A writer for this archive disk that can't touch a source drive, nor the other archive disk."""
+    gone = JobStopped("archive_disconnected", f"{name(d)[0].upper()}{name(d)[1:]} isn't connected.")
     if not connected(d):
-        raise JobStopped("archive_disconnected", f"{name(d)[0].upper()}{name(d)[1:]} isn't connected.")
+        raise gone
     forbidden = source_areas(ctx.conn, ctx.cfg)
     for other in all_disks(ctx.conn):
         if other["volume_id"] != d["volume_id"] and other.get("mount_path"):
             forbidden.append(other["mount_path"])
-    return DestWriter(d["mount_path"], forbidden=forbidden)
+    try:
+        return DestWriter(d["mount_path"], forbidden=forbidden, dev=d.get("mount_dev"))
+    except OSError:
+        raise gone from None
 
 
 def still_there(conn, d: dict, writer: DestWriter) -> bool:
@@ -105,14 +112,29 @@ def failure(ctx: JobContext, d: dict, writer: DestWriter, e: OSError, what: str)
     who = name(d)
     if e.errno == errno.ENOSPC:
         return JobStopped("archive_full", f"{who[0].upper()}{who[1:]} is full.")
-    if e.errno in GONE:
-        ctx.sleep(RECHECK_DELAY)
-        if not still_there(ctx.conn, d, writer):
+    if e.errno in GONE or e.errno in DENIED:
+        if e.errno in GONE:
+            ctx.sleep(RECHECK_DELAY)
+        if not still_there(ctx.conn, d, writer):     # (refused: the empty folder a mount that went away left)
             return JobStopped("archive_disconnected", f"{who[0].upper()}{who[1:]} was disconnected.")
+    if e.errno in DENIED:
+        return JobStopped("archive_denied", f"{what} on {who} was refused{denied_where(writer, e)}: {e.strerror or e}.")
     if e.errno == errno.EROFS:
         return JobStopped("archive_errors", f"{who[0].upper()}{who[1:]} switched to read-only, which usually means "
                           "its filesystem needs checking (chkdsk in Windows).")
     return JobStopped("archive_errors", f"{what} on {who} failed: {e.strerror or e}.")
+
+
+def denied_where(writer: DestWriter, e: OSError) -> str:
+    """ “ in “Documents/Taxes”” : the folder on the disk where writing was refused, if known."""
+    if not e.filename:
+        return ""
+    rel = os.path.relpath(os.fsdecode(e.filename), writer.root)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return ""
+    if os.path.basename(rel).startswith(PARTIAL_PREFIX):
+        rel = os.path.dirname(rel)
+    return f" in “{rel}”" if rel and rel != "." else " in its top folder"
 
 
 def flush(ctx: JobContext, d: dict) -> None:

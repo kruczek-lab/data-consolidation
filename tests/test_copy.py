@@ -484,6 +484,123 @@ def test_a_destination_that_keeps_reading_back_wrong_stops_copying(fresh, monkey
     assert control.status(conn)["finished"]
 
 
+# ── a mount that goes away ─────────────────────────────────────────────────────
+def test_a_drive_whose_mount_went_away_is_mounted_again(fresh, monkeypatch):
+    """Restarting the helper (as updates do) used to unmount the NTFS drives while they stayed
+    plugged in, leaving their folders empty. Nothing uses such a folder: the worker sees it isn't
+    on the device the drive was mounted as, and mounts the drive again."""
+    from archivist.devices import mounts
+    from archivist.helper.service import HelperError
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    dest = db.fetch_one(conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+    src = db.fetch_one(conn, "SELECT * FROM attached_device WHERE match_state='matched' ORDER BY kname LIMIT 1")
+    assert dest["mount_dev"] == mounts.device_of(dest["mount_path"]) and src["mount_dev"] is not None
+    for row in (dest, src):
+        conn.execute("UPDATE attached_device SET mount_dev=? WHERE kname=?", (row["mount_dev"] + 1, row["kname"]))
+    assert engine.destination(conn) is None and not w._mounted(src["volume_id"])
+    w.helper.calls.clear()
+    w.tick()
+    assert ("mount_destination", kname, "destination", 1) in w.helper.calls
+    assert any(c[0] == "mount_source" and c[1] == src["kname"] for c in w.helper.calls)
+    for row in (dest, src):
+        now = db.fetch_one(conn, "SELECT * FROM attached_device WHERE kname=?", (row["kname"],))
+        assert now["match_state"] == row["match_state"] and now["mount_dev"] == mounts.device_of(now["mount_path"])
+    assert engine.destination(conn) and w._mounted(src["volume_id"])
+    assert conn.execute("SELECT count(*) FROM event WHERE code='mount_restored'").fetchone()[0] == 2
+    # Mounted by an Archivist that didn't note the device yet: it's noted (here the folder isn't a
+    # mount, as in this fake world, so the drive is mounted again).
+    conn.execute("UPDATE attached_device SET mount_dev=NULL WHERE kname=?", (src["kname"],))
+    w.tick()
+    assert conn.execute("SELECT mount_dev FROM attached_device WHERE kname=?", (src["kname"],)).fetchone()[0] is not None
+    # Mounting it again fails: it's shown as needing a replug, and copying waits for it.
+    def refuse(*a, **k):
+        raise HelperError("the disk didn't answer")
+    monkeypatch.setattr(w.helper, "mount_destination", refuse)
+    conn.execute("UPDATE attached_device SET mount_dev=mount_dev+1 WHERE kname=?", (kname,))
+    w.tick()
+    row = db.fetch_one(conn, "SELECT * FROM attached_device WHERE kname=?", (kname,))
+    assert row["match_state"] == "error" and row["mount_path"] is None and "Unplug it" in row["mount_error"]
+    assert engine.destination(conn) is None
+    assert conn.execute("SELECT count(*) FROM event WHERE code='mount_lost'").fetchone()[0] == 1
+    # Unplugged and plugged back in: an archive disk again.
+    monkeypatch.undo()
+    conn.execute("DELETE FROM attached_device WHERE kname=?", (kname,))
+    w.tick()
+    assert db.fetch_one(conn, "SELECT match_state FROM attached_device WHERE kname=?", (kname,))["match_state"] == "destination"
+    assert engine.destination(conn)
+
+
+def _refuse_first_write(monkeypatch, then=None) -> list:
+    """The first file written on the archive disk is refused, as writing into a folder that
+    belongs to root is."""
+    real = safe_io.DestWriter.open_partial
+    refused: list = []
+
+    def open_partial(self, final, tag):
+        if not refused:
+            refused.append(str(final))
+            if then:
+                then()
+            path = str(self.partial_path(final, tag))
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real(self, final, tag)
+
+    monkeypatch.setattr(safe_io.DestWriter, "open_partial", open_partial)
+    return refused
+
+
+def test_writing_refused_on_a_mounted_archive_disk_is_not_called_damage(fresh, monkeypatch):
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    refused = _refuse_first_write(monkeypatch)
+    control.start(conn)
+    run_until(w, lambda: control.status(conn)["paused_reason"] == "destination_denied", timeout=60)
+    text = control.status(conn)["paused_text"]
+    folder = os.path.dirname(refused[0])
+    assert (f"was refused in “{folder}”: Permission denied." if folder else "in its top folder") in text
+    assert "isn't damage to the disk" in text and "chkdsk" not in text and "Resume" in text
+    monkeypatch.undo()
+    assert control.resume(conn) >= 1
+    _wait_idle(w)
+    _check_archive(w, hw)
+    assert control.status(conn)["finished"]
+
+
+def test_writing_refused_because_the_disks_mount_went_away_waits_and_goes_on(fresh, monkeypatch):
+    """What happened after an update restarted the helper: the archive disk's folder was left
+    empty (and belongs to root, so writing there is refused). Copying waits instead of stopping
+    with an error, the disk is mounted again, and copying goes on by itself."""
+    from archivist.devices import mounts
+    w, ds, hw, kname, before = fresh
+    conn = w.conn
+    first = conn.execute("SELECT coalesce(max(id), 0) FROM event").fetchone()[0]
+    path = db.fetch_one(conn, "SELECT mount_path FROM attached_device WHERE kname=?", (kname,))["mount_path"]
+    gone = {"on": False}
+    real_live, real_mount = mounts.live, w.helper.mount_destination
+
+    def live(m):
+        return False if gone["on"] and m and m.get("mount_path") == path else real_live(m)
+
+    def mount_destination(*a, **k):
+        gone["on"] = False
+        return real_mount(*a, **k)
+
+    monkeypatch.setattr(mounts, "live", live)
+    monkeypatch.setattr(w.helper, "mount_destination", mount_destination)
+    refused = _refuse_first_write(monkeypatch, then=lambda: gone.update(on=True))
+    w.helper.calls.clear()
+    _copy_all(w)
+    assert refused and not gone["on"]
+    assert ("unmount", path, True) in w.helper.calls          # what was left of the mount, then mounted again
+    assert ("mount_destination", kname, "destination", 1) in w.helper.calls
+    codes = {r[0] for r in conn.execute("SELECT code FROM event WHERE id>?", (first,))}
+    assert "destination_unplugged" in codes
+    assert not codes & {"copy_destination_errors", "copy_destination_denied"}
+    _check_archive(w, hw)
+    assert control.status(conn)["finished"]
+
+
 def _tag_songs(conn, n: int = 3) -> list[dict]:
     """Songs in the plan given tags to write, as the plan does with "write missing tags" on."""
     rows = db.fetch_all(conn,

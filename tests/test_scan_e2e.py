@@ -136,3 +136,36 @@ def test_unique_bytes(worker, dataset):
     assert vols["seagate2012"]["unique_bytes"] == seagate_unique
     assert vols["seagate2012"]["unique_estimate"] == 0
     assert vols["wd2014"]["unique_bytes"] > 0
+
+
+def test_a_drive_whose_mount_changed_during_a_scan_is_listed_again(worker, dataset, monkeypatch):
+    """Unplugged, or its mount gone (and maybe back) while it was listed: some folders may have been
+    listed from the empty folder a mount leaves behind. No file is taken as gone from that: the
+    scan waits for the drive and lists it all again."""
+    from archivist.jobs.context import JobContext
+    plug_all(dataset)
+    conn = worker.conn
+    vid = next(iter(register_attached(worker).values()))
+    queue_job(conn, "inventory", vid)
+    run_until(worker, lambda: jobs_idle(conn) and not worker.threads, timeout=60)
+
+    def count():
+        return conn.execute("SELECT count(*) FROM file WHERE volume_id=?", (vid,)).fetchone()[0]
+
+    files, rev = count(), conn.execute("SELECT scan_rev FROM volume WHERE id=?", (vid,)).fetchone()[0]
+    assert files
+    real, calls = JobContext.drive_present, []
+
+    def drive_present(self):
+        calls.append(1)
+        return False if len(calls) == 1 else real(self)
+
+    monkeypatch.setattr(JobContext, "drive_present", drive_present)
+    jid = queue_job(conn, "inventory", vid)
+    # It stops as the drive's mount changed, and (resuming by itself, as it does by default when
+    # the drive is there) lists the whole drive again under a new number.
+    run_until(worker, lambda: conn.execute("SELECT state FROM job WHERE id=?", (jid,)).fetchone()[0] == "done"
+              and not worker.threads, timeout=60)
+    assert len(calls) == 2 and count() == files
+    assert conn.execute("SELECT count(*) FROM event WHERE code='job_waiting' AND job_id=?", (jid,)).fetchone()[0] == 1
+    assert conn.execute("SELECT scan_rev FROM volume WHERE id=?", (vid,)).fetchone()[0] == rev + 2

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import sqlite3
 import threading
 from typing import Callable
@@ -17,7 +18,7 @@ from typing import Callable
 from archivist import db, settings
 from archivist.catalog import log_event
 from archivist.config import Config
-from archivist.devices import erase, identity, linkspeed, signatures, smart
+from archivist.devices import erase, identity, linkspeed, mounts, signatures, smart
 from archivist.devices.probe import VolumeInfo, disk_allowlisted, read_allowlist
 from archivist.helper import mountopts
 from archivist.helper.service import HelperError
@@ -71,6 +72,9 @@ class DeviceManager:
             row = rows.get(kname)
             if (row and row["match_state"] not in ("erasing", "erased") and self._same_device(row, info)
                     and not self._learned_more(row, info)):
+                if row["mount_path"] and not self._still_mounted(row):
+                    self._mount_again(row, info)
+                    continue
                 # A system partition first seen before its type was known: set it aside now.
                 if row["match_state"] == "new" and self._ignore_reason(info, json.loads(row["info"])):
                     self._ignore(info, json.loads(row["info"]))
@@ -127,14 +131,14 @@ class DeviceManager:
         payload.update(cols.pop("extra", {}))
         self.conn.execute(
             "INSERT INTO attached_device (kname, dev_path, disk_kname, info, encryption, match_state, match_candidates, "
-            "volume_id, mount_path, mount_error, first_seen, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "volume_id, mount_path, mount_dev, mount_error, first_seen, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(kname) DO UPDATE SET dev_path=excluded.dev_path, disk_kname=excluded.disk_kname, info=excluded.info, "
             "encryption=excluded.encryption, match_state=excluded.match_state, match_candidates=excluded.match_candidates, "
-            "volume_id=excluded.volume_id, mount_path=excluded.mount_path, mount_error=excluded.mount_error, "
-            "updated_at=excluded.updated_at",
+            "volume_id=excluded.volume_id, mount_path=excluded.mount_path, mount_dev=excluded.mount_dev, "
+            "mount_error=excluded.mount_error, updated_at=excluded.updated_at",
             (info.kname, info.dev_path, info.disk_kname, json.dumps(payload), cols.get("encryption"), state,
              json.dumps(cols.get("candidates") or []), cols.get("volume_id"), cols.get("mount_path"),
-             cols.get("mount_error"), now, now),
+             mounts.device_of(cols.get("mount_path")), cols.get("mount_error"), now, now),
         )
 
     def _attached(self, info: VolumeInfo, allow) -> bool:
@@ -540,6 +544,57 @@ class DeviceManager:
         log_event(self.conn, "info", f"{role}_registered", f"“{label}” is now {noun} {slot}.", volume_id=cur.lastrowid)
         self._mount_destination(info, {"id": cur.lastrowid, "label": label, "role": role, "set_no": slot})
 
+    # ── a mount that went away ──────────────────────────────────────────────────
+    def _still_mounted(self, row: dict) -> bool:
+        """The drive is still mounted at its folder (see devices/mounts.py)."""
+        if row["mount_dev"] is not None:
+            return mounts.live(row)
+        # Mounted before Archivist noted the mount's device: note it now, if it's still mounted.
+        path = row["mount_path"]
+        try:
+            os.listdir(path)
+        except OSError:
+            return False
+        if not os.path.ismount(path):
+            return False
+        self.conn.execute("UPDATE attached_device SET mount_dev=? WHERE kname=?", (mounts.device_of(path), row["kname"]))
+        return True
+
+    def _mount_again(self, row: dict, info: VolumeInfo) -> None:
+        """The drive is still connected but its mount went away (the program behind an NTFS mount
+        stopped, or it was unmounted by hand): mount it again at its folder. Jobs that stopped
+        meanwhile carry on as they do when a drive comes back."""
+        kname, path, role = row["kname"], row["mount_path"], row["match_state"]
+        try:
+            self.helper.unmount(path, lazy=True)        # whatever is left of it
+        except HelperError as e:
+            log.info("unmounting what was left at %s failed: %s", path, e)
+        vol = db.fetch_one(self.conn, "SELECT * FROM volume WHERE id=?", (row["volume_id"],)) if row["volume_id"] else None
+        label = f"“{vol['label']}”" if vol else self._describe(info)
+        now = now_iso()
+        try:
+            if role in ("destination", "mirror") and vol:
+                new = self.helper.mount_destination(info.dev_path, info.fstype, role=role, slot=vol["set_no"] or 1)
+            else:
+                fstype = json.loads(row["info"]).get("fstype") or info.fstype
+                new = self.helper.mount_source(info.dev_path, fstype, (vol or {}).get("codepage") or "437")
+        except HelperError as e:
+            self.conn.execute("UPDATE attached_device SET match_state='error', mount_path=NULL, mount_dev=NULL, "
+                              "mount_error=?, updated_at=? WHERE kname=?",
+                              (f"It was open, then closed unexpectedly, and opening it again failed: {e}. Unplug it "
+                               "and plug it back in.", now, kname))
+            log_event(self.conn, "error", "mount_lost", f"{label} was closed unexpectedly and couldn't be opened "
+                      f"again: {e}. Unplug it and plug it back in.", volume_id=row["volume_id"],
+                      dedup_key=f"mountlost:{kname}")
+            return
+        self.conn.execute("UPDATE attached_device SET mount_path=?, mount_dev=?, mount_error=NULL, updated_at=? "
+                          "WHERE kname=?", (new, mounts.device_of(new), now, kname))
+        if row["connection_id"]:
+            self.conn.execute("UPDATE connection SET mount_path=? WHERE id=?", (new, row["connection_id"]))
+        log_event(self.conn, "warn", "mount_restored", f"{label} had been closed while it was connected (its mount "
+                  "went away). It's open again, and nothing on it was changed.", volume_id=row["volume_id"],
+                  dedup_key=f"remount:{kname}", window_minutes=10)
+
     # ── detach ──────────────────────────────────────────────────────────────────
     def _detached(self, row: dict) -> None:
         now = now_iso()
@@ -565,6 +620,6 @@ class DeviceManager:
     # ── for jobs ────────────────────────────────────────────────────────────────
     @staticmethod
     def mount_of(conn: sqlite3.Connection, volume_id: int) -> dict | None:
-        return db.fetch_one(conn, "SELECT kname, mount_path, connection_id FROM attached_device "
+        return db.fetch_one(conn, "SELECT kname, mount_path, mount_dev, connection_id FROM attached_device "
                                   "WHERE volume_id=? AND match_state IN ('matched', 'destination', 'mirror')",
                             (volume_id,))

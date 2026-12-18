@@ -41,6 +41,8 @@ COPY_PAUSE_LABELS = {
     "destination": "Waiting for the archive disk it fills. Plug it in and copying goes on by itself.",
     "destination_full": "The archive disk is full. Press Resume on the Plan page: the rest goes on the next disk.",
     "destination_errors": "Copies didn't read back right, or the archive disk gave errors. Check the disk, then resume.",
+    "destination_denied": "Writing on the archive disk was refused: a permission problem, not damage. See the setup "
+                          "guide, then resume.",
     "dry_run": "Dry run is on. Start copying again from the Plan page.",
     "io_errors": "Paused because the drive returned several read errors in a row. Resuming takes what it can't read "
                  "from another drive.",
@@ -50,6 +52,8 @@ ARCHIVE_PAUSE_LABELS = {
     "destination": "The second copy is made from its archive disks: plug one of them in too.",
     "archive_full": "The disk is full. Make room, or remove replaced files on the Archive page, then resume.",
     "archive_errors": "The disk gave errors, or copies didn't read back right. Check the disk, then resume.",
+    "archive_denied": "Writing on the disk was refused: a permission problem, not damage. See the setup guide, "
+                      "then resume.",
     "io_errors": "Paused because the disk returned several read errors in a row. It may be failing.",
     "dry_run": "Dry run is on, so nothing is written. Start copying on the Plan page switches it off.",
 }

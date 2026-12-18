@@ -7,13 +7,13 @@ checked with ``PRAGMA integrity_check`` before it's kept.
 from __future__ import annotations
 
 import gzip
-import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from archivist import db, settings
 from archivist.config import Config
+from archivist.devices import mounts
 from archivist.safety.io import ConfinedWriter, ensure_dir
 from archivist.util import human_bytes, now_iso
 
@@ -67,8 +67,9 @@ def backup_catalog(cfg: Config, conn: sqlite3.Connection) -> str:
     conn.execute("INSERT INTO catalog_backup (ts, path, location, size, integrity_ok) VALUES (?,?,?,?,1)",
                  (now_iso(), str(final), "local", size))
     where = ["the SSD"]
-    dest = db.fetch_one(conn, "SELECT mount_path FROM attached_device WHERE match_state='destination' AND mount_path IS NOT NULL")
-    if dest and os.path.isdir(dest["mount_path"]):
+    dest = db.fetch_one(conn, "SELECT mount_path, mount_dev FROM attached_device WHERE match_state='destination' "
+                              "AND mount_path IS NOT NULL")
+    if mounts.live(dest):
         try:
             remote = ConfinedWriter(dest["mount_path"], forbidden=[cfg.source_root])
             remote.makedirs(DEST_SUBDIR)

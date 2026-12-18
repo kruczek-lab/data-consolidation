@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from archivist import db, settings
 from archivist.catalog import NOT_CONTENT, NOT_HASHED, Flags, log_event
-from archivist.jobs.context import JobContext
+from archivist.jobs.context import JobContext, JobStopped
 from archivist.scan import stats
 from archivist.scan.rules import Rules, detect_profile
 from archivist.util import decode_name, ext_of, human_bytes, kind_of, now_iso
@@ -44,8 +44,8 @@ def run_inventory(ctx: JobContext) -> str:
     m = ctx.mount()
     mount_b = os.fsencode(m["mount_path"])
     rev = ctx.checkpoint.get("rev")
-    if not rev or ctx.checkpoint.get("phase") == "done":
-        rev = vol["scan_rev"] + 1
+    if not rev or ctx.checkpoint.get("phase") in ("done", "again"):
+        rev = max(vol["scan_rev"], rev or 0) + 1      # "again": a fresh listing, nothing taken from the last
         profile = detect_profile(m["mount_path"])
         with db.tx(conn):
             conn.execute("UPDATE volume SET profile=?, scan_state='inventory' WHERE id=?", (profile, vol["id"]))
@@ -104,6 +104,12 @@ def run_inventory(ctx: JobContext) -> str:
         flush(listed)
         ctx.check_stop()
 
+    if not ctx.drive_present():
+        # Unplugged, or its mount went away (and maybe came back) while it was listed: some
+        # folders may have been listed from the empty folder a mount leaves behind. Files are
+        # never taken as gone from such a listing: the drive is listed again when it's back.
+        ctx.save_checkpoint(phase="again")
+        raise JobStopped("drive_disconnected", "The drive was disconnected.")
     ctx.report(force=True, phase="Totting up")
     with db.tx(conn):
         stale_files = "SELECT id FROM file WHERE volume_id=? AND seen_rev<?"

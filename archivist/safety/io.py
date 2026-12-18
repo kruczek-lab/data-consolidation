@@ -271,12 +271,18 @@ class DestWriter(ConfinedWriter):
     already at that name is left alone and :class:`FileExistsError` is raised. Reading
     back asks the kernel to drop its cached pages first, so the bytes come from the disk.
     Nothing is written once the archive's folder is no longer on the disk it was on.
+
+    ``dev`` is the device the disk was mounted as (``attached_device.mount_dev``): a folder
+    that isn't on it any more (a mount that went away leaves an empty folder on the system
+    disk) gets no writer at all.
     """
 
-    def __init__(self, root: str | os.PathLike, forbidden: list[str | os.PathLike] = ()):
+    def __init__(self, root: str | os.PathLike, forbidden: list[str | os.PathLike] = (), dev: int | None = None):
         super().__init__(root, forbidden)
         self._made: set[str] = set()
         self.dev = os.stat(self.root).st_dev
+        if dev is not None and self.dev != dev:
+            raise OSError(errno.ENODEV, "the destination isn't mounted any more", self.root)
 
     def check_mounted(self) -> None:
         """The archive's folder is still on the disk it was on when the writer was made.

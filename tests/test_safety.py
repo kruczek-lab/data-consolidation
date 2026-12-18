@@ -241,6 +241,88 @@ def test_helper_undoes_a_mount_that_is_not_read_only(tmp_path):
     assert ["umount", target] in runner.calls
 
 
+def _dest_helper(tmp_path, runner):
+    """A helper with sdb registered as an archive disk, whose mount table follows umount."""
+    h = helper(tmp_path, runner)
+    h._require_block = lambda dev: None
+    h.uid = h.gid = os.getuid()
+    (tmp_path / "etc").mkdir(exist_ok=True)
+    (tmp_path / "etc/writable-disks").write_text("ptuuid=aa-bb size=1000\n")
+    mounts = tmp_path / "proc/self/mountinfo"
+
+    def run(cmd):
+        runner.calls.append(cmd)
+        if cmd[0] == "umount":
+            mounts.write_text("".join(ln + "\n" for ln in mounts.read_text().splitlines() if f" {cmd[-1]} " not in ln))
+        return subprocess.CompletedProcess(cmd, 0, stdout="aa-bb\n", stderr="")
+
+    h.run = run
+    return h, mounts
+
+
+def test_helper_runs_ntfs_mounts_in_a_scope_of_their_own(tmp_path):
+    """ntfs-3g keeps running for as long as the disk is mounted. Started in a systemd scope of its
+    own, it isn't stopped when the helper restarts (each update restarts it): the NTFS disks stay
+    mounted. Kernel mounts have no program behind them and are run as they are."""
+    runner = FakeRunner({"blkid": "aa-bb\n"})
+    h, _mounts = _dest_helper(tmp_path, runner)
+    h.systemd_run = "/usr/bin/systemd-run"
+    h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=1)
+    cmd = next(c for c in runner.calls if "ntfs-3g" in c)
+    assert cmd[:5] == ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect", f"--description=Archivist: disk "
+                       f"at {tmp_path / 'dest/1'}"]
+    assert cmd[5] == "--" and cmd[6] == "ntfs-3g" and cmd[-1] == str(tmp_path / "dest/1")
+    assert h._own_scope(["mount", "-t", "ext4", "/dev/sdb1", "/x"], "/x") == ["mount", "-t", "ext4", "/dev/sdb1", "/x"]
+    assert h._own_scope(["apfs-fuse", "-o", "ro", "/dev/sdb1", "/x"], "/x")[:2] == ["/usr/bin/systemd-run", "--scope"]
+    h.systemd_run = None          # no systemd (a container, dev mode): run as it is
+    assert h._own_scope(["ntfs-3g", "/dev/sdb1", "/x"], "/x") == ["ntfs-3g", "/dev/sdb1", "/x"]
+
+
+def test_helper_mounts_directly_when_a_scope_cannot_be_made(tmp_path):
+    """systemd-run failing must not leave the disk unmountable: the mount is run as it is."""
+    runner = FakeRunner({"blkid": "aa-bb\n"})
+    h, _mounts = _dest_helper(tmp_path, runner)
+    h.systemd_run = "/usr/bin/systemd-run"
+    plain = h.run
+
+    def run(cmd):
+        if cmd[0] == "/usr/bin/systemd-run":
+            runner.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Failed to connect to bus")
+        return plain(cmd)
+
+    h.run = run
+    assert h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=1)["mount_path"] == str(tmp_path / "dest/1")
+    assert runner.calls[-2][0] == "/usr/bin/systemd-run" and runner.calls[-1][0] == "ntfs-3g"
+
+
+def test_helper_clears_a_dead_ntfs_mount_before_mounting_the_disk_again(tmp_path, monkeypatch):
+    """An NTFS mount whose program stopped is still listed, but its folder can't be opened: it's
+    unmounted, then the disk is mounted afresh rather than taken as already mounted."""
+    runner = FakeRunner({"blkid": "aa-bb\n"})
+    h, mounts = _dest_helper(tmp_path, runner)
+    target = str(tmp_path / "dest/1")
+    mounts.write_text(f"40 35 0:52 / {target} rw shared:1 - fuseblk /dev/sdb1 rw\n")
+    real = os.listdir
+
+    def listdir(path="."):
+        if str(path) == target and f" {target} " in mounts.read_text():
+            raise OSError(107, "Transport endpoint is not connected", target)
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    got = h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=1)
+    assert got["already"] is False
+    assert ["umount", "-l", target] in runner.calls
+    assert runner.calls.index(["umount", "-l", target]) < next(i for i, c in enumerate(runner.calls) if "ntfs-3g" in c)
+    # A live mount is left as it is.
+    runner.calls.clear()
+    mounts.write_text(f"40 35 0:52 / {target} rw shared:1 - fuseblk /dev/sdb1 rw\n")
+    monkeypatch.setattr(os, "listdir", real)
+    assert h.cmd_mount_destination("/dev/sdb1", "ntfs", slot=1)["already"] is True
+    assert not any(c[0] == "umount" for c in runner.calls)
+
+
 def test_helper_mounts_each_archive_disk_at_its_number(tmp_path):
     """Archive disks go to dest/1, dest/2, ...; a disk mounted the old way, straight at dest,
     is moved to its number; nothing else is unmounted, and the number is checked."""
@@ -686,3 +768,27 @@ def test_only_the_safety_layer_writes_files():
         for line, src in _write_calls(ast.parse(path.read_text())):
             offenders.append(f"{rel}:{line}: {src}")
     assert not offenders, "file writes outside archivist/safety/io.py:\n" + "\n".join(offenders)
+
+
+def test_a_folder_a_mount_left_behind_is_never_taken_for_the_disk(tmp_path):
+    """A mount that went away leaves an empty folder on the system disk. The device a disk was
+    mounted as is noted; a folder on another device is not the disk: no writer for it, and jobs
+    see the disk as not connected."""
+    import errno
+
+    from archivist.devices import mounts
+    from archivist.safety.io import DestWriter
+    root = tmp_path / "dest1"
+    root.mkdir()
+    dev = os.stat(root).st_dev
+    assert DestWriter(root, dev=dev).dev == dev
+    with pytest.raises(OSError) as e:
+        DestWriter(root, dev=dev + 1)
+    assert e.value.errno == errno.ENODEV
+    assert mounts.device_of(root) == dev and mounts.device_of(tmp_path / "gone") is None
+    assert mounts.live({"mount_path": str(root), "mount_dev": dev})
+    assert not mounts.live({"mount_path": str(root), "mount_dev": dev + 1})
+    assert not mounts.live({"mount_path": str(tmp_path / "gone"), "mount_dev": dev})
+    assert not mounts.live({"mount_path": None, "mount_dev": dev}) and not mounts.live(None)
+    # Noted before the device was: taken on trust while the folder is there (the worker notes it soon).
+    assert mounts.live({"mount_path": str(root), "mount_dev": None})

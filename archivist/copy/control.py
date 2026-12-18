@@ -54,6 +54,7 @@ def _set_meta(conn, key: str, value) -> None:
 
 
 TOO_BIG = pack.TOO_BIG
+WITH_ADVICE = ("destination_full", "destination_errors", "destination_denied")
 
 
 def _meta(conn, key: str) -> str | None:
@@ -343,7 +344,12 @@ def status(conn: sqlite3.Connection) -> dict:
     out["finished_at"] = fin["finished_at"] if out["finished"] else None
     paused = next((j for j in jobs if j["state"] == "paused" and j["pause_reason"] not in (None, "user")), None)
     out["paused_reason"] = paused["pause_reason"] if paused else None
-    out["paused_text"] = (json.loads(paused["progress"] or "{}").get("stop_message") or paused["error"]) if paused else None
+    out["paused_text"] = None
+    if paused:
+        said = json.loads(paused["progress"] or "{}").get("stop_message")
+        # The worker's whole message, with what to do, for the stops it writes one for.
+        full = paused["error"] if paused["pause_reason"] in WITH_ADVICE else None
+        out["paused_text"] = full or said or paused["error"]
     return out
 
 

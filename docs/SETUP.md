@@ -34,6 +34,10 @@ The script is safe to run again, for example after `git pull` to update. At the 
 it asks for a web password, runs the safety check, and prints the address to open:
 `http://<this-pc>:8470` from a laptop or phone on the same network.
 
+Updating while a scan or copying runs is fine: jobs pause for the update and carry on
+after it, and the drives stay mounted. (Updates before December 2026 unmounted NTFS
+drives; the worker now notices that and mounts them again.)
+
 **From a USB stick or Zip disk instead of GitHub.** Copy the folder to the PC first and
 run it from there (the PC still needs internet for Ubuntu's packages and Python's):
 
@@ -879,6 +883,21 @@ you delete them. Drives that are plugged in stay read-only until they're unplugg
   - *database or disk is full*: free some space on the internal SSD (`df -h /var/lib`).
   - Anything else: leave the catalog as it is, keep the message, and get help with it.
     Older copies of the catalog are in `/var/lib/archivist/backups`.
+- **Writing on an archive disk is refused** ("… was refused in “Some/Folder”: Permission
+  denied"). This isn't damage to the disk: something on it is set so Archivist (the
+  `archivist` account) can't write there. Nothing was changed, and what was copied and
+  checked is kept. Check these, then press **Resume** on the Plan page:
+  - *Is the disk mounted?* `findmnt /srv/archivist/dest/1` (the number is the disk's)
+    should print a line with `fuseblk` (NTFS) or the disk's filesystem. If it prints
+    nothing, the disk isn't mounted and the folder is an empty one that belongs to root.
+    Archivist mounts it again by itself within a few seconds. If it doesn't, unplug the
+    disk and plug it back in. (Before this was fixed, updating Archivist unmounted NTFS
+    disks this way.)
+  - *ext4 disk*: a folder made or copied there as root, or by another computer's user.
+    `ls -ld "/srv/archivist/dest/1/Some/Folder"` shows its owner; give it back with
+    `sudo chown -R archivist: "/srv/archivist/dest/1/Some/Folder"`.
+  - *NTFS disk*: Archivist owns everything on it, so a refusal there is unusual. Run
+    `archivist doctor` and keep the message.
 - **Forgot the password.** Run `sudo archivist set-password`. Everyone is logged out.
 - **An account called archivist.** Archivist's services run as a user named
   `archivist`. If that's also the account you log in with (the name chosen while

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -75,11 +76,13 @@ class MountEntry:
 
 class HelperService:
     def __init__(self, config: Config, runner: Runner = default_runner, *,
-                 sysfs: str = "/sys", proc: str = "/proc", owner: str = "archivist"):
+                 sysfs: str = "/sys", proc: str = "/proc", owner: str = "archivist", systemd_run: str | None = None):
         self.cfg = config
         self.run = runner
         self.sysfs = sysfs
         self.proc = proc
+        # Where systemd-run is, when systemd runs the machine (see _own_scope); None runs mounts directly.
+        self.systemd_run = systemd_run
         try:
             pw = pwd.getpwnam(owner)
             self.uid, self.gid = pw.pw_uid, pw.pw_gid
@@ -262,6 +265,44 @@ class HelperService:
         return {"detected": signatures.detect(data), "entropy": round(signatures.entropy(data), 3),
                 "head_b64": base64.b64encode(data[:4096]).decode(), "blkid": blkid}
 
+    def _own_scope(self, cmd: list[str], target: str) -> list[str]:
+        """Run a FUSE mount (ntfs-3g, apfs-fuse) in a systemd scope of its own.
+
+        Such a filesystem is a program that runs for as long as the disk is mounted. Started
+        straight from the helper it would belong to the helper's service, and systemd stops a
+        service's programs with it: every restart of the helper (each update does one) would
+        unmount the NTFS drives, leaving their folders as empty folders on the system disk.
+        In a scope of its own it keeps running until the disk is unmounted, and at shutdown
+        it's stopped like any other program (ntfs-3g then finishes writing and unmounts)."""
+        if not self.systemd_run or cmd[0] == "mount":
+            return cmd
+        return [self.systemd_run, "--scope", "--quiet", "--collect", f"--description=Archivist: disk at {target}",
+                "--", *cmd]
+
+    def _run_mount(self, cmd: list[str], target: str):
+        """Run a mount command, a FUSE one in its own scope. Should that fail (systemd not
+        answering, say), the mount is run directly, as before scopes were used: a disk that
+        can't be mounted is worse than one a helper restart unmounts (the worker mounts it again)."""
+        scoped = self._own_scope(cmd, target)
+        res = self.run(scoped)
+        if res.returncode != 0 and scoped is not cmd and not any(m.target == target for m in self.mounts()):
+            log.warning("mounting %s in a scope of its own failed (%s); mounting it directly", target,
+                        (res.stderr or res.stdout or "").strip())
+            res = self.run(cmd)
+        return res
+
+    def _clear_dead_mount(self, target: str) -> None:
+        """A FUSE mount whose program has stopped is still listed, but its folder can't be opened
+        ("Transport endpoint is not connected"): take it away so the disk can be mounted again."""
+        if not any(m.target == target for m in self.mounts()):
+            return
+        try:
+            os.listdir(target)
+        except OSError as e:
+            if e.errno in (errno.ENOTCONN, errno.EIO, errno.ENXIO, errno.ENODEV):
+                log.warning("%s was a mount whose program had stopped (%s); unmounting what's left", target, e)
+                self.run(["umount", "-l", target])
+
     def cmd_mount_source(self, dev: str, fstype: str, codepage: str | None = None) -> dict:
         dev = self.check_dev(dev)
         self._require_block(dev)
@@ -270,6 +311,7 @@ class HelperService:
         if self.allowlisted(disk) or self.is_system_disk(disk):
             raise HelperError("this disk is the system disk or a registered destination, so it can't be a source")
         target = str(self.cfg.source_root / kname)
+        self._clear_dead_mount(target)
         for m in self.mounts():
             if m.source == f"/dev/{kname}":
                 if m.target == target and mountopts.is_read_only_mount(m.options):
@@ -278,7 +320,7 @@ class HelperService:
         self._setro(kname)
         os.makedirs(target, exist_ok=True)
         cmd = mountopts.source_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid, codepage=codepage)
-        res = self.run(cmd)
+        res = self._run_mount(cmd, target)
         if res.returncode != 0:
             raise HelperError(f"mount failed: {(res.stderr or res.stdout).strip()}")
         mine = [m for m in self.mounts() if m.target == target]
@@ -366,6 +408,7 @@ class HelperService:
         if not self.allowlisted(disk):
             raise HelperError("this disk isn't registered as a destination")
         mine = f"/dev/{kname}"
+        self._clear_dead_mount(target)
         for m in self.mounts():
             if m.target == target:
                 if m.source == mine:
@@ -385,7 +428,7 @@ class HelperService:
                 raise HelperError(f"another disk is mounted at {m.target}, where archive disks used to go. Unmount "
                                   f"it (sudo umount {m.target}) or run the setup script again.")
         os.makedirs(target, exist_ok=True)
-        res = self.run(mountopts.dest_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid))
+        res = self._run_mount(mountopts.dest_mount_command(fstype, dev, target, uid=self.uid, gid=self.gid), target)
         if res.returncode != 0:
             raise HelperError(f"mount failed: {(res.stderr or res.stdout).strip()}")
         if fstype in ("ext4", "xfs", "btrfs"):

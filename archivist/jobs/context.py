@@ -14,6 +14,7 @@ from typing import Callable
 from archivist import db, settings
 from archivist.catalog import log_event
 from archivist.config import Config
+from archivist.devices import mounts
 from archivist.devices.manager import DeviceManager
 from archivist.util import now_iso
 
@@ -60,7 +61,7 @@ class JobContext:
 
     def mount(self) -> dict:
         m = DeviceManager.mount_of(self.conn, self.volume_id)
-        if not m or not m.get("mount_path") or not os.path.isdir(m["mount_path"]):
+        if not mounts.live(m):
             raise JobStopped("drive_disconnected", "The drive isn't connected.")
         self._mount = m
         return m
@@ -71,8 +72,11 @@ class JobContext:
             return False
         if not self.probe.present(m["kname"]):
             return False
+        # Still mounted as it was: a folder left behind by a mount that went away is empty, and
+        # every file would look missing from the drive.
+        if not mounts.live(m):
+            return False
         try:
-            os.stat(m["mount_path"])
             os.listdir(m["mount_path"])
         except OSError:
             return False

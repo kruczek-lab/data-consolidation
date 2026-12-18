@@ -157,6 +157,31 @@ Why three processes:
   is a few hundred lines you can read: it mounts sources read-only, mounts and
   registers archive disks, and erases a new drive that holds nothing of yours
   (§8, *Erasing a new drive first*), checking that itself.
+- **Mounts that outlive the helper, and folders that are only folders.** An NTFS
+  (or APFS) mount is a program, ntfs-3g, that runs for as long as the disk is
+  mounted. Started straight from the helper it belonged to the helper's service,
+  and systemd stops a service's programs with it, so every restart of the helper
+  (each update does one) unmounted the NTFS drives while they stayed plugged in.
+  What's left is the mount folder, an empty folder on the system disk that
+  belongs to root. In one copy run that turned into *Writing on archive disk 1
+  failed: Permission denied*, with advice to check the disk that didn't apply.
+  So now:
+  - the helper starts each FUSE mount in a systemd scope of its own
+    (`systemd-run --scope`), and it keeps running until the disk is unmounted;
+  - the device number of every mount is noted when it's made
+    (`attached_device.mount_dev`), and a folder counts as the drive only while
+    it's still on that device (`devices/mounts.py`). Jobs, the archive's writer
+    and the catalog backup all check that, so a folder left behind is never
+    scanned, read from or written to;
+  - the worker notices a drive that's still plugged in but whose mount went
+    away, and mounts it again (a dead ntfs-3g mount is unmounted first). Jobs
+    that stopped meanwhile carry on as when a drive comes back;
+  - a scan whose drive's mount changed while it was listed lists the drive
+    again, so no file is taken as gone because of an empty folder;
+  - writing on an archive disk that's refused (*Permission denied*) is checked
+    first: if the disk's folder isn't the disk any more, copying waits for it
+    as for an unplugged disk. If the disk is mounted, copying pauses with what
+    was refused, and where, as a permission problem, not damage.
 
 ### 3.2 Stack
 

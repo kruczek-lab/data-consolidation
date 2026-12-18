@@ -37,8 +37,10 @@ from pathlib import Path
 from blake3 import blake3
 
 from archivist import db, settings
+from archivist.archive.disks import DENIED, denied_where
 from archivist.catalog import log_event
 from archivist.copy import cover, eta
+from archivist.devices import mounts
 from archivist.helper.service import HelperError
 from archivist.integrity import av
 from archivist.jobs.context import RECHECK_DELAY, JobContext, JobStopped
@@ -107,19 +109,22 @@ class Work:
 
 
 # ── the destination ────────────────────────────────────────────────────────────
-_DEST = ("SELECT a.kname, a.dev_path, a.mount_path, a.volume_id, v.label, v.set_no, v.role FROM attached_device a "
+_DEST = ("SELECT a.kname, a.dev_path, a.mount_path, a.mount_dev, a.volume_id, v.label, v.set_no, v.role "
+         "FROM attached_device a "
          "JOIN volume v ON v.id=a.volume_id WHERE a.match_state='destination' AND v.role='destination' "
          "AND a.mount_path IS NOT NULL ")
 
 
 def destination(conn, no: int | None = None) -> dict | None:
-    """Archive disk ``no`` if it's connected (by default the one copying is filling)."""
+    """Archive disk ``no`` if it's connected and mounted (by default the one copying is filling)."""
     if no is None:
         plan = approved_plan(conn)
         no = cover.current_disk(conn, plan["id"]) if plan else None
-        if no is None:
-            return db.fetch_one(conn, _DEST + "ORDER BY v.set_no LIMIT 1")
-    return db.fetch_one(conn, _DEST + "AND v.set_no=?", (no,))
+    if no is None:
+        d = db.fetch_one(conn, _DEST + "ORDER BY v.set_no LIMIT 1")
+    else:
+        d = db.fetch_one(conn, _DEST + "AND v.set_no=?", (no,))
+    return d if mounts.live(d) else None
 
 
 def disk_needed(conn) -> int | None:
@@ -149,23 +154,30 @@ def open_destination(ctx: JobContext, no: int | None = None) -> tuple[dict, Dest
     """Archive disk ``no`` (by default the one being filled), ready to write to. The writer
     can't touch a source drive, nor any other archive disk."""
     dest = destination(ctx.conn, no)
-    if not dest or not os.path.isdir(dest["mount_path"]):
+
+    def gone() -> JobStopped:
         want = no if no is not None else disk_needed(ctx.conn)
         what = disk_words(ctx.conn, want) if want is not None else "the archive disk"
-        raise JobStopped("destination_disconnected", f"{what[0].upper()}{what[1:]} isn't connected.")
+        return JobStopped("destination_disconnected", f"{what[0].upper()}{what[1:]} isn't connected.")
+
+    if not dest:
+        raise gone()
     others = [r[0] for r in ctx.conn.execute("SELECT a.mount_path FROM attached_device a JOIN volume v ON "
                                              "v.id=a.volume_id WHERE a.match_state IN ('destination', 'mirror') AND "
                                              "a.mount_path IS NOT NULL AND v.id<>?", (dest["volume_id"],))]
-    return dest, DestWriter(dest["mount_path"], forbidden=source_areas(ctx) + others)
+    try:
+        return dest, DestWriter(dest["mount_path"], forbidden=source_areas(ctx) + others, dev=dest["mount_dev"])
+    except OSError:
+        raise gone() from None
 
 
 def dest_present(conn, writer: DestWriter, vid: int | None = None) -> bool:
     if vid is None:
         dest = destination(conn)
     else:
-        dest = db.fetch_one(conn, "SELECT mount_path FROM attached_device WHERE volume_id=? AND "
+        dest = db.fetch_one(conn, "SELECT mount_path, mount_dev FROM attached_device WHERE volume_id=? AND "
                                   "match_state='destination' AND mount_path IS NOT NULL", (vid,))
-    if not dest or os.path.realpath(dest["mount_path"]) != writer.root:
+    if not mounts.live(dest) or os.path.realpath(dest["mount_path"]) != writer.root:
         return False
     try:
         writer.check_mounted()
@@ -180,14 +192,21 @@ def dest_failure(ctx: JobContext, writer: DestWriter, e: OSError, what: str, des
     who = f"archive disk {dest['set_no']} “{dest['label']}”" if dest else "the archive disk"
     if e.errno == errno.ENOSPC:
         return JobStopped("destination_full", f"{who[0].upper()}{who[1:]} is full.")
-    if e.errno in DEST_GONE:
-        ctx.sleep(RECHECK_DELAY)
+    if e.errno in DEST_GONE or e.errno in DENIED:
+        if e.errno in DEST_GONE:
+            ctx.sleep(RECHECK_DELAY)
+        # Refused, and the folder isn't the disk any more: its mount went away and left an empty
+        # folder that belongs to root. The disk is mounted again by itself, and copying goes on.
         if not dest_present(ctx.conn, writer, dest["volume_id"] if dest else None):
             return JobStopped("destination_disconnected", f"{who[0].upper()}{who[1:]} was disconnected.")
+    if e.errno in DENIED:
+        return JobStopped("destination_denied", f"{what} on {who} was refused{denied_where(writer, e)}: "
+                          f"{e.strerror or e}.")
     if e.errno == errno.EROFS:
         return JobStopped("destination_errors", f"{who[0].upper()}{who[1:]} switched to read-only, which usually means "
                           "its filesystem needs checking (chkdsk in Windows).")
     return JobStopped("destination_errors", f"{what} on {who} failed: {e.strerror or e}.")
+
 
 
 def flush_destination(ctx: JobContext, dest: dict) -> None:

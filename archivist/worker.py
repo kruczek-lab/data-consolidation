@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -23,6 +22,7 @@ from archivist import db, settings
 from archivist.backup import backup_catalog
 from archivist.catalog import log_event
 from archivist.config import Config
+from archivist.devices import mounts
 from archivist.devices.manager import DeviceManager
 from archivist.heartbeat import Heartbeat
 from archivist.jobs.context import JobContext, JobStopped
@@ -238,7 +238,7 @@ class Worker:
                     continue
                 if self.conn.execute(
                         "SELECT 1 FROM job WHERE kind IN ('copy','finish') AND state='paused' AND pause_reason IN "
-                        "('destination_full','destination_errors','dry_run','user')").fetchone():
+                        "('destination_full','destination_errors','destination_denied','dry_run','user')").fetchone():
                     continue        # copying is paused as a whole, not just one drive
                 if job["kind"] == "copy" and disk_needed(self.conn) is not None and not copy_destination(self.conn):
                     if job["state"] == "queued" or job.get("pause_reason") != "destination":
@@ -273,7 +273,7 @@ class Worker:
         """The drive is connected and its folder is there (what a job checks first, so a job
         that would stop at once isn't started again and again)."""
         m = DeviceManager.mount_of(self.conn, vid)
-        return bool(m and m.get("mount_path") and os.path.isdir(m["mount_path"]))
+        return mounts.live(m)
 
     def _job_volume(self, job_id: int):
         row = self.conn.execute("SELECT volume_id FROM job WHERE id=?", (job_id,)).fetchone()
@@ -400,6 +400,10 @@ class Worker:
                                  "the Plan page."),
             "destination_errors": ("Copying stopped", "{msg} Copying is paused. Check the disk (chkdsk in "
                                    "Windows) before resuming."),
+            "destination_denied": ("Copying stopped", "{msg} Copying is paused. This isn't damage to the disk: "
+                                   "something on it is set so Archivist can't write there. “Writing on an archive "
+                                   "disk is refused” in the setup guide shows what to check; then press Resume on the "
+                                   "Plan page."),
             "dry_run": ("Copying paused", "Copying is paused because dry run is on."),
         }
         if stop.reason in reasons:
@@ -430,10 +434,13 @@ class Worker:
             text = f"The {noun} of “{label}” is waiting: {stop.message} It goes on when the disk is back."
             log_event(conn, "warn", "job_waiting", text, job_id=jid, volume_id=job["volume_id"], dedup_key=f"waiting:{jid}")
             return True
-        if stop.reason in ("archive_full", "archive_errors", "io_errors", "dry_run"):
+        if stop.reason in ("archive_full", "archive_errors", "archive_denied", "io_errors", "dry_run"):
             advice = {"archive_full": "Make room on it (removing replaced files on the Archive page may help), or use "
                                       "a larger disk, then press Resume.",
                       "archive_errors": "Check the disk (chkdsk in Windows) before resuming.",
+                      "archive_denied": "This isn't damage to the disk: something on it is set so Archivist can't "
+                                        "write there. “Writing on an archive disk is refused” in the setup guide "
+                                        "shows what to check; then press Resume.",
                       "io_errors": "The disk may be failing: check it before resuming.",
                       "dry_run": "Nothing is written while dry run is on."}[stop.reason]
             text = f"Paused the {noun} of “{label}”: {stop.message} {advice}"
